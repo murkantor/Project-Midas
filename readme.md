@@ -6,7 +6,7 @@ This is a video game about Jimothy's presumed-dead best friend Jarvis turns out 
 
 Project Midas is a work-in-progress PC port of GE, built from the N64 decompilation. It runs on Windows and Linux and reads its game data from your own copy of the US cart.
 
-This branch adds an Archipelago 0.6 client. The version on the legal screen and the login is v1.0.0 (`g_MidasVersion` in `port/src/sysstubs.c`). How to generate a seed and join it is in [Archipelago](#archipelago) below.
+This branch adds an Archipelago 0.6 client. The version on the legal screen and the login is v1.0.1 (`g_MidasVersion` in `port/src/sysstubs.c`). How to generate a seed and join it is in [Archipelago](#archipelago) below.
 
 ## AI Disclaimer
 
@@ -82,7 +82,7 @@ Project Midas - GE 007:
 
 ### Connect the game
 
-After the legal screen, the folder opens on the Archipelago login. The title line shows the version (`ARCHIPELAGO  v1.0.0`). Fill host, port and slot, then CONNECT. PLAY stays locked until the seed accepts you.
+After the legal screen, the folder opens on the Archipelago login. The title line shows the version (`ARCHIPELAGO  v1.0.1`). Fill host, port and slot, then CONNECT. PLAY stays locked until the seed accepts you.
 
 The same values can live in `midas.ini`, next to the executable:
 

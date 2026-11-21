@@ -9,7 +9,7 @@
 ### Changed
 
 - Survival is not on the folder for this version.
-- The opening screen and the Archipelago login show the version, v1.0.0.
+- The opening screen and the Archipelago login show the version, v1.0.1.
 - A timed trap no longer ends when the mission does. It waits through the menus and continues on the next mission.
 - The connection screen no longer stacks the seed on top of the host line. Each row has its own space.
 

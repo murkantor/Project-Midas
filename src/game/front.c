@@ -1856,7 +1856,7 @@ Gfx *constructor_menu00_legalscreen(Gfx *DL)
     while (legal_text_ptr < legal_text_end);
 
 #ifndef TARGET_N64
-    {   /* PORT: "Project Midas v1.0.0: Build ..." centred one line above the
+    {   /* PORT: "Project Midas v1.0.1: Build ..." centred one line above the
          * heading. The version is g_MidasVersion in sysstubs.c. The stamp is
          * the git commit count and the build date, the same string the log
          * prints, so it is not a lang string. */
