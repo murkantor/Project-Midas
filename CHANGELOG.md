@@ -17,6 +17,7 @@
 
 - Random enemy rolls skip pedestrians and hostages. They wear a combat uniform and spawn with empty hands, so the roll was arming them and could change their look. A script that never shoots, and never hands off to a guard script, stays as it is on the cart. Streets pedestrians and Frigate hostages are the ones this catches.
 - Random enemy weapons no longer hand out a hand grenade. A guard who was given one had no behaviour for it and just ran. The grenade launcher stays in the mix. The grenade remains in the roll table so the other weapons keep their index.
+- A dropped Archipelago connection no longer throws away checks the room has not stored yet. An objective or a cheat time completed while the socket is down is kept and sent when the link returns. A long list of checks is sent in several packets instead of being cut off. The server warning about compressed websockets is only a warning. On Windows the receive buffer is larger, so a big datapackage is less likely to close the socket.
 - Survival uses the multiplayer pause menu. The solo watch asked for a text bank the arena does not load, and leaving through it opened the mission-failed screen with a null briefing name.
 - Survival places the multiplayer weapon set. The arena pads and the guns you start with were left as raw slot numbers, so the watch had no name for them and they could not be used.
 - Leaving Survival returns to the folder. It was opening the mission-failed screen, and an arena has no briefing, so that screen was Dam on Agent.

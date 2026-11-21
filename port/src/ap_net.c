@@ -352,6 +352,10 @@ typedef int (WINAPI *FnTimeouts)(ApInet, int, int, int, int);
 #define AP_WS_UTF8_FRAG 3
 #define AP_WS_CLOSE 4
 #define AP_OPT_UPGRADE 114
+/* WinHTTP rejects a frame bigger than its buffer instead of fragmenting it.
+ * A datapackage is one frame. Option numbers are from winhttp.h. */
+#define AP_WS_OPT_RECV 122u
+#define AP_WS_OPT_SEND 123u
 #define AP_FLAG_SECURE 0x00800000u
 #define AP_ERR_TIMEOUT 12002u
 
@@ -403,6 +407,17 @@ static int loadWinhttp(void)
     }
     sWinhttp = 1;
     return 1;
+}
+
+static void widenWs(ApInet h)
+{
+    unsigned long bytes = 4u * 1024u * 1024u;
+
+    if (h != NULL && pSetOpt != NULL)
+    {
+        pSetOpt(h, AP_WS_OPT_RECV, &bytes, sizeof(bytes));
+        pSetOpt(h, AP_WS_OPT_SEND, &bytes, sizeof(bytes));
+    }
 }
 
 static void toWide(const char *s, wchar_t *w, int n)
@@ -467,6 +482,7 @@ static DWORD WINAPI winThread(LPVOID arg)
         statusf("websocket upgrade was refused by WinHTTP (%lu)", (unsigned long) GetLastError());
         goto done;
     }
+    widenWs(request);
     if (!pSendReq(request, NULL, 0, NULL, 0, 0, 0) || !pRecvResp(request, NULL))
     {
         statusf("could not connect to %s:%d (%lu)", host, port, (unsigned long) GetLastError());
@@ -475,6 +491,7 @@ static DWORD WINAPI winThread(LPVOID arg)
     ws = pUpgrade(request, 0);
     pClose(request);
     request = NULL;
+    widenWs(ws);
     if (ws == NULL)
     {
         statusf("websocket upgrade to %s:%d failed (%lu)", host, port, (unsigned long) GetLastError());

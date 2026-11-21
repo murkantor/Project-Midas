@@ -337,6 +337,12 @@ static char sDebugNote[72];
 static unsigned char sChecked[AP_MISSION_COUNT];
 static unsigned short sObjChecked[AP_MISSION_COUNT][4];
 static unsigned int sCheatChecked;
+/* Checks this process made that the room has not listed back yet.
+ * A reconnect used to throw them away, and a finished objective does not fire again. */
+static unsigned char sUnsentChecked[AP_MISSION_COUNT];
+static unsigned short sUnsentObj[AP_MISSION_COUNT][4];
+static unsigned int sUnsentCheat;
+static int sSendFrom;
 static int sOwned[AP_ITEM_CAP];
 static int sOwnedCount;
 static char sHost[128] = "archipelago.gg";
@@ -566,6 +572,39 @@ static void saveState(void)
     for (m = 0; m < AP_CHEAT_COUNT; m++)
     {
         if (sCheatChecked & (1u << m))
+        {
+            fprintf(f, "%s%d", first ? "" : ",", AP_CHEAT(m));
+            first = 0;
+        }
+    }
+    fprintf(f, "\npending=");
+    first = 1;
+    for (m = 0; m < AP_MISSION_COUNT; m++)
+    {
+        int slot;
+        for (d = 0; d < AP_DIFF_COUNT; d++)
+        {
+            if (sUnsentChecked[m] & (1u << d))
+            {
+                fprintf(f, "%s%d", first ? "" : ",", AP_LOC(m, d));
+                first = 0;
+            }
+        }
+        for (d = 0; d < 4; d++)
+        {
+            for (slot = 0; slot < AP_OBJ_SLOTS; slot++)
+            {
+                if (sUnsentObj[m][d] & (1u << slot))
+                {
+                    fprintf(f, "%s%d", first ? "" : ",", AP_OBJ(m, d, slot));
+                    first = 0;
+                }
+            }
+        }
+    }
+    for (m = 0; m < AP_CHEAT_COUNT; m++)
+    {
+        if (sUnsentCheat & (1u << m))
         {
             fprintf(f, "%s%d", first ? "" : ",", AP_CHEAT(m));
             first = 0;
@@ -1829,57 +1868,102 @@ static void sendStatus(int status)
     sendRaw(packet);
 }
 
+static int appendId(char *packet, int *n, int cap, int *first, int id)
+{
+    char piece[16];
+    int need;
+
+    need = snprintf(piece, sizeof(piece), "%s%d", *first ? "" : ",", id);
+    if (need <= 0 || *n + need + 3 >= cap)
+    {
+        return 0;
+    }
+    memcpy(packet + *n, piece, (size_t) need);
+    *n += need;
+    *first = 0;
+    return 1;
+}
+
+/* One packet stays under the socket's send cap. A list that does not fit
+ * continues on the next tick from sSendFrom, instead of being marked sent. */
 static void sendChecks(void)
 {
-    char packet[4096];
-    int m, d, slot, n, first, c;
+    char packet[1400];
+    int m, d, slot, n, first, c, index, fit;
 
     if (!sLive || !sResend)
     {
         return;
     }
     n = snprintf(packet, sizeof(packet), "[{\"cmd\":\"LocationChecks\",\"locations\":[");
-    first = 1;
-    for (m = 0; m < AP_MISSION_COUNT && n < (int) sizeof(packet) - 32; m++)
+    if (n <= 0 || n >= (int) sizeof(packet))
     {
-        for (d = 0; d < AP_DIFF_COUNT && n < (int) sizeof(packet) - 32; d++)
+        return;
+    }
+    first = 1;
+    index = 0;
+    fit = 1;
+    for (m = 0; m < AP_MISSION_COUNT && fit; m++)
+    {
+        for (d = 0; d < AP_DIFF_COUNT && fit; d++)
         {
             if (sChecked[m] & (1u << d))
             {
-                n += snprintf(packet + n, sizeof(packet) - (size_t) n, "%s%d", first ? "" : ",", AP_LOC(m, d));
-                first = 0;
+                if (index >= sSendFrom && !appendId(packet, &n, (int) sizeof(packet), &first, AP_LOC(m, d)))
+                {
+                    fit = 0;
+                    break;
+                }
+                index++;
             }
         }
-        for (d = 0; d < 4 && n < (int) sizeof(packet) - 32; d++)
+        for (d = 0; d < 4 && fit; d++)
         {
-            for (slot = 0; slot < AP_OBJ_SLOTS && n < (int) sizeof(packet) - 32; slot++)
+            for (slot = 0; slot < AP_OBJ_SLOTS && fit; slot++)
             {
                 if (sObjChecked[m][d] & (1u << slot))
                 {
-                    n += snprintf(packet + n, sizeof(packet) - (size_t) n, "%s%d", first ? "" : ",", AP_OBJ(m, d, slot));
-                    first = 0;
+                    if (index >= sSendFrom && !appendId(packet, &n, (int) sizeof(packet), &first, AP_OBJ(m, d, slot)))
+                    {
+                        fit = 0;
+                        break;
+                    }
+                    index++;
                 }
             }
         }
     }
-    for (c = 0; c < AP_CHEAT_COUNT && n < (int) sizeof(packet) - 32; c++)
+    for (c = 0; c < AP_CHEAT_COUNT && fit; c++)
     {
         if (sCheatChecked & (1u << c))
         {
-            n += snprintf(packet + n, sizeof(packet) - (size_t) n, "%s%d", first ? "" : ",", AP_CHEAT(c));
-            first = 0;
+            if (index >= sSendFrom && !appendId(packet, &n, (int) sizeof(packet), &first, AP_CHEAT(c)))
+            {
+                fit = 0;
+                break;
+            }
+            index++;
         }
     }
     if (first)
     {
         sResend = 0;
+        sSendFrom = 0;
         return;
     }
     snprintf(packet + n, sizeof(packet) - (size_t) n, "]}]");
-    if (sendRaw(packet))
+    if (!sendRaw(packet))
     {
-        sResend = 0;
+        return;
     }
+    if (!fit)
+    {
+        sSendFrom = index;
+        sResend = 1;
+        return;
+    }
+    sResend = 0;
+    sSendFrom = 0;
 }
 
 static void announceGoal(void)
@@ -1984,6 +2068,9 @@ static void resetProgress(void)
     memset(sChecked, 0, sizeof(sChecked));
     memset(sObjChecked, 0, sizeof(sObjChecked));
     sCheatChecked = 0;
+    memset(sUnsentChecked, 0, sizeof(sUnsentChecked));
+    memset(sUnsentObj, 0, sizeof(sUnsentObj));
+    sUnsentCheat = 0;
     sItemIndex = 0;
     sOwnedCount = 0;
     memset(sDossierDiff, 0, sizeof(sDossierDiff));
@@ -2038,6 +2125,128 @@ static void noteCheck(int id)
     }
 }
 
+/* 1 clear, 2 objective, 3 cheat. 0 when the id is not one of ours. */
+static int locateCheck(int id, int *mission, int *a, int *b)
+{
+    int rel;
+
+    if (id >= 643000)
+    {
+        rel = id - 643000;
+        if (rel < 0 || rel >= AP_CHEAT_COUNT)
+        {
+            return 0;
+        }
+        *a = rel;
+        return 3;
+    }
+    if (id >= 642000)
+    {
+        rel = id - 642000;
+        *mission = rel / 40;
+        rel = rel % 40;
+        *b = rel % 10;
+        *a = rel / 10;
+        if (*mission < 0 || *mission >= AP_MISSION_COUNT || *a < 0 || *a >= 4 || *b < 0 || *b >= AP_OBJ_SLOTS)
+        {
+            return 0;
+        }
+        return 2;
+    }
+    rel = id - 641000;
+    *mission = rel / 10;
+    *a = rel % 10;
+    if (*mission < 0 || *mission >= AP_MISSION_COUNT || *a < 0 || *a >= AP_DIFF_COUNT)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static void holdUnsent(int id)
+{
+    int mission = 0;
+    int a = 0;
+    int b = 0;
+
+    switch (locateCheck(id, &mission, &a, &b))
+    {
+    case 1:
+        sUnsentChecked[mission] |= (unsigned char) (1u << a);
+        break;
+    case 2:
+        sUnsentObj[mission][a] |= (unsigned short) (1u << b);
+        break;
+    case 3:
+        sUnsentCheat |= 1u << a;
+        break;
+    default:
+        break;
+    }
+}
+
+static void dropUnsent(int id)
+{
+    int mission = 0;
+    int a = 0;
+    int b = 0;
+
+    switch (locateCheck(id, &mission, &a, &b))
+    {
+    case 1:
+        sUnsentChecked[mission] &= (unsigned char) ~(1u << a);
+        break;
+    case 2:
+        sUnsentObj[mission][a] &= (unsigned short) ~(1u << b);
+        break;
+    case 3:
+        sUnsentCheat &= ~(1u << a);
+        break;
+    default:
+        break;
+    }
+}
+
+static void foldUnsent(void)
+{
+    int m;
+    int d;
+    int slot;
+
+    for (m = 0; m < AP_MISSION_COUNT; m++)
+    {
+        sChecked[m] |= sUnsentChecked[m];
+        for (d = 0; d < 4; d++)
+        {
+            sObjChecked[m][d] |= sUnsentObj[m][d];
+        }
+    }
+    sCheatChecked |= sUnsentCheat;
+    for (m = 0; m < AP_MISSION_COUNT; m++)
+    {
+        if (sUnsentChecked[m] != 0)
+        {
+            sResend = 1;
+            return;
+        }
+        for (d = 0; d < 4; d++)
+        {
+            for (slot = 0; slot < AP_OBJ_SLOTS; slot++)
+            {
+                if (sUnsentObj[m][d] & (1u << slot))
+                {
+                    sResend = 1;
+                    return;
+                }
+            }
+        }
+    }
+    if (sUnsentCheat != 0)
+    {
+        sResend = 1;
+    }
+}
+
 static void loadState(void)
 {
     FILE *f;
@@ -2088,13 +2297,18 @@ static void loadState(void)
             sAmmoStock = atoi(eq + 1);
             if (sAmmoStock < 0) sAmmoStock = 0;
         }
-        else if (eqI(line, "checked"))
+        else if (eqI(line, "checked") || eqI(line, "pending"))
         {
+            int pending = eqI(line, "pending");
             char *tok = eq + 1;
             while (*tok != '\0')
             {
                 int id = atoi(tok);
                 noteCheck(id);
+                if (pending)
+                {
+                    holdUnsent(id);
+                }
                 while (*tok != '\0' && *tok != ',')
                 {
                     tok++;
@@ -2538,6 +2752,7 @@ static void takeChecked(const char *obj, const char *end, const char *key)
             break;
         }
         noteCheck(id);
+        dropUnsent(id);
     }
 }
 
@@ -2688,15 +2903,18 @@ static void onConnected(const char *obj, const char *end)
     sPackNext = 0;
     sPackWait = 0;
     takeSlotGames(obj, end);
-    /* The room is the source of truth. A leftover local file must not
-     * re-check the goal the moment the socket opens. */
+    /* The room is the source of truth for anything it already lists.
+     * A check this session made, and that the room has not listed yet, stays
+     * and is sent again. A finished objective does not fire a second time. */
     memset(sChecked, 0, sizeof(sChecked));
     memset(sObjChecked, 0, sizeof(sObjChecked));
     sCheatChecked = 0;
     takeChecked(obj, end, "checked_locations");
+    foldUnsent();
     sLive = 1;
     sNeedSync = 0;
     sResend = 1;
+    sSendFrom = 0;
     saveState();
     snprintf(line, sizeof(line), "Connected as %s", sSlot);
     notify(line, 0);
@@ -2720,18 +2938,26 @@ static void onConnected(const char *obj, const char *end)
         {
             if (sChecked[17] & (1u << d))
             {
-                sCheatChecked |= 1u << AP_CHEAT_MAGNUM;
+                if ((sCheatChecked & (1u << AP_CHEAT_MAGNUM)) == 0)
+                {
+                    sCheatChecked |= 1u << AP_CHEAT_MAGNUM;
+                    holdUnsent(AP_CHEAT(AP_CHEAT_MAGNUM));
+                }
                 break;
             }
         }
         if ((sBonus || sGoal == AP_GOAL_AZTEC)
-            && (sChecked[18] & ((1u << 1) | (1u << 2))))
+            && (sChecked[18] & ((1u << 1) | (1u << 2)))
+            && (sCheatChecked & (1u << AP_CHEAT_LASER)) == 0)
         {
             sCheatChecked |= 1u << AP_CHEAT_LASER;
+            holdUnsent(AP_CHEAT(AP_CHEAT_LASER));
         }
-        if ((sBonus || sGoal == AP_GOAL_EGYPTIAN) && (sChecked[19] & (1u << 2)))
+        if ((sBonus || sGoal == AP_GOAL_EGYPTIAN) && (sChecked[19] & (1u << 2))
+            && (sCheatChecked & (1u << AP_CHEAT_GOLDEN_GUN)) == 0)
         {
             sCheatChecked |= 1u << AP_CHEAT_GOLDEN_GUN;
+            holdUnsent(AP_CHEAT(AP_CHEAT_GOLDEN_GUN));
         }
     }
     sendChecks();
@@ -3936,6 +4162,7 @@ void apTick(void)
             sNeedSync = 1;
             sSyncNext = 0;
             sResend = 1;
+            sSendFrom = 0;
             portConLogf("ge: ap: an item message was dropped, asking for a sync\n");
         }
     }
@@ -3956,7 +4183,6 @@ void apTick(void)
         sNatalyaSeen = 0;
         sNatalyaLatched = 0;
         apEnemySetOptions(0, 0, 0, 0, 0, 0);
-        sCheatChecks = 0;
         portConLogf("ge: ap: disconnected\n");
     }
     sWasOpen = open;
@@ -4425,7 +4651,7 @@ void apOnObjectiveComplete(int objectiveIndex)
     {
         return;
     }
-    if (!sEnabled || !sLive || !sObjectiveChecks)
+    if (!sEnabled || !sObjectiveChecks)
     {
         return;
     }
@@ -4456,7 +4682,9 @@ void apOnObjectiveComplete(int objectiveIndex)
         return;
     }
     sObjChecked[mission][band] |= (unsigned short) (1u << objectiveIndex);
+    holdUnsent(AP_OBJ(mission, band, objectiveIndex));
     sResend = 1;
+    sSendFrom = 0;
     snprintf(line, sizeof(line), "Checked %s %c", kMission[mission], 'A' + objectiveIndex);
     notify(line, 1);
     saveState();
@@ -4536,7 +4764,7 @@ void apOnCheatUnlocked(int which)
     {
         return;
     }
-    if (!sEnabled || !sLive || !sCheatChecks)
+    if (!sEnabled || !sCheatChecks)
     {
         return;
     }
@@ -4549,7 +4777,9 @@ void apOnCheatUnlocked(int which)
         return;
     }
     sCheatChecked |= 1u << which;
+    holdUnsent(AP_CHEAT(which));
     sResend = 1;
+    sSendFrom = 0;
     snprintf(line, sizeof(line), "Checked %s", kCheat[which]);
     notify(line, 1);
     saveState();
@@ -4596,7 +4826,9 @@ void apOnMissionComplete(int levelid, int difficulty)
         return;
     }
     sChecked[mission] |= (unsigned char) (1u << diff);
+    holdUnsent(AP_LOC(mission, diff));
     sResend = 1;
+    sSendFrom = 0;
     locLabel(mission, diff, label, (int) sizeof(label));
     snprintf(line, sizeof(line), "Checked %s", label);
     notify(line, 1);
