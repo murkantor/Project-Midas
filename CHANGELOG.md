@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Generating a seed with a shared weapon inventory no longer dies on the Golden Gun. The gun you start with, and the timed mine when Caverns needs it, are progression, so the fill can see them. A weapon marked only useful never counts toward a location.
 - Survival uses the multiplayer pause menu. The solo watch asked for a text bank the arena does not load, and leaving through it opened the mission-failed screen with a null briefing name.
 - Survival places the multiplayer weapon set. The arena pads and the guns you start with were left as raw slot numbers, so the watch had no name for them and they could not be used.
 - Leaving Survival returns to the folder. It was opening the mission-failed screen, and an arena has no briefing, so that screen was Dam on Agent.
