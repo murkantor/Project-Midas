@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Universal Tracker can see checks again when weapons are shared. The starting gun is sent without a classification, so every location looked unreachable.
 - Generating a seed with a shared weapon inventory no longer dies on the Golden Gun. The gun you start with, and the timed mine when Caverns needs it, are progression, so the fill can see them. A weapon marked only useful never counts toward a location.
 - Random enemy rolls skip pedestrians and hostages. They wear a combat uniform and spawn with empty hands, so the roll was arming them and could change their look. A script that never shoots, and never hands off to a guard script, stays as it is on the cart. Streets pedestrians and Frigate hostages are the ones this catches.
 - Random enemy weapons no longer hand out a hand grenade. A guard who was given one had no behaviour for it and just ran. The grenade launcher stays in the mix. The grenade remains in the roll table so the other weapons keep their index.

@@ -6,7 +6,7 @@ Difficulty dossiers can lock each difficulty on its own. Tools gate a mission
 when Mission Tools is off.
 """
 
-from BaseClasses import Item, ItemClassification, Location, Region, Tutorial
+from BaseClasses import CollectionState, Item, ItemClassification, Location, Region, Tutorial
 from Options import OptionError
 from worlds.AutoWorld import WebWorld, World
 
@@ -150,6 +150,25 @@ class GoldenEyeWorld(World):
         if name in getattr(self, "forced_progression", ()):
             kind = "progression"
         return GEItem(name, ITEM_CLASS[kind], self.item_name_to_id[name], self.player)
+
+    def _counts_in_logic(self, item: Item) -> bool:
+        # The server sends a precollected item with no classification. The
+        # starting gun is useful, so the tracker never records it, and every
+        # location then looks unreachable. A firearm still has to count.
+        # Timed Mine is the same kind of item when Caverns asks for it.
+        return bool(item.advancement) or item.name in FIREARMS or item.name == "Timed Mine"
+
+    def collect(self, state: CollectionState, item: Item) -> bool:
+        if self._counts_in_logic(item):
+            state.add_item(item.name, item.player)
+            return True
+        return False
+
+    def remove(self, state: CollectionState, item: Item) -> bool:
+        if self._counts_in_logic(item) and state.has(item.name, item.player):
+            state.remove_item(item.name, item.player)
+            return True
+        return False
 
     def create_regions(self):
         menu = Region("Menu", self.player, self.multiworld)

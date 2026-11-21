@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- The tracker lists checks you can do again. With a shared weapon inventory it was saying everything reachable was already done.
 - A seed with a shared weapon inventory can be generated again. It was stopping because the Golden Gun had nowhere left to go.
 - People who are not guards no longer pick up a random gun. On Streets that is the pedestrians. On Frigate that is the hostages. They also keep the clothes they have in the original game.
 - Guards no longer spawn holding a hand grenade they cannot throw. They can still be given a grenade launcher.

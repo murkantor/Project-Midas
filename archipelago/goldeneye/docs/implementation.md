@@ -75,6 +75,8 @@ Le nombre d’emplacements libres est `len(locations) - len(dossiers restants)`.
 
 `early_fill` simule un ordre d’obtention. Si aucune ordre ne rend chaque location accessible, et que le Golden Gun manque pour Egyptian, il est pré-collecté. Si ça ne suffit toujours pas, `OptionError`.
 
+Le serveur envoie l’inventaire de départ sans classification. Une arme à feu seulement « utile » ne compte alors pas, et le Universal Tracker ne voit plus aucune location : chacune exige une arme à feu. `collect` enregistre quand même les armes à feu, et la Timed Mine, dans l’état logique.
+
 Le filler restant est un mélange égal de Body Armor, Ammo Cache et Ammo Clip, plus six Camera Alert, quatre Jammed Clip, quatre Slipped on the Ice, quatre Baron Samedi, quatre Greasy Hands, quatre Restart Mission, quatre Tiny Bond, deux I am invisible, deux DK Mode, deux Paintball et deux Single Bullet. The Living Daylights n’est pas tiré : en solo le drapeau est sur le corps de Bond, que le joueur ne voit pas. L’identifiant et la page AP Debug restent. Body Armor et Ammo Cache sont classés utiles. Ammo Clip reste du filler. Avec `global_weapons`, une arme tenue au hasard parmi les 19 est pré-collectée. Si ce tirage est un lance-grenades ou un lance-roquettes, une arme à feu du pool est marquée `early_items` : le remplissage la place sur un check de sphère 1, elle n’est pas donnée au départ. Un seed solo n’a pas d’autre sphère 1, donc ce tirage est alors une arme à feu. Chaque location exige une arme à feu (`need_gun`) : les explosifs seuls ne rendent aucun clear accessible.
 
 `set_rules` pose sur chaque location un `all_of` (tous requis) et des `any_of` (un groupe suffit). La condition de victoire est `can_reach` des clears du goal :
