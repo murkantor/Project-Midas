@@ -158,7 +158,7 @@ static const char *const kTool[AP_TOOL_COUNT] = {
     "Plastique",
     "Bomb Defuser",
     "Tracker Bug",
-    "Explosive Floppy",
+    "Guidance Data",
     "Covert Modem",
 };
 /* AP_SYNC:end */
@@ -202,11 +202,12 @@ static const ITEM_IDS kToolId[AP_TOOL_COUNT] = {
     ITEM_EXPLOSIVEFLOPPY,
     ITEM_BUG,
 };
-/* -1 on every mission. The two bugs are one cart item and stay separate here. */
+/* -1 on every mission. The two bugs are one cart item and stay separate here.
+   Guidance Data is the Aztec disk and only comes out there. */
 static const s8 kToolMission[AP_TOOL_COUNT] = {
     -1, -1, -1, -1, -1, -1, -1,
     6, /* Tracker Bug, Frigate */
-    -1,
+    18, /* Guidance Data, Aztec */
     0, /* Covert Modem, Dam */
 };
 

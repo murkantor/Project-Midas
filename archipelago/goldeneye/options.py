@@ -212,16 +212,17 @@ class MissionTools(DefaultOnToggle):
 
     On: each mission still starts with the tools it needs, such as the watch
     magnet, the watch laser, the camera, the datathief, the key analyser,
-    plastique, the bomb defuser, the tracker bug, the covert modem, and the
-    mines a stage hands you at the door. Holdable guns still follow Global
-    Weapon Inventory.
+    plastique, the bomb defuser, the tracker bug, the covert modem, the
+    guidance data, and the mines a stage hands you at the door. Holdable
+    guns still follow Global Weapon Inventory.
 
     Off: those tools are items in the multiworld instead of being given at the
     door. The logic will not require a mission that needs one until you have
     it. Covert Modem is Dam on 00 Agent. Tracker Bug is the Frigate plant.
-    They are different items. Timed mines use the Timed Mine weapon. This only
-    applies when Global Weapon Inventory is on. A seed with very few item
-    slots cannot use Off."""
+    They are different items. Aztec's disk is Guidance Data. Caverns does not
+    require a Timed Mine, and Archives does not require the Watch Magnet.
+    Train still asks for the Watch Laser. This only applies when Global
+    Weapon Inventory is on. A seed with very few item slots cannot use Off."""
 
     display_name = "Mission Tools"
 

@@ -108,7 +108,7 @@ TOOLS = [
     ("Plastique", 640406),
     ("Bomb Defuser", 640407),
     ("Tracker Bug", 640408),
-    ("Explosive Floppy", 640409),
+    ("Guidance Data", 640409),
     ("Covert Modem", 640410),
 ]
 
@@ -480,11 +480,18 @@ def item_kind(name):
     return "filler"
 
 
+# The tracker collects this and then treats the listed items as optional.
+# A seed never places it, so generation still requires the real item.
+GLITCH_ITEM = "Glitched Logic"
+GLITCH_INSTEAD = frozenset({"Watch Laser"})
+
+
 def tool_rules(diffs, mission_count, objective_checks):
     """Locations that need a tool when the seed does not hand mission kit out.
 
     A mission clear needs every tool its objectives on that difficulty need.
-    Timed Mine is the existing weapon item. The other names are TOOLS.
+    Caverns and Archives do not. Train still needs the Watch Laser here.
+    Shooting that floor plate off is the glitched route, not this map.
     `diffs` is every difficulty a location in this seed can ask for.
     """
     diffs = tuple(diffs)
@@ -550,24 +557,15 @@ def tool_rules(diffs, mission_count, objective_checks):
     magnet = "Watch Magnet"
     every_clear(8, (magnet,))
     every_objective(8, (magnet,))
-    objective(10, "Recover helicopter black box", (magnet,))
-    clear(10, 1, (magnet,))
-    clear(10, 2, (magnet,))
 
+    # The floor plate can be shot off. That route stays out of this map.
     laser = "Watch Laser"
     every_clear(13, (laser,))
     every_objective(13, (laser,))
 
-    mines = ("Timed Mine",)
-    objective(16, "Destroy inlet pump controls", mines)
-    objective(16, "Destroy outlet pump controls", mines)
-    objective(16, "Destroy master control console", mines)
-    clear(16, 1, mines)
-    clear(16, 2, mines)
-
-    floppy = ("Explosive Floppy",)
-    every_clear(18, floppy)
-    every_objective(18, floppy)
+    guidance = ("Guidance Data",)
+    every_clear(18, guidance)
+    every_objective(18, guidance)
     return reqs
 
 

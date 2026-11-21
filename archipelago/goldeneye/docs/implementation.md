@@ -71,11 +71,11 @@ Une région par mission est reliée au menu. Sans dossiers par difficulté, la r
 
 `create_items` pré-collecte `starting_missions` dossiers de campagne, tirés au hasard, jamais Aztec ni Egyptian. `ensure_open_start` réajuste ce tirage pour qu’une mission de départ reste jouable avec les outils exigés. Le reste des dossiers entre dans la piscine.
 
-Le nombre d’emplacements libres est `len(locations) - len(dossiers restants)`. S’il est négatif, la génération s’arrête : trop de dossiers pour trop peu de checks. Les outils exigés par la logique sont ensuite retirés du filler et mis en progression. Les autres armes restent utiles, sauf trois cas où le remplissage doit les voir : le Golden Gun quand Egyptian est dans la seed et que l’inventaire d’armes est partagé, la Timed Mine quand Caverns l’exige, et l’arme à feu sur laquelle la logique compte (donnée au départ, ou posée sur un check de première sphère). Une arme seulement « utile » n’entre pas dans l’état d’Archipelago, donc aucune location qui la demande n’est atteignable. Si ces objets ne tiennent pas dans les emplacements libres, la génération s’arrête aussi.
+Le nombre d’emplacements libres est `len(locations) - len(dossiers restants)`. S’il est négatif, la génération s’arrête : trop de dossiers pour trop peu de checks. Les outils exigés par la logique sont ensuite retirés du filler et mis en progression. Les autres armes restent utiles, sauf deux cas où le remplissage doit les voir : le Golden Gun quand Egyptian est dans la seed et que l’inventaire d’armes est partagé, et l’arme à feu sur laquelle la logique compte (donnée au départ, ou posée sur un check de première sphère). Une arme seulement « utile » n’entre pas dans l’état d’Archipelago, donc aucune location qui la demande n’est atteignable. Si ces objets ne tiennent pas dans les emplacements libres, la génération s’arrête aussi.
 
 `early_fill` simule un ordre d’obtention. Si aucune ordre ne rend chaque location accessible, et que le Golden Gun manque pour Egyptian, il est pré-collecté. Si ça ne suffit toujours pas, `OptionError`.
 
-Le serveur envoie l’inventaire de départ sans classification. Une arme à feu seulement « utile » ne compte alors pas, et le Universal Tracker ne voit plus aucune location : chacune exige une arme à feu. `collect` enregistre quand même les armes à feu, et la Timed Mine, dans l’état logique.
+Le serveur envoie l’inventaire de départ sans classification. Une arme à feu seulement « utile » ne compte alors pas, et le Universal Tracker ne voit plus aucune location : chacune exige une arme à feu. `collect` enregistre quand même les armes à feu dans l’état logique.
 
 Le filler restant est un mélange égal de Body Armor, Ammo Cache et Ammo Clip, plus six Camera Alert, quatre Jammed Clip, quatre Slipped on the Ice, quatre Baron Samedi, quatre Greasy Hands, quatre Restart Mission, quatre Tiny Bond, deux I am invisible, deux DK Mode, deux Paintball et deux Single Bullet. The Living Daylights n’est pas tiré : en solo le drapeau est sur le corps de Bond, que le joueur ne voit pas. L’identifiant et la page AP Debug restent. Body Armor et Ammo Cache sont classés utiles. Ammo Clip reste du filler. Avec `global_weapons`, une arme tenue au hasard parmi les 19 est pré-collectée. Si ce tirage est un lance-grenades ou un lance-roquettes, une arme à feu du pool est marquée `early_items` : le remplissage la place sur un check de sphère 1, elle n’est pas donnée au départ. Un seed solo n’a pas d’autre sphère 1, donc ce tirage est alors une arme à feu. Chaque location exige une arme à feu (`need_gun`) : les explosifs seuls ne rendent aucun clear accessible.
 
@@ -97,12 +97,12 @@ Active seulement si l’inventaire d’armes est partagé et que Mission Tools e
 | Silo | Camera. Plastique sur 00 et sur « planter les bombes » |
 | Frigate | Tracker Bug. Bomb Defuser sur Secret, 00 et les deux objectifs de désamorçage |
 | Bunker 2 | Watch Magnet sur toute la mission |
-| Archives | Watch Magnet pour la boîte noire, et pour les clears Secret et 00. Le clear Agent n’est pas bloqué |
-| Train | Watch Laser sur toute la mission |
-| Caverns | Timed Mine sur les trois destructions de pompes, et sur les clears Secret et 00 |
-| Aztec | Explosive Floppy sur toute la mission, si le bonus est inclus |
+| Archives | Aucun outil. La boîte noire et les clears Secret et 00 se font sans Watch Magnet |
+| Train | Watch Laser sur toute la mission. La plaque au sol peut aussi sauter à la munition : le Universal Tracker range ce chemin en logique glitched, la génération continue d’exiger le laser |
+| Caverns | Aucun outil. Les pompes et les clears Secret et 00 ne demandent pas la Timed Mine |
+| Aztec | Guidance Data sur toute la mission, si le bonus est inclus. L’objet ne sort que sur Aztec |
 
-Timed Mine est l’arme déjà dans le pool, pas un outil `6404xx`.
+Guidance Data est le même objet de cartouche que l’ancienne disquette, identifiant `640409`. Il ne s’équipe que sur Aztec.
 
 Avec l’inventaire partagé, Egyptian et « Defeat Baron Samedi » exigent en plus le Golden Gun. Le ramasser dans le temple ne le met pas dans cet inventaire, et Baron Samedi ne meurt qu’avec. Une seed à un seul check par mission, sans objectifs ni cheats, n’a pas de place pour le pistolet en plus du dossier : il est alors donné au départ.
 

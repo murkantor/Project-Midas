@@ -27,6 +27,8 @@ from .data import (
     early_fill,
     ensure_open_start,
     FIREARMS,
+    GLITCH_INSTEAD,
+    GLITCH_ITEM,
     with_golden_gun,
     goal_diffs,
     item_kind,
@@ -93,6 +95,9 @@ class GoldenEyeWorld(World):
     options_dataclass = GEOptions
     options: GEOptions
     topology_present = True
+    # Universal Tracker collects this in a second state. Train's laser is
+    # then optional. Generation never hands the item out.
+    glitches_item_name = GLITCH_ITEM
 
     item_name_to_id = item_name_to_id()
     location_name_to_id = location_name_to_id()
@@ -141,12 +146,16 @@ class GoldenEyeWorld(World):
         )
 
     def create_item(self, name: str) -> GEItem:
+        # Not a placed item. The tracker builds it so Train can be reached
+        # without the Watch Laser. A seed never asks for this name.
+        if name == GLITCH_ITEM:
+            return GEItem(name, ItemClassification.progression, None, self.player)
         kind = item_kind(name)
         if name == "Golden Gun" and bool(self.options.global_weapons) and self.mission_count > 19:
             kind = "progression"
         # The fill only records advancement items. A useful gun is invisible to
-        # every location rule, so the firearm this seed counts on, and a mine a
-        # mission requires, have to be progression or nothing is reachable.
+        # every location rule, so the firearm this seed counts on has to be
+        # progression or nothing is reachable.
         if name in getattr(self, "forced_progression", ()):
             kind = "progression"
         return GEItem(name, ITEM_CLASS[kind], self.item_name_to_id[name], self.player)
@@ -155,8 +164,7 @@ class GoldenEyeWorld(World):
         # The server sends a precollected item with no classification. The
         # starting gun is useful, so the tracker never records it, and every
         # location then looks unreachable. A firearm still has to count.
-        # Timed Mine is the same kind of item when Caverns asks for it.
-        return bool(item.advancement) or item.name in FIREARMS or item.name == "Timed Mine"
+        return bool(item.advancement) or item.name in FIREARMS
 
     def collect(self, state: CollectionState, item: Item) -> bool:
         if self._counts_in_logic(item):
@@ -313,8 +321,6 @@ class GoldenEyeWorld(World):
         catalog += ["DK Mode"] * 2
         catalog += ["Paintball"] * 2
         catalog += ["Single Bullet"] * 2
-        if "Timed Mine" in tool_names:
-            self.forced_progression.add("Timed Mine")
         filler_n = rest - len(tool_names)
         pad = 0
         while len(catalog) < filler_n:
@@ -334,8 +340,13 @@ class GoldenEyeWorld(World):
             if not all_of and not any_of and not loc.need_gun:
                 continue
             guns = FIREARMS if loc.need_gun else ()
-            self.get_location(name).access_rule = lambda state, need=all_of, alts=any_of, guns=guns: (
-                all(state.has(item, self.player) for item in need)
+            soft = GLITCH_INSTEAD
+            glitch = GLITCH_ITEM
+            self.get_location(name).access_rule = lambda state, need=all_of, alts=any_of, guns=guns, soft=soft, glitch=glitch: (
+                all(
+                    state.has(item, self.player) or (item in soft and state.has(glitch, self.player))
+                    for item in need
+                )
                 and (not alts or any(all(state.has(item, self.player) for item in group) for group in alts))
                 and (not guns or any(state.has(gun, self.player) for gun in guns))
             )
