@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- If the connection drops, checks you already finished are no longer forgotten. An objective or a cheat time you complete while you are disconnected is sent once the link is back. The message about compressed connections does not, by itself, kick you off.
 - In Survival, Start opens the multiplayer pause menu. Leaving that way no longer crashes, and the weapon list no longer says the text is missing.
 - Survival gives you the weapons of the multiplayer set, on the map and at the start. They were blank slots before, so none of them could be used.
 - Leaving Survival returns to the folder. It was showing a failed Dam on Agent.
