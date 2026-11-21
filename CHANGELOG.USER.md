@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- On Dam in 00 Agent, with Mission Tools off, you need a Covert Modem. It is a different find from the Tracker Bug on Frigate. The mission no longer asks you to install the modem before you have found it, and it can be planted once you have it. Generate a new seed.
 - The tracker lists checks you can do again. With a shared weapon inventory it was saying everything reachable was already done.
 - A seed with a shared weapon inventory can be generated again. It was stopping because the Golden Gun had nowhere left to go.
 - People who are not guards no longer pick up a random gun. On Streets that is the pedestrians. On Frigate that is the hostages. They also keep the clothes they have in the original game.

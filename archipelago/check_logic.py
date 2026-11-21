@@ -39,6 +39,13 @@ def run_one(goal, goal_difficulty, checks_mode, bonus, objectives, cheats, split
             return "rejected"
         if data.early_fill(start_items, pool, locs):
             return "ok"
+    if "Covert Modem" in pool:
+        start_items = list(start_items) + ["Covert Modem"]
+        pool = data.progression_pool(locs, start_items)
+        if len(pool) > len(locs):
+            return "rejected"
+        if data.early_fill(start_items, pool, locs):
+            return "ok"
     return "stuck"
 
 
@@ -91,6 +98,21 @@ def main():
     fixed_items = data.starting_items(fixed, diffs, True)
     if not data.early_fill(fixed_items, data.progression_pool(locs, fixed_items), locs):
         raise SystemExit("replacing one of six tool-locked starts did not make the seed finishable")
+
+    tool_map = data.tool_rules((0, 1, 2), 20, True)
+    modem = data.objective_location_name(0, "Install covert modem", 2)
+    backup = data.objective_location_name(0, "Intercept data backup", 2)
+    plant = data.objective_location_name(6, "Plant tracking bug on helicopter", 0)
+    if "Covert Modem" not in tool_map.get(modem, ()) or "Covert Modem" not in tool_map.get(backup, ()):
+        raise SystemExit("Dam 00 Agent modem objectives should need the covert modem")
+    if "Covert Modem" not in tool_map.get(data.location_name(0, 2), ()):
+        raise SystemExit("Dam 00 Agent clear should need the covert modem")
+    if "Tracker Bug" in tool_map.get(modem, ()) or "Covert Modem" in tool_map.get(plant, ()):
+        raise SystemExit("the covert modem and the tracker bug should gate different missions")
+    if "Tracker Bug" not in tool_map.get(plant, ()):
+        raise SystemExit("Frigate should still need the tracker bug")
+    if tool_map.get(data.location_name(0, 0)) or tool_map.get(data.location_name(0, 1)):
+        raise SystemExit("Dam Agent and Secret Agent clears should not need the modem")
 
     if failures:
         print(f"{len(failures)} settings cannot be finished")

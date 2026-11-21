@@ -34,6 +34,9 @@ def main():
     tools = [name for name, _id in data.TOOLS]
     if block(client, "tools") != tools:
         raise SystemExit("tool names differ")
+    for index, (name, item_id) in enumerate(data.TOOLS):
+        if item_id != 640401 + index:
+            raise SystemExit(f"tool id drifted for {name}")
     if data.dossier_id(0) != 640001 or data.weapon_id(23) != 640124:
         raise SystemExit("item ids drifted")
     if data.dossier_diff_id(0, 0) != 640501 or data.dossier_diff_id(19, 2) != 640560:

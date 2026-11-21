@@ -109,6 +109,7 @@ TOOLS = [
     ("Bomb Defuser", 640407),
     ("Tracker Bug", 640408),
     ("Explosive Floppy", 640409),
+    ("Covert Modem", 640410),
 ]
 
 CAMPAIGN_COUNT = 18
@@ -533,6 +534,12 @@ def tool_rules(diffs, mission_count, objective_checks):
     clear(5, 2, (camera, plastique))
 
     bug, defuser = "Tracker Bug", "Bomb Defuser"
+    modem = "Covert Modem"
+    # Dam's door kit is the same cart bug as the Frigate plant. They are
+    # separate items, so finding one does not finish the other mission.
+    objective(0, "Install covert modem", (modem,))
+    objective(0, "Intercept data backup", (modem,))
+    clear(0, 2, (modem,))
     objective(6, "Plant tracking bug on helicopter", (bug,))
     objective(6, "Disarm bridge bomb", (defuser,))
     objective(6, "Disarm engine room bomb", (defuser,))
@@ -680,8 +687,10 @@ def ensure_open_start(starting, diffs, tool_map):
     """Keep one mission whose clear does not need a tool.
 
     A start that is only tool-gated missions has nowhere to place those tools,
-    so the seed cannot be finished. Dam is always open. The replacement stays
-    inside the campaign and keeps the same count.
+    so the seed cannot be finished. Dam on Agent does not need a tool. Dam on
+    00 Agent needs the Covert Modem, so a seed that only checks that difficulty
+    may start on another mission. The replacement stays inside the campaign
+    and keeps the same count.
     """
     starting = list(starting)
     if not tool_map:

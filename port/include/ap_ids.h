@@ -37,7 +37,7 @@
 #define AP_ITEM_PAINT 640311
 #define AP_ITEM_BULLET 640312
 #define AP_ITEM_TOOL(i) (640401 + (i))
-#define AP_TOOL_COUNT 9
+#define AP_TOOL_COUNT 10
 
 #define AP_LOC(mission, difficulty) (641000 + (mission) * 10 + (difficulty))
 #define AP_OBJ(mission, diff, slot) (642000 + (mission) * 40 + (diff) * 10 + (slot))

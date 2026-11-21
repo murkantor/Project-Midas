@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Dam on 00 Agent needs a Covert Modem item (`640410`) when Mission Tools is off. Install covert modem and Intercept data backup were treated as open, so a seed could ask for them before the modem existed. The modem only comes out on Dam, and the Tracker Bug only on Frigate. Each one has a charge when it is received. A 00 Agent seed with split dossiers and no objective checks starts with the modem, because Dam has no spare location for it. Generate a new seed.
 - Universal Tracker can see checks again when weapons are shared. The starting gun is sent without a classification, so every location looked unreachable.
 - Generating a seed with a shared weapon inventory no longer dies on the Golden Gun. The gun you start with, and the timed mine when Caverns needs it, are progression, so the fill can see them. A weapon marked only useful never counts toward a location.
 - Random enemy rolls skip pedestrians and hostages. They wear a combat uniform and spawn with empty hands, so the roll was arming them and could change their look. A script that never shoots, and never hands off to a guard script, stays as it is on the cart. Streets pedestrians and Frigate hostages are the ones this catches.
