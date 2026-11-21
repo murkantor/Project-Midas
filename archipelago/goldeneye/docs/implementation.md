@@ -50,7 +50,7 @@ Vingt missions, index 0 à 19. Dam est 0, Cradle 17, Aztec 18, Egyptian 19. Les 
 | `640101 + arme` | 24 armes, dans l’ordre de `WEAPONS` |
 | `640201`, `640202`, `640203` | Body Armor, Ammo Cache, Ammo Clip |
 | `640301` à `640312` | Camera Alert, Jammed Clip, Slipped on the Ice, Baron Samedi, Greasy Hands, Restart Mission, Tiny Bond, The Living Daylights, I am invisible, DK Mode, Paintball, Single Bullet |
-| `640401` à `640409` | Neuf outils de mission |
+| `640401` à `640410` | Dix outils de mission. Covert Modem est `640410` |
 | `641000 + mission * 10 + difficulté` | Clear de mission. Difficulté 0 Agent, 1 Secret, 2 00 |
 | `642000 + mission * 40 + difficulté * 10 + slot` | Objectif. La bande 3 est le check unique « n’importe quelle difficulté » |
 | `643000 + index` | Cheat. 0–19 temps cible, 20 Magnum, 21 Laser, 22 Golden Gun |
@@ -90,6 +90,7 @@ Active seulement si l’inventaire d’armes est partagé et que Mission Tools e
 
 | Mission | Exigence |
 |---|---|
+| Dam | Covert Modem sur 00 Agent : installer le modem, intercepter la sauvegarde, et le clear. Agent et Secret Agent n’en ont pas besoin |
 | Bunker 1 | Key Analyser et Camera sur les clears. Datathief en plus sur 00 et sur l’objectif de téléchargement |
 | Silo | Camera. Plastique sur 00 et sur « planter les bombes » |
 | Frigate | Tracker Bug. Bomb Defuser sur Secret, 00 et les deux objectifs de désamorçage |
@@ -102,6 +103,8 @@ Active seulement si l’inventaire d’armes est partagé et que Mission Tools e
 Timed Mine est l’arme déjà dans le pool, pas un outil `6404xx`.
 
 Avec l’inventaire partagé, Egyptian et « Defeat Baron Samedi » exigent en plus le Golden Gun. Le ramasser dans le temple ne le met pas dans cet inventaire, et Baron Samedi ne meurt qu’avec. Une seed à un seul check par mission, sans objectifs ni cheats, n’a pas de place pour le pistolet en plus du dossier : il est alors donné au départ.
+
+Covert Modem et Tracker Bug sont deux objets. Le premier ne sort que sur Dam, le second que sur Frigate. Les deux posent le même bug de la cartouche, avec une charge. Une seed en 00 Agent seul, dossiers séparés, sans objectifs, n’a pas de place pour le modem en plus du dossier de Dam : il est alors donné au départ.
 
 Si les dossiers ne sont pas séparés par difficulté, les cheats de temps peuvent viser une difficulté qui n’est pas un check de mission. La logique des outils couvre alors les trois difficultés. Si les dossiers sont séparés, une difficulté hors check n’est pas jouable, et son cheat n’est pas dans la seed.
 
@@ -133,7 +136,7 @@ La console tilde accepte `ap` : status, connect, disconnect, host, port, tls, sl
 |---|---|
 | Dossier | Débloque la mission, ou une seule difficulté si les dossiers sont séparés |
 | Arme | Ajoutée à l’inventaire Archipelago et à la montre si une mission est en cours |
-| Outil `6404xx` | Ajouté à la montre. Gardé d’une mission à l’autre et redonné au chargement |
+| Outil `6404xx` | Ajouté à la montre et redonné au chargement, avec une charge s’il s’en pose une. Covert Modem ne sort que sur Dam, Tracker Bug que sur Frigate |
 | Body Armor | Stocké. Haut de l’écran, touche par défaut F5. Ne se consomme pas si l’armure est déjà portée. Joue le son de ramassage |
 | Ammo Cache | Stocké. Touche par défaut F6. Ajoute 50 munitions de chaque type. Un type qui ne peut pas en porter autant s’arrête à son maximum |
 | Ammo Clip | Un chargeur de l’arme en main. Rien si les poings sont équipés. Hors mission, attend le début de la suivante |
@@ -172,7 +175,7 @@ Au début de mission, `apApplyLoadout` redonne les armes et les outils possédé
 
 Chaque type d’arme à feu démarre à 100 balles de réserve, le montant que la cartouche donne à l’arme de départ, plafonné au maximum du type. Grenades, roquettes et mines démarrent à un chargeur. Équiper l’arme charge un chargeur depuis cette réserve.
 
-La montre de la cartouche a 30 cases. `prop.c` en ajoute 48 quand une seed est connectée, pour les 24 armes, les 9 outils, la détente des mines, et des doublons. Sans ça, la GoldenEye Key n’entrait plus une fois les armes reçues.
+La montre de la cartouche a 30 cases. `prop.c` en ajoute 48 quand une seed est connectée, pour les 24 armes, les 10 outils, la détente des mines, et des doublons. Sans ça, la GoldenEye Key n’entrait plus une fois les armes reçues.
 
 ## Checks
 

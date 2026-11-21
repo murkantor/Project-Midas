@@ -159,6 +159,7 @@ static const char *const kTool[AP_TOOL_COUNT] = {
     "Bomb Defuser",
     "Tracker Bug",
     "Explosive Floppy",
+    "Covert Modem",
 };
 /* AP_SYNC:end */
 
@@ -199,6 +200,14 @@ static const ITEM_IDS kToolId[AP_TOOL_COUNT] = {
     ITEM_BOMBDEFUSER,
     ITEM_BUG,
     ITEM_EXPLOSIVEFLOPPY,
+    ITEM_BUG,
+};
+/* -1 on every mission. The two bugs are one cart item and stay separate here. */
+static const s8 kToolMission[AP_TOOL_COUNT] = {
+    -1, -1, -1, -1, -1, -1, -1,
+    6, /* Tracker Bug, Frigate */
+    -1,
+    0, /* Covert Modem, Dam */
 };
 
 static const s32 kLevelId[AP_MISSION_COUNT] = {
@@ -417,6 +426,22 @@ static int inMission(void)
         return 0;
     }
     return missionIndex((int) bossGetStageNum()) >= 0;
+}
+
+static int toolFitsMission(int tool)
+{
+    int mission;
+
+    if (tool < 0 || tool >= AP_TOOL_COUNT)
+    {
+        return 0;
+    }
+    if (kToolMission[tool] < 0)
+    {
+        return 1;
+    }
+    mission = missionIndex((int) bossGetStageNum());
+    return mission == kToolMission[tool];
 }
 
 static int sQuietNotify;
@@ -1615,6 +1640,8 @@ static void flushPending(void)
     }
 }
 
+static void grantKitItem(int itemId);
+
 static void sideEffect(int id, int player, int flags)
 {
     char name[64];
@@ -1660,9 +1687,9 @@ static void sideEffect(int id, int player, int flags)
     }
     if (id >= AP_ITEM_TOOL(0) && id < AP_ITEM_TOOL(AP_TOOL_COUNT))
     {
-        if (inMission())
+        if (inMission() && toolFitsMission(id - AP_ITEM_TOOL(0)))
         {
-            bondinvAddInvItem(kToolId[id - AP_ITEM_TOOL(0)]);
+            grantKitItem(kToolId[id - AP_ITEM_TOOL(0)]);
         }
         toastItem(line, flags);
         return;
@@ -4158,10 +4185,10 @@ void apApplyLoadout(void)
     }
     for (i = 0; i < AP_TOOL_COUNT; i++)
     {
-        if (sTools & (1u << i))
+        if ((sTools & (1u << i)) && toolFitsMission(i))
         {
-            weaponLoadProjectileModels(kToolId[i]);
-            bondinvAddInvItem(kToolId[i]);
+            /* The door kit's one charge. A bug with an empty reserve cannot be planted. */
+            grantKitItem(kToolId[i]);
         }
     }
     if (sGlobalWeapons)

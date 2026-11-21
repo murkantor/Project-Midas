@@ -250,6 +250,16 @@ class GoldenEyeWorld(World):
                 tool_names = [name for name in tool_names if name != "Golden Gun"]
                 if "Golden Gun" in catalog:
                     catalog.remove("Golden Gun")
+            if (
+                not early_fill(owned_logic, progression_pool(self.rules, owned_logic), self.rules)
+                and "Covert Modem" not in owned_logic
+                and "Covert Modem" in progression_pool(self.rules, owned_logic)
+            ):
+                # 00 Agent only, with split dossiers and no objective checks, has
+                # one Dam location. It cannot hold the dossier and the modem.
+                self.multiworld.push_precollected(self.create_item("Covert Modem"))
+                owned_logic.append("Covert Modem")
+                tool_names = [name for name in tool_names if name != "Covert Modem"]
             if not early_fill(owned_logic, progression_pool(self.rules, owned_logic), self.rules):
                 raise OptionError(
                     "Project Midas - GE 007 cannot order these items so every location stays "

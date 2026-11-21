@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- On Dam in 00 Agent, with Mission Tools off, you need a Covert Modem. It is a different find from the Tracker Bug on Frigate. The mission no longer asks you to install the modem before you have found it, and it can be planted once you have it. Generate a new seed.
 - In Survival, Start opens the multiplayer pause menu. Leaving that way no longer crashes, and the weapon list no longer says the text is missing.
 - Survival gives you the weapons of the multiplayer set, on the map and at the start. They were blank slots before, so none of them could be used.
 - Leaving Survival returns to the folder. It was showing a failed Dam on Agent.

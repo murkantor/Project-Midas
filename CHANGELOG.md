@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Dam on 00 Agent needs a Covert Modem item (`640410`) when Mission Tools is off. Install covert modem and Intercept data backup were treated as open, so a seed could ask for them before the modem existed. The modem only comes out on Dam, and the Tracker Bug only on Frigate. Each one has a charge when it is received. A 00 Agent seed with split dossiers and no objective checks starts with the modem, because Dam has no spare location for it. Generate a new seed.
 - Survival uses the multiplayer pause menu. The solo watch asked for a text bank the arena does not load, and leaving through it opened the mission-failed screen with a null briefing name.
 - Survival places the multiplayer weapon set. The arena pads and the guns you start with were left as raw slot numbers, so the watch had no name for them and they could not be used.
 - Leaving Survival returns to the folder. It was opening the mission-failed screen, and an arena has no briefing, so that screen was Dam on Agent.
