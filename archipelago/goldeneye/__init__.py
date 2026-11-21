@@ -144,6 +144,11 @@ class GoldenEyeWorld(World):
         kind = item_kind(name)
         if name == "Golden Gun" and bool(self.options.global_weapons) and self.mission_count > 19:
             kind = "progression"
+        # The fill only records advancement items. A useful gun is invisible to
+        # every location rule, so the firearm this seed counts on, and a mine a
+        # mission requires, have to be progression or nothing is reachable.
+        if name in getattr(self, "forced_progression", ()):
+            kind = "progression"
         return GEItem(name, ITEM_CLASS[kind], self.item_name_to_id[name], self.player)
 
     def create_regions(self):
@@ -167,6 +172,7 @@ class GoldenEyeWorld(World):
                 menu.connect(region, rule=lambda state, needed=dossier: state.has(needed, self.player))
 
     def create_items(self):
+        self.forced_progression = set()
         start_n = min(int(self.options.starting_missions), CAMPAIGN_COUNT)
         starting = self.random.sample(range(CAMPAIGN_COUNT), start_n)
         starting = ensure_open_start(starting, self.check_diffs, self.tool_map)
@@ -219,6 +225,8 @@ class GoldenEyeWorld(World):
                 # Solo has no other world's first checks to hold that gun.
                 start_pool = [name for name in start_pool if name in FIREARMS]
             start_gun = self.random.choice(start_pool)
+            if start_gun in FIREARMS:
+                self.forced_progression.add(start_gun)
             self.multiworld.push_precollected(self.create_item(start_gun))
             owned_logic.append(start_gun)
             if start_gun in catalog:
@@ -228,6 +236,7 @@ class GoldenEyeWorld(World):
             if start_gun not in FIREARMS:
                 # Golden Gun stays a normal progression item for Egyptian.
                 firearm = self.random.choice([name for name in FIREARMS if name != "Golden Gun"])
+                self.forced_progression.add(firearm)
                 early = self.multiworld.early_items.setdefault(self.player, {})
                 early[firearm] = early.get(firearm, 0) + 1
                 # Our own reachability check runs before the multiworld fill.
@@ -275,6 +284,8 @@ class GoldenEyeWorld(World):
         catalog += ["DK Mode"] * 2
         catalog += ["Paintball"] * 2
         catalog += ["Single Bullet"] * 2
+        if "Timed Mine" in tool_names:
+            self.forced_progression.add("Timed Mine")
         filler_n = rest - len(tool_names)
         pad = 0
         while len(catalog) < filler_n:

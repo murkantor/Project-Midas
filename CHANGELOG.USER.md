@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- A seed with a shared weapon inventory can be generated again. It was stopping because the Golden Gun had nowhere left to go.
 - People who are not guards no longer pick up a random gun. On Streets that is the pedestrians. On Frigate that is the hostages. They also keep the clothes they have in the original game.
 - Guards no longer spawn holding a hand grenade they cannot throw. They can still be given a grenade launcher.
 - If the connection drops, checks you already finished are no longer forgotten. An objective or a cheat time you complete while you are disconnected is sent once the link is back. The message about compressed connections does not, by itself, kick you off.
