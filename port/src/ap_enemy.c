@@ -56,11 +56,12 @@ static const s32 kBodies[] = {
 };
 
 /* Anything a generic enemy can already be handed. Gadgets are absent on purpose.
- * Knives, mines, the Golden Gun, and the Silver and Gold PP7 stay in the
- * table so a seed's other rolls keep their index. weaponPick never hands
- * them out. A guard with a knife or a mine has no behaviour for it and just
- * runs. A remote mine can also stick to the Surface 2 helicopter. The Golden
- * Gun and the two cheat PP7s end a fight in one shot. */
+ * Knives, the hand grenade, mines, the Golden Gun, and the Silver and Gold
+ * PP7 stay in the table so a seed's other rolls keep their index. weaponPick
+ * never hands them out. A guard with a knife, a hand grenade, or a mine has
+ * no behaviour for it and just runs. The grenade launcher stays: that one
+ * he can fire. A remote mine can also stick to the Surface 2 helicopter.
+ * The Golden Gun and the two cheat PP7s end a fight in one shot. */
 static const struct {
     s32 item;
     s32 prop;
@@ -293,7 +294,7 @@ static int isWeaponGive(int item)
 
 static int heldBack(int item)
 {
-    if (item == ITEM_KNIFE || item == ITEM_THROWKNIFE
+    if (item == ITEM_KNIFE || item == ITEM_THROWKNIFE || item == ITEM_GRENADE
         || item == ITEM_TIMEDMINE || item == ITEM_PROXIMITYMINE || item == ITEM_REMOTEMINE)
     {
         return 1;
