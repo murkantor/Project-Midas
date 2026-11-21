@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- The tracker lists checks you can do again. With a shared weapon inventory it was saying everything reachable was already done.
 - In Survival, Start opens the multiplayer pause menu. Leaving that way no longer crashes, and the weapon list no longer says the text is missing.
 - Survival gives you the weapons of the multiplayer set, on the map and at the start. They were blank slots before, so none of them could be used.
 - Leaving Survival returns to the folder. It was showing a failed Dam on Agent.
