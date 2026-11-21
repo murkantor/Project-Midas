@@ -280,7 +280,8 @@ void expand_09_characters(s32 stageid, GuardRecord *arg1, s32 arg2)
             int nh = -1;
 
             apEligible = apEnemyPlan(bodyid, arg1->BodyID == 0xFFFF, (int) arg1->HeadID,
-                                     (arg1->bitflags & 8) != 0, (int) arg1->chrnum, &nb, &nh);
+                                     (arg1->bitflags & 8) != 0, (int) arg1->chrnum,
+                                     (int) arg1->AIListID, &nb, &nh);
             if (apEligible)
             {
                 bodyid = nb;
@@ -11281,7 +11282,8 @@ PropRecord *chrSpawnAtCoord(s32 bodynum, s32 headnum, coord3d *pos, StandTile *s
             int nb = bodynum;
             int nh = -1;
 
-            apEligible = apEnemyPlan(bodynum, 0, headnum, 0, -1, &nb, &nh);
+            apEligible = apEnemyPlan(bodynum, 0, headnum, 0, -1,
+                                     (ailist != NULL) ? ailist->ID : -1, &nb, &nh);
             if (apEligible)
             {
                 bodynum = nb;

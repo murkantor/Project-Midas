@@ -13,8 +13,10 @@
 
 #include "boss.h"
 #include "game/chr.h"
+#include "game/chrai.h"
 #include "game/objecthandler.h"
 #include "port_console.h"
+#include <bondaicommands.h>
 
 #define AP_ENEMY_OFF 0
 #define AP_ENEMY_GROUPED 1
@@ -354,8 +356,137 @@ void apEnemySetOptions(int skins, int heads, int weapons, int accuracy, int musi
     sLethal = lethal ? 1 : 0;
 }
 
+/* Global lists a guard actually fights with. Idle, dead, and keyboard lists are not. */
+static int globalFights(int id)
+{
+    switch (id)
+    {
+    case GAILIST_AIM_AT_BOND:
+    case GAILIST_STANDARD_GUARD:
+    case GAILIST_SIMPLE_GUARD_DEAF:
+    case GAILIST_ATTACK_BOND:
+    case GAILIST_SIMPLE_GUARD:
+    case GAILIST_RUN_TO_BOND:
+    case GAILIST_SIMPLE_GUARD_ALARM_RAISER:
+    case GAILIST_STARTLE_AND_RUN_TO_BOND:
+    case GAILIST_TRY_CLONE_SEND_OR_RUN_TO_BOND:
+    case GAILIST_STANDARD_CLONE:
+    case GAILIST_PERSISTENTLY_CHASE_AND_ATTACK_BOND:
+    case GAILIST_DRAW_TT33_AND_ATTCK_BOND:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int commandFights(int cmd)
+{
+    return cmd == AI_TRYFiringWalk
+        || cmd == AI_TRYFiringRun
+        || cmd == AI_TRYFiringRoll
+        || cmd == AI_TRYFireOrAimAtTarget
+        || cmd == AI_TRYFireOrAimAtTargetKneel
+        || cmd == AI_TRYFireOrAimAtTargetUpdate
+        || cmd == AI_TRYThrowingGrenade;
+}
+
+/* The id in a jump is stored big-endian. ntohs is what the interpreter uses. */
+static int aiTarget(const u8 *list, int off)
+{
+    return ((int) list[off] << 8) | (int) list[off + 1];
+}
+
+static int listFights(int id, int depth, int *seen, int *seenCount)
+{
+    AIRecord *rec;
+    u8 *list;
+    int off;
+    int steps;
+    int i;
+
+    if (depth > 8)
+    {
+        return 1;
+    }
+    for (i = 0; i < *seenCount; i++)
+    {
+        if (seen[i] == id)
+        {
+            return 0;
+        }
+    }
+    if (*seenCount < 24)
+    {
+        seen[(*seenCount)++] = id;
+    }
+    if (isGlobalAIListID(id))
+    {
+        return globalFights(id);
+    }
+    if (isBGAIListID(id))
+    {
+        return 0;
+    }
+    rec = ailistFindById(id);
+    if (rec == NULL)
+    {
+        return 1;
+    }
+    list = (u8 *) rec;
+    off = 0;
+    for (steps = 0; steps < 400; steps++)
+    {
+        int cmd = list[off];
+        int size = chraiitemsize(list, off);
+
+        if (cmd == AI_EndList)
+        {
+            return 0;
+        }
+        if (commandFights(cmd))
+        {
+            return 1;
+        }
+        if (cmd == AI_SetChrAiList && size >= 4)
+        {
+            if (list[off + 1] == (u8) CHR_SELF
+                && listFights(aiTarget(list, off + 2), depth + 1, seen, seenCount))
+            {
+                return 1;
+            }
+        }
+        else if (cmd == AI_SetReturnAiList && size >= 3)
+        {
+            if (listFights(aiTarget(list, off + 1), depth + 1, seen, seenCount))
+            {
+                return 1;
+            }
+        }
+        if (size <= 0)
+        {
+            return 1;
+        }
+        off += size;
+    }
+    return 1;
+}
+
+/* A pedestrian or a hostage can wear a combat uniform and still spawn with
+ * empty hands. Arm-if-bare was the path that handed them a rolled gun. */
+static int bystanderAi(int aiListId)
+{
+    int seen[24];
+    int seenCount = 0;
+
+    if (aiListId < 0)
+    {
+        return 0;
+    }
+    return !listFights(aiListId, 0, seen, &seenCount);
+}
+
 int apEnemyPlan(int body, int bodyRandom, int explicitHead, int invincible, int chrnum,
-                int *outBody, int *outHead)
+                int aiListId, int *outBody, int *outHead)
 {
     int next;
     int who;
@@ -367,6 +498,10 @@ int apEnemyPlan(int body, int bodyRandom, int explicitHead, int invincible, int 
         return 0;
     }
     if (!sSkins && !sHeads && !sWeapons && !sAccuracy)
+    {
+        return 0;
+    }
+    if (bystanderAi(aiListId))
     {
         return 0;
     }

@@ -208,7 +208,7 @@ Les compteurs restent en haut à gauche pendant une mission solo : quantité, et
 
 Le tirage est un hash FNV du nom de seed, du numéro de mission et d’un sel. En groupé, le sel est le même pour toute la mission. En chaotic, le sel est le slot du garde : deux gardes qui partagent un numéro de setup ne tirent plus la même chose, et un garde qui apparaît pendant la mission non plus. Recharger la mission refait le même tirage, parce que les slots se remplissent dans le même ordre.
 
-Ne sont pas touchés : un personnage invincible du setup, un corps qui n’est pas un uniforme de combat, une tête nommée. Scientifiques, civils et alliés à tête unique restent ceux de la cartouche.
+Ne sont pas touchés : un personnage invincible du setup, un corps qui n’est pas un uniforme de combat, une tête nommée, et un script qui ne tire jamais et ne passe jamais la main à un script de garde. Un piéton ou un otage peut porter un uniforme de combat et apparaître sans arme : Streets et Frigate sont les cas visibles. Scientifiques, civils et alliés à tête unique restent ceux de la cartouche.
 
 - Skins : off, un uniforme pour toute la mission, ou un uniforme par garde.
 - Têtes : off, une tête masculine et une tête féminine pour la mission, ou une tête par garde.

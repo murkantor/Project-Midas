@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Random enemy rolls skip pedestrians and hostages. They wear a combat uniform and spawn with empty hands, so the roll was arming them and could change their look. A script that never shoots, and never hands off to a guard script, stays as it is on the cart. Streets pedestrians and Frigate hostages are the ones this catches.
 - Survival uses the multiplayer pause menu. The solo watch asked for a text bank the arena does not load, and leaving through it opened the mission-failed screen with a null briefing name.
 - Survival places the multiplayer weapon set. The arena pads and the guns you start with were left as raw slot numbers, so the watch had no name for them and they could not be used.
 - Leaving Survival returns to the folder. It was opening the mission-failed screen, and an arena has no briefing, so that screen was Dam on Agent.
