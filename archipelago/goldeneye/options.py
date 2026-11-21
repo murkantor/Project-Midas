@@ -140,10 +140,11 @@ class EnemyHeads(Choice):
 
 class EnemyWeapons(Choice):
     """Hard. Enemies can be given any weapon a generic enemy can
-    already hold: guns, grenades, and launchers. Bond's gadgets, knives,
-    and mines stay out. A guard does not know what to do with a knife or a
-    mine, so he just runs. Remote mines stay out for a second reason: a guard
-    who throws one can spoil the Surface 2 helicopter objective.
+    already hold: guns and launchers. Bond's gadgets, knives, hand
+    grenades, and mines stay out. A guard does not know what to do with a
+    knife, a hand grenade, or a mine, so he just runs. The grenade
+    launcher stays in the mix. Remote mines stay out for a second reason:
+    a guard who throws one can spoil the Surface 2 helicopter objective.
 
     Off leaves the cart's weapons. Grouped gives every enemy in
     the mission the same weapon. Chaotic rolls each enemy on their own,

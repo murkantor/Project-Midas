@@ -212,7 +212,7 @@ Ne sont pas touchés : un personnage invincible du setup, un corps qui n’est p
 
 - Skins : off, un uniforme pour toute la mission, ou un uniforme par garde.
 - Têtes : off, une tête masculine et une tête féminine pour la mission, ou une tête par garde.
-- Armes : off, tout le monde pareil, ou chacun le sien. Le tirage remplace aussi l’arme posée dans le setup. Pas de gadgets, pas de couteaux, pas de mines. Le Golden Gun, le Silver PP7 et le Gold PP7 restent dehors sauf si `allow_lethal_weapons` est on. Un seul coup suffit.
+- Armes : off, tout le monde pareil, ou chacun le sien. Le tirage remplace aussi l’arme posée dans le setup. Pas de gadgets, pas de couteaux, pas de grenade à main, pas de mines. Le lance-grenades reste dans le tirage. Le Golden Gun, le Silver PP7 et le Gold PP7 restent dehors sauf si `allow_lethal_weapons` est on. Un seul coup suffit.
 - Précision : huit paliers, de presque jamais toucher à très létal. Les personnages nommés gardent la valeur de la cartouche. Un garde sans arme après le tirage en reçoit une.
 - Musique : la piste principale de la mission est une autre piste de la cartouche. Les stingers d’action restent.
 
