@@ -14,9 +14,12 @@ void apEnemySetOptions(int skins, int heads, int weapons, int accuracy, int musi
  * *outBody is the body to spawn. *outHead is a head id, or -1 to keep the cart's head.
  * bodyRandom is 1 when the setup asked for a random body (0xFFFF).
  * explicitHead is the setup head, or a negative value when the cart picks one.
+ * aiListId is the guard's script. Negative means the caller does not know it.
+ * A script that never shoots, and never hands off to one that does, is not rolled:
+ * Streets pedestrians and Frigate hostages wear a combat uniform and spawn unarmed.
  */
 int apEnemyPlan(int body, int bodyRandom, int explicitHead, int invincible, int chrnum,
-                int *outBody, int *outHead);
+                int aiListId, int *outBody, int *outHead);
 
 /* Remember that this chr is in the roll. Call once, after the chr exists. */
 void apEnemyCommit(void *chr);

@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- People who are not guards no longer pick up a random gun. On Streets that is the pedestrians. On Frigate that is the hostages. They also keep the clothes they have in the original game.
 - In Survival, Start opens the multiplayer pause menu. Leaving that way no longer crashes, and the weapon list no longer says the text is missing.
 - Survival gives you the weapons of the multiplayer set, on the map and at the start. They were blank slots before, so none of them could be used.
 - Leaving Survival returns to the folder. It was showing a failed Dam on Agent.
