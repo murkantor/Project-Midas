@@ -8,6 +8,7 @@
 
 ### Changed
 
+- The world to copy into Archipelago is Project Midas. The older copy of that world is gone.
 - Survival is not on the folder for this version.
 - The opening screen and the Archipelago login show the version, v1.0.1.
 - A timed trap no longer ends when the mission does. It waits through the menus and continues on the next mission.
