@@ -11282,8 +11282,18 @@ PropRecord *chrSpawnAtCoord(s32 bodynum, s32 headnum, coord3d *pos, StandTile *s
             int nb = bodynum;
             int nh = -1;
 
-            apEligible = apEnemyPlan(bodynum, 0, headnum, 0, -1,
-                                     (ailist != NULL) ? ailist->ID : -1, &nb, &nh);
+            /* Callers pass the script itself. ailist->ID would read bytes out of
+             * that script, so a Streets pedestrian could be armed and a guard
+             * spawned beside him could keep the gun the script hands out. */
+            s32 aiId = -1;
+
+            if (ailist != NULL)
+            {
+                bool isGlobal = FALSE;
+
+                aiId = chraiGetAIListID((AIRecord *) ailist, &isGlobal);
+            }
+            apEligible = apEnemyPlan(bodynum, 0, headnum, 0, -1, aiId, &nb, &nh);
             if (apEligible)
             {
                 bodynum = nb;
