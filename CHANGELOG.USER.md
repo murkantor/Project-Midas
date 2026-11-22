@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- On Streets, people who are not guards no longer carry a gun. Guards who show up during the mission get a random weapon, instead of the one the level always gave them.
 - On Caverns, Secret Agent and 00 Agent can be finished without a timed mine. Archives never asks for the watch magnet. On Train, the watch laser is still the practical way through. Blasting the floor plate off with ammunition is possible, and the tracker can list that harder route on its own. The Aztec disk is called Guidance Data. Generate a new seed.
 - On Dam in 00 Agent, with Mission Tools off, you need a Covert Modem. It is a different find from the Tracker Bug on Frigate. The mission no longer asks you to install the modem before you have found it, and it can be planted once you have it. Generate a new seed.
 - The tracker lists checks you can do again. With a shared weapon inventory it was saying everything reachable was already done.

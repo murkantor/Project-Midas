@@ -486,6 +486,25 @@ static int bystanderAi(int aiListId)
     return !listFights(aiListId, 0, seen, &seenCount);
 }
 
+/* The chr holds the script pointer. Reading an id out of that pointer is how
+ * a spawned pedestrian was armed. Look the pointer up instead. */
+static int scriptBystander(ChrRecord *chr)
+{
+    bool isGlobal = FALSE;
+    int id;
+
+    if (chr == NULL || chr->ailist == NULL)
+    {
+        return 0;
+    }
+    id = chraiGetAIListID(chr->ailist, &isGlobal);
+    if (id < 0)
+    {
+        return 0;
+    }
+    return bystanderAi(id);
+}
+
 int apEnemyPlan(int body, int bodyRandom, int explicitHead, int invincible, int chrnum,
                 int aiListId, int *outBody, int *outHead)
 {
@@ -578,7 +597,7 @@ int apEnemyTakeGive(void *chrp, int model, int item, int flags, void **outProp)
     {
         *outProp = NULL;
     }
-    if (!ready() || sWeapons == AP_ENEMY_OFF || !marked(chr) || !isWeaponGive(item))
+    if (!ready() || sWeapons == AP_ENEMY_OFF || !marked(chr) || !isWeaponGive(item) || scriptBystander(chr))
     {
         return 0;
     }
@@ -619,7 +638,7 @@ int apEnemyRewriteAssigned(void *chrp, int *item, int *propModel)
     {
         return 0;
     }
-    if (!marked(chr))
+    if (!marked(chr) || scriptBystander(chr))
     {
         return 0;
     }
@@ -681,7 +700,7 @@ void apEnemyArmIfBare(void *chrp)
         sSpareNext = 0;
         return;
     }
-    if (!ready() || sWeapons == AP_ENEMY_OFF || !marked(chr))
+    if (!ready() || sWeapons == AP_ENEMY_OFF || !marked(chr) || scriptBystander(chr))
     {
         return;
     }

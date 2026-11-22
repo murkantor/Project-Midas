@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- People spawned during a mission were judged from bytes inside their script. On Streets that put a gun on pedestrians, and some guards kept the weapon the script always hands out. Those guards now get the rolled weapon. Pedestrians stay unarmed.
 - With Mission Tools off, Caverns on Secret Agent and 00 Agent no longer needs a Timed Mine, and Archives never needs the Watch Magnet. Train still requires the Watch Laser for a normal seed. Shooting the floor plate off is listed by Universal Tracker as glitched logic. Aztec's disk is Guidance Data (`640409`) and only comes out on Aztec. Generate a new seed.
 - Dam on 00 Agent needs a Covert Modem item (`640410`) when Mission Tools is off. Install covert modem and Intercept data backup were treated as open, so a seed could ask for them before the modem existed. The modem only comes out on Dam, and the Tracker Bug only on Frigate. Each one has a charge when it is received. A 00 Agent seed with split dossiers and no objective checks starts with the modem, because Dam has no spare location for it. Generate a new seed.
 - Universal Tracker can see checks again when weapons are shared. The starting gun is sent without a classification, so every location looked unreachable.
