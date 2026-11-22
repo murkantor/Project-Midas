@@ -8,7 +8,7 @@ a setting only when that placement cannot reach every location.
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "goldeneye"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "projectmidas"))
 
 import data  # noqa: E402
 
