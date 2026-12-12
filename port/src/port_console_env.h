@@ -97,6 +97,7 @@ static const char *const sPortConEnvNames[] = {
     "GE_HIGHSCAN",
     "GE_HUDEDGES",
     "GE_HUDGAUGE",
+    "GE_HUDSCALE",
     "GE_HWCAL",
     "GE_HWDBG",
     "GE_HWMIPMAPS",
@@ -294,6 +295,7 @@ static const char *const sPortConEnvNames[] = {
     "GE_WINDOW",
     "GE_XHAIRAT",
     "GE_XHAIRDBG",
+    "GE_XHAIRQUANT",
     "GE_XINPUT",
     "GE_XLU_CENSUS",
     "GE_XLU_DEPTHKEY",
@@ -303,6 +305,7 @@ static const char *const sPortConEnvNames[] = {
     "GE_XLU_ROOMMEAN",
     "GE_XLU_ROOMUNITS",
     "GE_XLU_ZBIAS",
+    "GE_RANDOMBLOOD"
 };
 
 #endif /* PORT_CONSOLE_ENV_H */
