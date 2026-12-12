@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-12
+
+Copy the Project Midas world into Archipelago and generate a new seed. A seed from before this version is missing the Covert Modem, and the Aztec disk still has its old name. Restart the tracker after you replace the world. The connection can still drop. Checks you finish while it is down are sent when you are back.
+
 ### Removed
 
 - The Living Daylights no longer shows up in a seed. The flag is not visible when you play alone, and the trap only took the gun away. The test page can still fire it.

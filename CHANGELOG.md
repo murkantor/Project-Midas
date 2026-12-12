@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-12
+
+Install `projectmidas.apworld` and generate a new seed. A seed from before this version has no Covert Modem, and Aztec's disk is still named Explosive Floppy. Restart Universal Tracker after replacing the world. A connection can still drop. Checks finished while it is down are sent when it returns.
+
 ### Removed
 
 - The Living Daylights is not placed in seeds. In solo the flag is attached to Bond's body, which is not drawn, so the trap only removes the gun. The item and the AP Debug page still fire it.
@@ -20,7 +24,7 @@
 - With Mission Tools off, Caverns on Secret Agent and 00 Agent no longer needs a Timed Mine, and Archives never needs the Watch Magnet. Train still requires the Watch Laser for a normal seed. Shooting the floor plate off is listed by Universal Tracker as glitched logic. Aztec's disk is Guidance Data (`640409`) and only comes out on Aztec. Generate a new seed.
 - Dam on 00 Agent needs a Covert Modem item (`640410`) when Mission Tools is off. Install covert modem and Intercept data backup were treated as open, so a seed could ask for them before the modem existed. The modem only comes out on Dam, and the Tracker Bug only on Frigate. Each one has a charge when it is received. A 00 Agent seed with split dossiers and no objective checks starts with the modem, because Dam has no spare location for it. Generate a new seed.
 - Universal Tracker can see checks again when weapons are shared. The starting gun is sent without a classification, so every location looked unreachable.
-- Generating a seed with a shared weapon inventory no longer dies on the Golden Gun. The gun you start with, and the timed mine when Caverns needs it, are progression, so the fill can see them. A weapon marked only useful never counts toward a location.
+- Generating a seed with a shared weapon inventory no longer dies on the Golden Gun. The gun you start with is progression, so the fill can see it. A weapon marked only useful never counts toward a location.
 - Random enemy rolls skip pedestrians and hostages. They wear a combat uniform and spawn with empty hands, so the roll was arming them and could change their look. A script that never shoots, and never hands off to a guard script, stays as it is on the cart. Streets pedestrians and Frigate hostages are the ones this catches.
 - Random enemy weapons no longer hand out a hand grenade. A guard who was given one had no behaviour for it and just ran. The grenade launcher stays in the mix. The grenade remains in the roll table so the other weapons keep their index.
 - A dropped Archipelago connection no longer throws away checks the room has not stored yet. An objective or a cheat time completed while the socket is down is kept and sent when the link returns. A long list of checks is sent in several packets instead of being cut off. The server warning about compressed websockets is only a warning. On Windows the receive buffer is larger, so a big datapackage is less likely to close the socket.
