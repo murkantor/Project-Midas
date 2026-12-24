@@ -6042,6 +6042,10 @@ s32 chrlvSetSubroty(ChrRecord *self, s32 arg1, f32 arg2, f32 arg3, f32 arg4)
  *
  * Address 0x7F02C4C0.
 */
+#define PORT_BARREL_SLOTS 256
+static f32 s_PortBarrel[PORT_BARREL_SLOTS];       /* Co-Op: chr's last barrel correction (radians), */
+static s8 s_PortBarrelTarget[PORT_BARREL_SLOTS];  /* the player it was measured against, */
+static s32 s_PortBarrelTime[PORT_BARREL_SLOTS];   /* and when (g_GlobalTimer) */
 s32 chrlvUpdateAimendsideback(ChrRecord *self, struct weapon_firing_animation_table *arg1, s32 arg2, s32 arg3, f32 arg4)
 {
     f32 sp164; // sp356
@@ -6213,6 +6217,28 @@ s32 chrlvUpdateAimendsideback(ChrRecord *self, struct weapon_firing_animation_ta
                 weapon_prop = chrGetEquippedWeaponProp(self, GUNLEFT);
             }
 
+            /* Co-Op: the barrel correction turns the gun's matrices (camera
+             * space, per-frame memory) back into the world with a camera. The
+             * AI runs at the top of a viewport pass, before that pass builds
+             * them, and the passes run per player in a shuffled order: in the
+             * other player's pass (a guard aiming at the remote player on an
+             * online host) the matrices were the first pass's, already reused,
+             * and the target's camera is not the one that built them. The
+             * barrel came out anywhere and the aim target flipped between the
+             * clamp and the true angle tick to tick - the torso / gun swung
+             * left and right. The correction is measured only where the
+             * matrices are this pass's player's own; other passes reuse the
+             * last measured one (portBarrel). */
+            const s32 portPass = (g_PortCoopRenderPlayer >= 0) ? g_PortCoopRenderPlayer : get_cur_playernum();
+            const s32 portMtxPl = portCoopActive() ? portChrMtxPlayer(self) : portPass;
+            const s32 portSlot = (s32) (self - g_ChrSlots);
+            const s32 portSlotOk = (g_ChrSlots != NULL && portSlot >= 0 && portSlot < g_NumChrSlots && portSlot < PORT_BARREL_SLOTS);
+            const f32 portT0 = atan2f(dx, dz);
+            Mtxf *portCam = !portCoopActive() ? currentPlayerGetMatrix10EC()
+                : (portMtxPl == portPass && portPass >= 0 && portPass < MAX_PLAYER_COUNT && g_playerPointers[portPass] != NULL)
+                ? g_playerPointers[portPass]->field_10EC : NULL;
+            s32 portMeasured = 0;
+#define currentPlayerGetMatrix10EC() portCam
             // This if block is a slight modification of @see sub_GAME_7F02D630.
             if ((weapon_prop != NULL) && (weapon_prop->flags & 2) && (dxdydz_square < 1000000.0f)
                 /* PORT: a viewport whose camera has not had a previous frame
@@ -6268,6 +6294,27 @@ s32 chrlvUpdateAimendsideback(ChrRecord *self, struct weapon_firing_animation_ta
                     chrlvLineLineIntersection(&self_prop->pos, &sp44, &sp104, &sp50, &sp5C);
                     dx = current_player_pos->f[0] - sp5C.f[0];
                     dz = current_player_pos->f[2] - sp5C.f[2];
+                    portMeasured = 1;
+                }
+            }
+#undef currentPlayerGetMatrix10EC
+            if (portCoopActive() && portSlotOk)
+            {
+                if (portMeasured)
+                {   /* remember this target's barrel correction (an angle) */
+                    s_PortBarrel[portSlot] = atan2f(dx, dz) - portT0;
+                    s_PortBarrelTarget[portSlot] = (s8) get_cur_playernum();
+                    s_PortBarrelTime[portSlot] = g_GlobalTimer;
+                }
+                else if (portCam == NULL && weapon_prop != NULL && (weapon_prop->flags & 2) && (dxdydz_square < 1000000.0f)
+                         && s_PortBarrelTarget[portSlot] == get_cur_playernum()
+                         && (g_GlobalTimer - s_PortBarrelTime[portSlot]) >= 0 && (g_GlobalTimer - s_PortBarrelTime[portSlot]) < 30)
+                {   /* not measurable in this pass: the last measured one */
+                    const f32 portT = portT0 + s_PortBarrel[portSlot];
+                    const f32 portLen = sqrtf(dx * dx + dz * dz);
+
+                    dx = sinf(portT) * portLen;
+                    dz = cosf(portT) * portLen;
                 }
             }
 
@@ -10065,24 +10112,10 @@ static int portAiGovDefer(ChrRecord *self)
     {
         return 0;           /* force-AI flag bypasses, as vanilla */
     }
-    /* Index chrs by byte offset into g_ActiveChrs with an exact-multiple check.
-     * Plain pointer subtraction gives garbage indexes (and crashed) for
-     * pointers that aren't array elements. */
-    if (g_ActiveChrs == NULL)
+    slot = portChrSideSlot(self, PORT_AIGOV_SLOTS);
+    if (slot < 0)
     {
-        return 0;
-    }
-    {
-        u32 d = (u32) ((u8 *) self - (u8 *) g_ActiveChrs);
-        if (d % sizeof(ChrRecord) != 0)
-        {
-            return 0;       /* not a g_ActiveChrs element: never defer */
-        }
-        slot = d / sizeof(ChrRecord);
-    }
-    if (slot >= g_ActiveChrsCount || (u32) slot >= PORT_AIGOV_SLOTS)
-    {
-        return 0;           /* out-of-table chr: never defer */
+        return 0;           /* not a guard or background chr: never defer */
     }
     if (portAiGovAcc[slot] >= 200)
     {
@@ -10115,24 +10148,7 @@ static u32 portChrArriveStamp[PORT_ARRIVE_SLOTS]; /* g_GlobalTimer + 1 at store;
 
 static s32 portChrArriveSlot(ChrRecord *self)
 {
-    u32 d;
-    s32 slot;
-
-    if (g_ActiveChrs == NULL)
-    {
-        return -1;
-    }
-    d = (u32) ((u8 *) self - (u8 *) g_ActiveChrs);
-    if (d % sizeof(ChrRecord) != 0)
-    {
-        return -1;
-    }
-    slot = d / sizeof(ChrRecord);
-    if (slot >= g_ActiveChrsCount || (u32) slot >= PORT_ARRIVE_SLOTS)
-    {
-        return -1;
-    }
-    return slot;
+    return portChrSideSlot(self, PORT_ARRIVE_SLOTS);
 }
 
 coord3d *portChrArriveFrom(ChrRecord *self)

@@ -9310,13 +9310,11 @@ void interface_menu13_mpscenario(void)
     s32 scenarioid;
     s32 i;
 
-#ifndef TARGET_N64
     if (port_mp_pick != PORT_MP_PICK_SCENARIO)
     {
         portMpPickInterface();   /* Game Length / Weapons list (above) */
         return;
     }
-#endif
     isTeam = FALSE;
     viSetFovY(FOV_Y_F);
     viSetAspect(ASPECT_RATIO_SD);
@@ -9335,20 +9333,29 @@ void interface_menu13_mpscenario(void)
         }
         else
         {
-            dword_CODE_bss_80069780 = SCENARIO_YOLT;
+            dword_CODE_bss_80069780 = SCENARIO_NORMAL + 1;   /* the lit row is its scenario + 1 */
 
-#ifndef TARGET_N64
-            for (i = PORT_SCEN_LISTED - 1; i != 0; i--)   /* no team scenarios */
-#else
-            for (i = 7; i != 0; i--)
-#endif
+            for (i = PORT_SCEN_LIST_ROWS - 1; i != 0; i--)   /* the list, bottom up (THE SCENARIO LIST above) */
             {
-                if (
-                    (s32)cursor_v_pos  >=  (0x83 + (-i * -0x16))
-                    && (mp_player_counts[i].min <= get_selected_num_players())
-                    && (get_selected_num_players() <= mp_player_counts[i].max))
+                const s32 sc = portScenAtRow(i);
+
+                if (sc == PORT_SCEN_ROW_COUNTER)
                 {
-                    dword_CODE_bss_80069780 = i + 1;
+                    continue;   /* Counter Operative Mission: not yet a scenario */
+                }
+                if (sc == SCENARIO_COOP && (portCartNoSolo() || portOnlineTestBuild()))
+                {
+                    continue;   /* a multiplayer-only cart has no missions to play together; an open test build has no Co-Op */
+                }
+                /* PORT: online the table's 2-4 players do not apply (8 seats, a solo start), and the
+                 * setup's count is the LAST match's - after one with five or more, or one alone, every
+                 * row was greyed and A set Normal (Murk 2026-12-06: "cannot change scenario") */
+                if ((s32) cursor_v_pos >= portScenRowY(i)
+                    && (portMpOptOnline()
+                        || ((mp_player_counts[sc].min <= get_selected_num_players())
+                            && (get_selected_num_players() <= mp_player_counts[sc].max))))
+                {
+                    dword_CODE_bss_80069780 = sc + 1;
                     break;
                 }
             }

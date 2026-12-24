@@ -1031,7 +1031,37 @@ void chraiDefaultWeaponFireHandler(s32 hand)
     dest.y = (shotdata.dir.y * M_U16_MAX_VALUE_F) + shotdata.gunpos.y;
     dest.z = (shotdata.dir.z * M_U16_MAX_VALUE_F) + shotdata.gunpos.z;
 
-    if (walkTilesBetweenPoints_NoCallback(&fromtile, playerprop->pos.x, playerprop->pos.z, shotdata.gunpos.x, shotdata.gunpos.z))
+
+    {   /* GE_CUTSCENEFIRE=1 (dev, bondview2.c): each player shot - where it
+         * starts (the view camera), Bond, and whether the tile walk from Bond
+         * to the camera lets it through */
+
+        if (portCutsceneFireHarness())
+        {
+            StandTile *t = playerprop->stan;
+            const s32 ok = walkTilesBetweenPoints_NoCallback(&t, playerprop->pos.x, playerprop->pos.z, shotdata.gunpos.x, shotdata.gunpos.z);
+
+            printf("ge: cutsceneshot: cam %d | from %.0f %.0f %.0f dir %.2f %.2f %.2f | bond %.0f %.0f %.0f | camtile %d | walk %d\n",
+                   (int) g_CameraMode, shotdata.gunpos.x, shotdata.gunpos.y, shotdata.gunpos.z,
+                   shotdata.dir.x, shotdata.dir.y, shotdata.dir.z,
+                   playerprop->pos.x, playerprop->pos.y, playerprop->pos.z,
+                   (int) (g_CurrentPlayer->cameratile != NULL), (int) ok);
+        }
+    }
+    s32 portWalked = walkTilesBetweenPoints_NoCallback(&fromtile, playerprop->pos.x, playerprop->pos.z, shotdata.gunpos.x, shotdata.gunpos.z);
+
+    /* CUTSCENE ACTIONS (bondview2.c): a cinema camera is often off the
+     * floor Bond stands on (the Dam intro, Silo), and then this walk drops
+     * the shot. Murk 2026-11-01: land it from the camera in every cinema -
+     * the walk on from the camera starts at the tile the game keeps for the
+     * view camera (bondviewSetCurrentPlayerPosition). Not vanilla: a 2.x pad
+     * on N64 drops those shots. */
+    if (!portWalked && portCutsceneActionsLive() && g_CurrentPlayer->cameratile != NULL)
+    {
+        fromtile = g_CurrentPlayer->cameratile;
+        portWalked = 1;
+    }
+    if (portWalked)
     {
         distscale = get_room_data_float1() * bgGetLevelVisibilityScale();
         playerpos = bondviewGetCurrentPlayersPosition();
@@ -1076,13 +1106,10 @@ void chraiDefaultWeaponFireHandler(s32 hand)
 
         visited[startroom] = 1;
 
-#ifndef TARGET_N64
         { /* VANILLA BUG FIX: the stan-tile walk can land in a room beyond a
            * portal, so test every room drawn this frame and keep the closest
            * hit, letting no near wall be skipped. Off during demo playback
            * (it can shift the impact-sound RNG) and with fix_shootthrough=0. */
-            extern s32 portFixShootThrough(void);
-            extern s32 get_is_ramrom_flag(void);
 
             /* Complex: the fix misbehaves outside a few verified rooms, so it
              * applies only to shots fired from room 16, 10, 11, 5 or 26;
@@ -1158,19 +1185,6 @@ void chraiDefaultWeaponFireHandler(s32 hand)
                 }
             }
         }
-#else
-        if (bestroom <= 0)
-        {
-            if (g_BgPortals[0].offset_portal != 0)
-            {
-                bestroom = chrpropFindFirstBgHitInConnectedRooms(getTileRoom(getCurrentPlayerProp()->stan), playerpos, &stanhit, &hitdir, &scaleddir, visited, &bghit);
-            }
-            else
-            {
-                bestroom = chrpropFindClosestBgHitRoom(getTileRoom(getCurrentPlayerProp()->stan), playerpos, &stanhit, &hitdir, &scaleddir, visited, &bghit);
-            }
-        }
-#endif
 
         if (bestroom > 0)
         {
@@ -1278,31 +1292,12 @@ void chraiDefaultWeaponFireHandler(s32 hand)
             }
             else
             {
-#ifdef TARGET_N64
-                impact_sounds = g_HitTypeSounds[((u8 *) (&g_Textures[bghit.texturenum]))[0] & 0xf];
-#else
                 /* PORT: IDO packs the image_entry bitfields MSB-first, so byte
                  * 0's low nibble is hitTexture; GCC on little-endian packs
                  * LSB-first and this read the wrong nibble (hitSound), giving
                  * the wrong impact material. */
                 impact_sounds = g_HitTypeSounds[g_Textures[bghit.texturenum].hitTexture];
 
-                { /* diagnostic (GE_DUMP_BOND): name the BG texture a shot
-                   * lands on - the F2.5 blue-floor hunt (shoot the floor,
-                   * read its texnum). */
-                    extern char *getenv(const char *);
-                    extern int printf(const char *, ...);
-                    static s32 dump = -1;
-                    if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-                    if (dump)
-                    {
-                        printf("bghit: texnum=%d material=%d pos=(%.0f,%.0f,%.0f)\n",
-                               bghit.texturenum,
-                               (s32) g_Textures[bghit.texturenum].hitTexture,
-                               besthitpos.x, besthitpos.y, besthitpos.z);
-                    }
-                }
-#endif
             }
 
             if (createSpark)
@@ -1814,6 +1809,14 @@ bool bond_interact_object(void)
     prop = propFindForInteract();
     tickop = TICKOP_NONE;
 
+
+    {   /* GE_CUTSCENEFIRE=2 (dev, bondview2.c): what a use press picked */
+        if (portCutsceneFireHarness() == 2)
+        {
+            printf("ge: cutsceneuse: picked %s%s\n", prop == NULL ? "nothing" : "prop type ",
+                   prop == NULL ? "" : (prop->type == PROP_TYPE_DOOR ? "door" : "other"));
+        }
+    }
     if (prop)
     {
         switch (prop->type)

@@ -12790,6 +12790,17 @@ void trigger_remote_mine_detonation(void)
     u32 uVar1 = 1 << (get_cur_playernum());
     g_RemoteMineOwnerTriggerFlag = uVar1 | g_RemoteMineOwnerTriggerFlag;
     sndPlaySfx(g_musicSfxBufferPtr, WATCH_DETONATE_MINE_SFX, NULL);
+#ifndef TARGET_N64
+    {   /* GE_MINETEST (harness_level.c): the detonation is the proof's last line */
+        static int minetest = -1;
+
+        if (portEnvSet("GE_MINETEST", &minetest))
+        {
+            printf("ge: minetest: p%d detonates (right hand item %d)\n", (int) get_cur_playernum(),
+                   (int) g_CurrentPlayer->hands[GUNRIGHT].weaponnum);
+        }
+    }
+#endif
 }
 
 
@@ -15319,6 +15330,7 @@ void door7F054FB4(DoorRecord *door)
 
 
 // PD: door0f08f604
+extern s32 portCutsceneDoorFromCamera(void);   /* bondview2.c: Cutscene Actions doors */
 void door7F05522C(DoorRecord *door, f32 *arg1, f32 *arg2, s32 altcoordsystem)
 {
     f32 anglediff;
@@ -15347,6 +15359,10 @@ void door7F05522C(DoorRecord *door, f32 *arg1, f32 *arg2, s32 altcoordsystem)
     playerpos.f[0] = (((g_CurrentPlayer->field_488.theta_transform.x * 30.0f) * scale) * 0.75f) + playerprop->pos.x;
     playerpos.f[1] = playerprop->pos.y;
     playerpos.f[2] = (((g_CurrentPlayer->field_488.theta_transform.z * 30.0f) * scale) * 0.75f) + playerprop->pos.z;
+    if (portCutsceneDoorFromCamera())
+    {   /* Cutscene Actions: the door is weighed from the cinema camera */
+        playerpos = g_CurrentPlayer->pos;
+    }
 
     if (altcoordsystem != 0)
     {
@@ -15370,6 +15386,16 @@ void door7F05522C(DoorRecord *door, f32 *arg1, f32 *arg2, s32 altcoordsystem)
     angle = atan2f(x1, y1);
 
     playerangle = bondviewGetPlayerYawRadians();
+    if (portCutsceneDoorFromCamera())
+    {   /* ...facing where the camera looks (pos2 is its look-at point), in
+         * the same atan2(dx, dz) sense as `angle` and Bond's [0, tau) yaw */
+        playerangle = atan2f(g_CurrentPlayer->pos2.x - g_CurrentPlayer->pos.x,
+                             g_CurrentPlayer->pos2.z - g_CurrentPlayer->pos.z);
+        if (playerangle < 0.0f)
+        {
+            playerangle += M_TAU_F;
+        }
+    }
     anglediff = angle - playerangle;
 
     scale = (angle - playerangle) + M_TAU_F;
@@ -15537,6 +15563,12 @@ bool doorTestForInteract(PropRecord *prop)
         {
 			maybe = TRUE;
 		}
+        else if (portCutsceneDoorFromCamera())
+        {   /* Cutscene Actions: a cinema camera is rarely near a door, so any
+             * door on screen counts and door7F0555F8 keeps the one near the
+             * middle of the shot (Murk 2026-11-01) */
+            maybe = TRUE;
+        }
         else
         {
             chraiGetPropRoomIds(prop, (s32*)rooms1);
@@ -15551,6 +15583,17 @@ bool doorTestForInteract(PropRecord *prop)
             }
 		}
 
+        {   /* GE_CUTSCENEFIRE=2 (dev, bondview2.c): an on-screen door a use
+             * press weighs, and whether Bond is near enough */
+
+            if (portCutsceneFireHarness() == 2 && bond_pressed_reload_activate())
+            {
+                printf("ge: cutscenedoor: door at %.0f %.0f %.0f | bond %.0f %.0f %.0f | flat %.0f dy %.0f | near %d\n",
+                       door->runtime_pos.x, door->runtime_pos.y, door->runtime_pos.z,
+                       playerprop->pos.x, playerprop->pos.y, playerprop->pos.z,
+                       sqrtf(xdiff * xdiff + zdiff * zdiff), ydiff, (int) maybe);
+            }
+        }
 		if (maybe)
         {
             checkmore = door7F0555F8(door, FALSE);

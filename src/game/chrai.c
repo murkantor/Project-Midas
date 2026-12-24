@@ -4035,6 +4035,8 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     }
                     else
                     {
+
+                        portOutroHoldArm();   /* the level's own end, not the outro skip */
                         bossReturnTitleStage();
                     }
                     Offset += sizeof(AiEndLevelRecord);

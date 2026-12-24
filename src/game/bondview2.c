@@ -12308,6 +12308,14 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
     if (1);
 #endif
 
+    portExitDbgTick();
+#ifndef TARGET_N64
+    {
+        extern void portMineTestTick(void);   /* harness_level.c: GE_MINETEST */
+
+        portMineTestTick();
+    }
+#endif
     if ((g_CameraMode == CAMERAMODE_NONE) || ((g_CameraMode == CAMERAMODE_FP) && (is_timer_active != 0)) || (g_CameraMode == CAMERAMODE_FADE_TO_TITLE))
     {
         if (get_cur_playernum() == 0)

@@ -215,7 +215,9 @@ static s32 sPadLookOwn[PORT_PADS]       = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static s32 sPadLookAheadOwn[PORT_PADS]  = { -1, -1, -1, -1, -1, -1, -1, -1 };
 /* padN_auto_aim: Rare's Auto-Aim per player, read by front.c
  * copy_aim_settings_to_playerdata when the Multiplayer Options row is PP. */
-static s32 sPadAutoAimOwn[PORT_PADS]    = { -1, -1, -1, -1 };
+static s32 sPadAutoAimOwn[PORT_PADS]    = { -1, -1, -1, -1, -1, -1, -1, -1 };
+/* padN_mine_switch_on_trigger: -1 = follow the global, as detonate above */
+static s32 sPadMineSwitchOwn[PORT_PADS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 static s32 sDbg = -1;
 
 static s32 joyPortDbg(void)
@@ -273,6 +275,10 @@ s32 portJoyPortSetOption(const char *key, const char *value)
         sDetonateUseReload = atoi(value) != 0;
         return 1;
     }
+    if (strcmp(key, "mine_switch_on_trigger") == 0) {
+        sMineSwitchOnTrigger = atoi(value) != 0;
+        return 1;
+    }
     if (strcmp(key, "shoot_next_prev") == 0) {
         sShootNextPrev = atoi(value) != 0;
         return 1;
@@ -307,6 +313,10 @@ s32 portJoyPortSetOption(const char *key, const char *value)
         }
         if (strcmp(key + 5, "auto_aim") == 0) {
             sPadAutoAimOwn[pad] = joyPortOwnValue(value);
+            return 1;
+        }
+        if (strcmp(key + 5, "mine_switch_on_trigger") == 0) {
+            sPadMineSwitchOwn[pad] = joyPortOwnValue(value);
             return 1;
         }
     }
@@ -387,6 +397,9 @@ s32 portJoyPortPadOptGet(s32 pad, s32 which)
     if (which == PORTJOY_PADOPT_AUTO_AIM) {
         return sPadAutoAimOwn[pad];
     }
+    if (which == PORTJOY_PADOPT_MINE_SWITCH) {
+        return (sPadMineSwitchOwn[pad] >= 0) ? sPadMineSwitchOwn[pad] : sMineSwitchOnTrigger;
+    }
     return (sPadDetonateOwn[pad] >= 0) ? sPadDetonateOwn[pad] : sDetonateUseReload;
 }
 
@@ -401,16 +414,22 @@ void portJoyPortPadOptSet(s32 pad, s32 which, s32 v)
         return;
     }
     snprintf(key, sizeof(key), "pad%d_%s", (int) pad + 1,
-             (which == 0) ? "always_walk" : (which == 2) ? "look_updown"
-             : (which == 3) ? "look_ahead" : (which == 4) ? "auto_aim" : "detonate_use_reload");
+             (which == PORTJOY_PADOPT_ALWAYS_WALK) ? "always_walk" : (which == PORTJOY_PADOPT_LOOK_UPDOWN) ? "look_updown"
+             : (which == PORTJOY_PADOPT_LOOK_AHEAD) ? "look_ahead" : (which == PORTJOY_PADOPT_AUTO_AIM) ? "auto_aim"
+             : (which == PORTJOY_PADOPT_MINE_SWITCH) ? "mine_switch_on_trigger" : "detonate_use_reload");
     portVideoIniSetKey(key, v ? "1" : "0");
 }
+
 
 /** Port Options bridge (port_options.c): the same keys as integers. */
 s32 portJoyPortOptionGet(const char *key, s32 *out)
 {
     if (strcmp(key, "detonate_use_reload") == 0) {
         *out = sDetonateUseReload;
+        return 1;
+    }
+    if (strcmp(key, "mine_switch_on_trigger") == 0) {
+        *out = sMineSwitchOnTrigger;
         return 1;
     }
     if (strcmp(key, "shoot_next_prev") == 0) {
@@ -436,6 +455,10 @@ s32 portJoyPortOptionSet(const char *key, s32 v)
     }
     if (strcmp(key, "detonate_use_reload") == 0) {
         sDetonateUseReload = v != 0;
+        return 1;
+    }
+    if (strcmp(key, "mine_switch_on_trigger") == 0) {
+        sMineSwitchOnTrigger = v != 0;
         return 1;
     }
     if (strcmp(key, "shoot_next_prev") == 0) {
