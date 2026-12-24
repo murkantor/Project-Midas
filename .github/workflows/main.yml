@@ -54,7 +54,8 @@ jobs:
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxfixes-dev libxi-dev libxss-dev libasound2-dev \
             libudev-dev libgl-dev libdbus-1-dev \
-            libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev
+            libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev \
+            libshaderc-dev glslang-dev spirv-tools libspirv-cross-c-shared-dev
 
       - name: Cache SDL3 (x86_64) build
         id: cache-sdl3-linux
@@ -96,6 +97,9 @@ jobs:
         run: |
           cmake -B build_pc -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON -DSDL3_LINUX_ROOT="$HOME/sdl3-linux-x86_64"
           cmake --build build_pc -j$(nproc)
+
+      - name: Check the SDL_GPU shaders (SPIR-V validation, MSL conversion)
+        run: bash scripts/port/gpu_shader_check.sh "$HOME/sdl3-linux-x86_64" build_gpucheck
 
       # upload-artifact drops file permissions, so the binary goes up inside a
       # tar that keeps its exec bit (G334), with the libSDL3.so.0 the build
@@ -142,6 +146,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 
+      # shaderc + spirv-cross for the SDL_GPU (Vulkan) renderer, built with the
+      # game's MinGW toolchain; the key follows the script, which pins the tags
+      - name: Cache the MinGW shader libraries
+        id: cache-gpu-mingw
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/gpu-mingw/x86_64-w64-mingw32
+          key: gpu-mingw-x86_64-${{ hashFiles('scripts/port/build_gpu_mingw.sh', 'cmake/mingw-x86_64.cmake') }}
+
+      - name: Build the MinGW shader libraries
+        if: steps.cache-gpu-mingw.outputs.cache-hit != 'true'
+        run: sh scripts/port/build_gpu_mingw.sh x86_64
+
       - name: Cache SDL3 mingw devel package
         id: cache-sdl3-windows
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -159,7 +176,7 @@ jobs:
 
       - name: Configure and build for Windows (x86_64)
         run: |
-          cmake -B build_win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x86_64.cmake -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON
+          cmake -B build_win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x86_64.cmake -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON -DGE_GPU=ON
           cmake --build build_win -j$(nproc)
 
       - name: Upload Windows executable

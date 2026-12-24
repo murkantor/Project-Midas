@@ -95,6 +95,14 @@ static const s32 sDisplayModeVals[] = { 0, 1, 2 };
 static const char *const sDisplayModeText[] = { "Windowed\n", "Borderless\n", "Fullscreen\n" };
 static const char *const sDisplayModeIni[]  = { "windowed", "fullscreen", "exclusive" };
 
+/* [display] outro_hold, ms */
+static const s32 sOutroHoldVals[] = { 0, 500, 1000, 1500 };
+static const char *const sOutroHoldText[] = { "OFF\n", "0.5s\n", "1s\n", "1.5s\n" };
+
+/* [input] mouse_accel */
+static const s32 sMouseAccelVals[] = { 0, 1, 2, 3 };
+static const char *const sMouseAccelText[] = { "OFF\n", "Low\n", "Medium\n", "High\n" };
+
 static const s32 sAnisoVals[] = { 0, 2, 4, 8, 16 };
 static const char *const sAnisoText[] = { "OFF\n", "2x\n", "4x\n", "8x\n", "16x\n" };
 
@@ -137,6 +145,10 @@ static const char *const sAimControlText[] = { "Hold\n", "Toggle\n" };
 /* Language: Rare's text banks from the ROM (L*E or L*J), applied at the next launch */
 
 static const s32 sHealthWideVals[] = { 0, 1 };
+/* Names above players: off, everyone, or only whoever leads (Murk 2026-11-21: "a Leader option ...
+ * if leader is too long, 1st is fine") */
+static const s32 sOverheadNamesVals[] = { 0, 1, 2, 3 };
+static const char *const sOverheadNamesText[] = { "Off\n", "On\n", "1st\n", "Team\n" };   /* Team (Murk 2026-12-13): team mates only */
 static const char *const sHealthWideText[] = { "4:3\n", "Wide\n" };
 
 /* Deadzones and the trigger point (Murk 2026-10-15): 0 to 10% in ones, then to
@@ -167,6 +179,39 @@ static const char *const sStickSensText[] = {
     "1.5\n", "1.6\n", "1.7\n", "1.8\n", "1.9\n", "2.0\n", "2.1\n", "2.2\n", "2.3\n", "2.4\n",
     "2.5\n", "2.6\n", "2.7\n", "2.8\n", "2.9\n", "3.0\n"
 };
+/* PAD EXTRAS (input_pc.c): padN_led and padN_touchpad, spelled as the ini spells them */
+static const s32 sPadLedVals[] = { 1, 0, 2, 3 };
+static const char *const sPadLedText[] = { "Player Color\n", "Off\n", "Health\n", "Custom Color\n" };
+static const char *const sPadLedIni[]  = { "auto", "off", "health", "custom" };
+/* padN_led_color (input_pc.c sPadLedColorNames) */
+static const s32 sLedColorVals[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+static const char *const sLedColorText[] = { "Blue\n", "Red\n", "Green\n", "Yellow\n", "White\n", "Purple\n", "Cyan\n", "Orange\n", "Pink\n" };
+static const char *const sLedColorIni[]  = { "blue", "red", "green", "yellow", "white", "purple", "cyan", "orange", "pink" };
+static const s32 sTouchVals[] = { 0, 1, 2 };
+static const char *const sTouchText[] = { "Off\n", "Look\n", "Cursor\n" };
+static const char *const sTouchIni[]  = { "off", "look", "cursor" };
+/* [display] vsync (video.c videoSwapInterval) and renderer */
+static const s32 sVsyncVals[] = { 0, 1, 2, 3 };
+static const char *const sVsyncText[] = { "Off\n", "On\n", "Adaptive\n", "VRR (G-Sync / FreeSync)\n" };
+static const s32 sRendererVals[] = { 0, 1 };
+static const char *const sRendererText[] = { "OpenGL\n", "Vulkan / Metal\n" };
+static const char *const sRendererIni[]  = { "gl", "gpu" };
+/* padN_gyro / padN_gyro_space (input_pc.c sGyroModeNames / sGyroSpaceNames) */
+static const s32 sGyroVals[] = { 0, 1, 2, 3 };
+/* mine_switch_on_trigger (joy_port.c): 0 = Rare's switch to the detonator, 1 = on the next trigger press */
+static const char *const sMineSwitchText[] = { "Stock\n", "On Trigger\n" };
+/* fix_body_height / mpcheat_fix_body_height as PLAYER FLOOR SNAP (Murk 2026-12-18: "Rename Player
+ * Floor Snap and default it to ON, since ON is vanilla function"): the stored 0 - Rare's bodies on
+ * the floor, the default - reads ON; 1, the bodies at their real height, reads OFF. Shown like
+ * any toggle (Murk 2026-12-18: "OFF is not capitalised and ON should be RED"): what READS on is
+ * red (portOptToggleShownOn). Keys, ini values and the match rule's bit are unchanged. */
+static const char *const sFloorSnapText[] = { "ON\n", "OFF\n" };
+static const char *const sGyroText[] = { "Off\n", "Always\n", "While Aiming\n", "Hold Button\n" };
+static const char *const sGyroIni[]  = { "off", "always", "aim", "hold" };
+static const s32 sGyroSpaceVals[] = { 0, 1 };
+static const char *const sGyroSpaceText[] = { "Turn (Yaw)\n", "Pad Local\n" };
+static const char *const sGyroSpaceIni[]  = { "yaw", "local" };
+
 /* the ini spelling: stick_scale is a float there (1.0), never the tenths */
 static const char *const sStickSensIni[] = {
     "0.5", "0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2", "1.3", "1.4",
@@ -213,12 +258,18 @@ static const struct PortOpt sOpts[] = {
     /* display - [display], video.c */
     ENUMR ("fullscreen",    "[display]", "Display Mode\n",    PORTOPT_CAT_DISPLAY, sDisplayModeVals, sDisplayModeText, sDisplayModeIni),
     ENUMR ("widescreen",    "[display]", "Widescreen\n",      PORTOPT_CAT_DISPLAY, sWideVals, sWideText, NULL),
-    TOGGLE("vsync",         "[display]", "VSync\n",           PORTOPT_CAT_DISPLAY),
+    ENUMR ("vsync",         "[display]", "VSync\n",           PORTOPT_CAT_DISPLAY, sVsyncVals, sVsyncText, NULL),
+    /* SDL_GPU builds only (video.c answers them under GE_GPU); both take
+     * effect at the next start, which the label says */
+    ENUMR ("renderer",      "[display]", "Renderer (restart)\n", PORTOPT_CAT_DISPLAY, sRendererVals, sRendererText, sRendererIni),
+    TOGGLE("hdr",           "[display]", "HDR (restart)\n",   PORTOPT_CAT_DISPLAY),
+    INTR  ("hdr_paper_white", "[display]", "HDR Brightness\n", PORTOPT_CAT_DISPLAY, 80, 500, 10, " nits"),
     ENUMR ("maxfps",        "[display]", "Max FPS\n",         PORTOPT_CAT_DISPLAY, sMaxFpsVals, sMaxFpsText, NULL),
     ENUMR ("filtering",     "[display]", "Texture Filter\n",  PORTOPT_CAT_DISPLAY, sFilterVals, sFilterText, sFilterIni),
     ENUMR ("anisotropy",    "[display]", "Anisotropy\n",      PORTOPT_CAT_DISPLAY, sAnisoVals, sAnisoText, NULL),
     ENUMR ("msaa",          "[display]", "MSAA\n",            PORTOPT_CAT_DISPLAY, sMsaaVals, sMsaaText, NULL),
     TOGGLE("filter_2d",     "[display]", "2D Filtering\n",    PORTOPT_CAT_DISPLAY),
+    TOGGLE("hd_font",       "[display]", "HD Font\n",         PORTOPT_CAT_DISPLAY),   /* port_fonts.c */
     TOGGLE("high_lod",      "[display]", "High Detail\n",     PORTOPT_CAT_DISPLAY),
     ENUMR ("low_res",       "[display]", "3D Resolution\n",   PORTOPT_CAT_DISPLAY, sLowResVals, sLowResText, NULL),
     TOGGLE("mipmaps",       "[display]", "Mipmaps\n",         PORTOPT_CAT_DISPLAY),
@@ -239,6 +290,7 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("classic_hitches",  "[display]", "Load Hitches\n",   PORTOPT_CAT_DISPLAY),
     TOGGLE("classic_n64aa",    "[display]", "N64 AA\n",         PORTOPT_CAT_DISPLAY),
     TOGGLE("classic_composite", "[display]", "Composite Video\n", PORTOPT_CAT_DISPLAY),
+    TOGGLE("classic_mono",     "[display]", "Mono Effects\n",   PORTOPT_CAT_DISPLAY),   /* sound effects centred; music stays stereo */
     /* Horizontal FOV on a 16:9 picture; 90 is vanilla's 60 vertical (really
      * 91.5, rounded to sit on the grid). The older ini keys hfov= (4:3) and
      * fov= (vertical) are still read (video.c "hfov_wide"). */
@@ -262,7 +314,7 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("scope_steady",       "[display]", "Steady Scope\n",       PORTOPT_CAT_GAMEPLAY),
     TOGGLE("distance_fading",    "[display]", "Distance Fading\n",    PORTOPT_CAT_GAMEPLAY),
     TOGGLE("fix_shootthrough",   "[display]", "Shoot-Through Fix\n",  PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("true_enemy_rockets", "[display]", "True Enemy Rockets\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("true_enemy_rockets", "[display]", "Enemy Rockets Fix\n", PORTOPT_CAT_GAMEPLAY),
     /* adzy (play as ssf character) is ini-only */
     TOGGLE("unlock_all",         "[display]", "Unlock All\n",         PORTOPT_CAT_GAMEPLAY),
     TOGGLE("always_crosshair",   "[display]", "Always Crosshair\n",   PORTOPT_CAT_GAMEPLAY),
@@ -278,17 +330,32 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("mp_no_auto_aim",     "[display]", "No Auto Aim\n",        PORTOPT_CAT_GAMEPLAY), /* On = off for everyone, Off = per player */
     TOGGLE("mp_aim_lock",        "[display]", "Aim Lock\n",           PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_show_names",      "[display]", "Player Names\n",       PORTOPT_CAT_GAMEPLAY),
+    ENUMR("mp_overhead_names",   "[display]", "Overhead Names\n", PORTOPT_CAT_GAMEPLAY, sOverheadNamesVals, sOverheadNamesText, NULL),
+    TOGGLE("mp_radar_height",    "[display]", "Radar Height\n",       PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_3p_wide_top",     "[display]", "3P Wide Top\n", PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_always_crosshair","[display]", "Always Crosshair\n",   PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_fix_shootthrough","[display]", "Shoot-Through Fix\n",  PORTOPT_CAT_GAMEPLAY),
     /* port-added multiplayer options */
-    TOGGLE("mp_spawn_weapon",    "[display]", "Spawn with Weapon\n",  PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_spawn_weapon",    "[display]", "Start Armed\n",        PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_random_spawns",   "[display]", "Random Spawns\n",      PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_head_roll",       "[display]", "Stamina Sway\n",       PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_unlimited_explosions", "[display]", "Unlimited Explosions\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_unlimited_explosions", "[display]", "More Explosions\n", PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_ltk_health",      "[display]", "LTK Health\n",         PORTOPT_CAT_GAMEPLAY), /* one-hit kills, any scenario */
     TOGGLE("mp_no_armor",        "[display]", "No Armor\n",           PORTOPT_CAT_GAMEPLAY), /* no body armour pickups */
     TOGGLE("mp_friendly_fire",   "[display]", "Friendly Fire\n",      PORTOPT_CAT_GAMEPLAY), /* team-mates can hurt each other */
-    TOGGLE("unlimited_explosions", "[display]", "Unlimited Explosions\n", PORTOPT_CAT_GAMEPLAY), /* Port Options; 100 live, not 6 */
+    TOGGLE("unlimited_explosions", "[display]", "More Explosions\n", PORTOPT_CAT_GAMEPLAY), /* Port Options; 100 live, not 6 */
+    TOGGLE("more_bullet_holes", "[display]", "More Bullet Holes\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: on = 1000 */
+    TOGGLE("pickup_any_pitch", "[display]", "Easy Pickups\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks, solo */
+    TOGGLE("more_guard_heads", "[display]", "More Guard Heads\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: on = 25 */
+    TOGGLE("cheat_hints",   "[display]", "Cheat Hints\n",     PORTOPT_CAT_GAMEPLAY), /* Tweaks */
+    TOGGLE("mp_char_hires", "[display]", "Hires MP Images\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: Characters/HD pictures */
+    TOGGLE("skip_intro", "[display]", "Skip Intro\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: legal screen -> the folders */
+    TOGGLE("difficulty_presets", "[display]", "LTK Difficulties\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: LTK / Dark LTK rows */
+    ENUMR ("outro_hold",    "[display]", "Outro Hold\n",      PORTOPT_CAT_GAMEPLAY, sOutroHoldVals, sOutroHoldText, NULL), /* Tweaks */
+    TOGGLE("gpu_sync",      "[display]", "GPU Sync\n",        PORTOPT_CAT_DISPLAY), /* Renderer */
+    TOGGLE("fix_xenia_time", "[display]", "Train Patch\n", PORTOPT_CAT_GAMEPLAY), /* Fixes */
+    TOGGLE("fix_cradle_trevelyan", "[display]", "Cradle Patch\n", PORTOPT_CAT_GAMEPLAY), /* Fixes; Wreck */
+    TOGGLET("fix_body_height", "[display]", "Player Floor Snap\n", PORTOPT_CAT_GAMEPLAY, sFloorSnapText), /* Fixes; Co-Op (bondview2.c); shown inverted */
     TOGGLE("mouse_auto_aim",     "[display]", "Mouse Auto Aim\n",     PORTOPT_CAT_GAMEPLAY), /* Port Options; off = a mouse player never gets
                                                                                               * Auto-Aim, whatever else says (video.c) */
     TOGGLE("watch_static",       "[display]", "Watch Static\n",       PORTOPT_CAT_GAMEPLAY), /* Port Options; the watch screen's static
@@ -299,15 +366,55 @@ static const struct PortOpt sOpts[] = {
                                                                                               * body armour pickup, as on XBLA */
     /* multiplayer-only cheats, unlocked from the start and never applied in solo (lv.c);
      * renamed from Bond Invisible / Tiny Bond to Invisibility / Tiny Players */
-    TOGGLE("mp_invisibility",    "[display]", "Invisibility\n",       PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_dk_mode",         "[display]", "DK Mode\n",            PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_tiny_players",    "[display]", "Tiny Players\n",       PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_paintball",       "[display]", "Paintball Mode\n",     PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_no_radar",        "[display]", "No Radar\n",           PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_turbo_mode",      "[display]", "Turbo Mode\n",         PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_unlimited_ammo",  "[display]", "Unlimited Ammo\n",     PORTOPT_CAT_GAMEPLAY),
+    /* MULTIPLAYER CHEATS (port_mpcheats.c): every solo cheat, session only
+     * like the solo cheat menu - "[session]" is not in sSections, so
+     * portOptSave never writes them. The old mp_* cheat keys are gone. */
+    TOGGLE("mpcheat_invincibility", "[session]", "Invincibility\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_health", "[session]", "2x Health\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_armor", "[session]", "2x Armor\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_10x_health", "[session]", "10x Health\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_invisibility", "[session]", "Invisibility\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_all_guns", "[session]", "All Guns\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_max_ammo", "[session]", "Max Ammo\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_infinite_ammo", "[session]", "Infinite Ammo\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_extra_weapons", "[session]", "Extra Weapons\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_magnum", "[session]", "Magnum\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_laser", "[session]", "Laser\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_golden_gun", "[session]", "Golden Gun\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_silver_pp7", "[session]", "Silver PP7\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_gold_pp7", "[session]", "Gold PP7\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_rocket", "[session]", "2x Rocket Launcher\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_grenade", "[session]", "2x Grenade Launcher\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_rcp90", "[session]", "2x RC-P90\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_throw_knife", "[session]", "2x Throwing Knife\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_hunt_knife", "[session]", "2x Hunting Knife\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_laser", "[session]", "2x Laser\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_sniper_rocket", "[session]", "Sniper and Rocket\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_dk_mode", "[session]", "DK Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_tiny", "[session]", "Tiny Players\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_paintball", "[session]", "Paintball Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_turbo", "[session]", "Turbo Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_no_radar", "[session]", "No Radar\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_fast_anim", "[session]", "Fast Animation\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slow_anim", "[session]", "Slow Animation\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_line_mode", "[session]", "Line Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_enemy_rockets", "[session]", "Enemy Rockets\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_enemy_ff", "[session]", "Enemy Friendly Fire\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_unlock_doors", "[session]", "Unlock Doors\n", PORTOPT_CAT_GAMEPLAY),
+    /* slots only a cart names (port_mpcheats.c): the page shows the cart's string, never these */
+    TOGGLE("mpcheat_slot_1", "[session]", "Cheat 1\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_5", "[session]", "Cheat 5\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_6", "[session]", "Cheat 6\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_22", "[session]", "Cheat 22\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_25", "[session]", "Cheat 25\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_cart_mirror", "[session]", "Mirrored\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_highlight", "[session]", "Highlight Teams\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLET("mpcheat_fix_body_height", "[session]", "Player Floor Snap\n", PORTOPT_CAT_GAMEPLAY, sFloorSnapText), /* Gameplay Options; a match rule; shown inverted */
+    TOGGLE("mpcheat_flag_weapon", "[session]", "Weapon Use\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_flag_home",   "[session]", "Flag Home on Death\n", PORTOPT_CAT_GAMEPLAY),   /* Game Limits' Flag Drop Off (menu_mpsetup.c); a match rule */   /* Game Limits (menu_mpsetup.c); a match rule */
     ENUMR("mp_hud_wide",         "[display]", "HUD Layout\n",         PORTOPT_CAT_GAMEPLAY, sHealthWideVals, sHealthWideText, NULL),
     TOGGLE("mp_pillarbox",       "[display]", "Pillarbox\n",          PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_player_windows",  "[display]", "Player Windows\n",     PORTOPT_CAT_GAMEPLAY), /* players 2..N each get their own window (video.c) */
     /* p1_ends_match is ini-only, default ON */
     /* Rare's six player options, global on the port (ini keys behind game_options_entries[0..5],
      * applied by options.c over every save-file load), worded like Rare's watch rows. */
@@ -330,6 +437,7 @@ static const struct PortOpt sOpts[] = {
     HUNDREDTHS("mouse_sens_x", "[input]", "Sensitivity X\n",   PORTOPT_CAT_MOUSE, 25, 1000, 25),
     HUNDREDTHS("mouse_sens_y", "[input]", "Sensitivity Y\n",   PORTOPT_CAT_MOUSE, 25, 1000, 25),
     TENTHS("mouse_sens_aim", "[input]", "Aim Sensitivity\n", PORTOPT_CAT_MOUSE, 2, 30, 2),
+    ENUMR ("mouse_accel",   "[input]", "Acceleration\n",     PORTOPT_CAT_MOUSE, sMouseAccelVals, sMouseAccelText, NULL),
 
     /* controller - [input], input_pc.c + joy_port.c */
     /* twin_stick and right_stick_c were removed: the control style and pad layout rows cover them.
@@ -337,11 +445,13 @@ static const struct PortOpt sOpts[] = {
     /* pad1_swap_sticks is ini-only */
     ENUMP ("deadzone",          "[input]", "Move Deadzone\n",  PORTOPT_CAT_CONTROLLER, sDeadzoneVals, sPctText, 32768),
     ENUMP ("deadzone_look",     "[input]", "Look Deadzone\n",  PORTOPT_CAT_CONTROLLER, sDeadzoneVals, sPctText, 32768),
+    ENUMP ("deadzone_outer",    "[input]", "Outer Deadzone\n", PORTOPT_CAT_CONTROLLER, sDeadzoneVals, sPctText, 32768),
     ENUMP ("trigger_threshold", "[input]", "Trigger Point\n",  PORTOPT_CAT_CONTROLLER, sTriggerVals, sPctText, 32767),
     ENUMR ("stick_scale",       "[input]", "Stick Sensitivity\n", PORTOPT_CAT_CONTROLLER, sStickSensVals, sStickSensText, sStickSensIni),
     INTR  ("pads",              "[input]", "Controllers\n",    PORTOPT_CAT_CONTROLLER, 1, 4, 1, ""),
     TOGGLE("rumble",            "[input]", "Rumble\n",         PORTOPT_CAT_CONTROLLER),
     TOGGLE("detonate_use_reload","[input]", "Use+Rld Detonate\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLET("mine_switch_on_trigger", "[input]", "Mine Auto-Switch\n", PORTOPT_CAT_CONTROLLER, sMineSwitchText),
     TOGGLE("shoot_next_prev",   "[input]", "Shoot+Next = Prev\n", PORTOPT_CAT_CONTROLLER),
     /* no player number in the label: the row always applies to the selected pad */
     TOGGLE("pad1_gadget_switch","[input]", "Gadget Switch\n", PORTOPT_CAT_CONTROLLER),
@@ -355,6 +465,70 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("pad2_lr_classic",   "[input]", "L+R Classic Mode\n", PORTOPT_CAT_CONTROLLER),
     TOGGLE("pad3_lr_classic",   "[input]", "L+R Classic Mode\n", PORTOPT_CAT_CONTROLLER),
     TOGGLE("pad4_lr_classic",   "[input]", "L+R Classic Mode\n", PORTOPT_CAT_CONTROLLER),
+    /* PAD EXTRAS (input_pc.c), per pad; the pages show a row only for a pad
+     * with the feature (portInputDeviceFeature). */
+    ENUMR ("pad1_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    ENUMR ("pad2_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    ENUMR ("pad3_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    ENUMR ("pad4_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    INTR  ("pad1_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad2_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad3_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad4_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    TOGGLE("pad1_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad2_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad3_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad4_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    ENUMR ("pad1_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    ENUMR ("pad2_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    ENUMR ("pad3_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    ENUMR ("pad4_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    /* HAPTICS AND LIGHT (input_pc.c), per pad, shown for a pad with the
+     * feature: colour for Custom Colour, motor strength, DualSense resistance */
+    ENUMR ("pad1_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    ENUMR ("pad2_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    ENUMR ("pad3_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    ENUMR ("pad4_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    INTR  ("pad1_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad2_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad3_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad4_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad1_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad2_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad3_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad4_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    TENTHS("pad1_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    TENTHS("pad2_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    TENTHS("pad3_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    TENTHS("pad4_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    /* GYRO (input_pc.c), per pad, on the Gyro page; a pad without a gyro shows
+     * none of them. The hold button is the gyro_hold bind, else the ini-only
+     * gyro_button token, else the Aim row;
+     * recentring is the gyro_recenter bind. */
+    ENUMR ("pad1_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    ENUMR ("pad2_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    ENUMR ("pad3_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    ENUMR ("pad4_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    TENTHS("pad1_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad2_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad3_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad4_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad1_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad2_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad3_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad4_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TOGGLE("pad1_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad2_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad3_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad4_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    ENUMR ("pad1_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    ENUMR ("pad2_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    ENUMR ("pad3_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    ENUMR ("pad4_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    TENTHS("pad1_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
+    TENTHS("pad2_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
+    TENTHS("pad3_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
+    TENTHS("pad4_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
     /* show_input is ini-only: a calibration readout, not a
      * player setting (the launcher still offers it) */
 
@@ -365,10 +539,16 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("stereo_pan",        "[display]", "Stereo Pan\n",    PORTOPT_CAT_AUDIO),
     /* silence while the window has no focus (audio_pc.c); the volumes are untouched */
     TOGGLE("mute_unfocused",    "[display]", "Mute in Background\n", PORTOPT_CAT_AUDIO),
+    /* the jingle a player's death starts in MP / Co-Op (bondview2.c); solo's is not this */
+    TOGGLE("mp_death_music",    "[display]", "MP Death Music\n", PORTOPT_CAT_AUDIO),
     /* aim + down = crouch off (joy_port.c), General Control Options */
     TOGGLE("no_aim_crouch",     "[input]", "No Aim+Dn Crouch\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("cutscene_actions",  "[input]", "Cutscene Actions\n", PORTOPT_CAT_CONTROLLER),
     /* pads while the window is unfocused (input_pc.c), General Control Options */
-    TOGGLE("background_input",  "[input]", "BG Input\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("background_input",  "[input]", "Background Input\n", PORTOPT_CAT_CONTROLLER),
+    /* SDL's Steam Controller driver (input_pc.c s_OptHidapiSteam): set before
+     * SDL opens pads, so it takes effect at the next start */
+    TOGGLE("hidapi_steam",      "[input]", "Steam Controller\n", PORTOPT_CAT_CONTROLLER),   /* from the next start (help line) */
     /* the folder sheets' help box (front.c portSheetDrawHelp), Port Options */
     TOGGLE("setting_help",      "[display]", "Setting Help\n", PORTOPT_CAT_GAMEPLAY),
 };
@@ -512,12 +692,19 @@ const char *portOptLabel(s32 i)
     return sOpts[i].label;
 }
 
-/** 1 when the owning side answers for this key (a renderer is linked). */
+/** 1 when the owning side answers for this key (a renderer is linked). The
+ *  HDR rows also need an HDR display (gfx_sdl3.cpp portVideoHdrDisplay). */
 s32 portOptAvailable(s32 i)
 {
+    extern s32 portVideoHdrDisplay(void);   /* weak 0 without a window */
     s32 v;
 
     if (i < 0 || i >= PORTOPT_COUNT)
+    {
+        return 0;
+    }
+    if ((strcmp(sOpts[i].key, "hdr") == 0 || strcmp(sOpts[i].key, "hdr_paper_white") == 0)
+        && !portVideoHdrDisplay())
     {
         return 0;
     }

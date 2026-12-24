@@ -276,15 +276,10 @@ s32 die_blood_image_routine(s32 arg0) {
 }
 
 
-#ifndef TARGET_N64
-/* PORT: mirror this overlay into the wide side bands (renderer:
- * gfx_ge_draw_rect_mirrored), giving | mirrored | native | mirrored |. It is
- * marker-driven so it cannot catch the frontend's full-screen logo/legal rects,
- * which must stay pinned. */
-#define PORT_MIRROR_PILLARS(gdl, on) do { (gdl)->words.w0 = (u32) 0x48 << 24 /* G_MIRRORPILLAR_EXT */; (gdl)->words.w1 = (on); (gdl)++; } while (0)
-#else
-#define PORT_MIRROR_PILLARS(gdl, on) do { } while (0)
-#endif
+/* PORT: PORT_MIRROR_PILLARS (port_gbiex.h) mirrors this overlay into the wide
+ * side bands (renderer: gfx_ge_draw_rect_mirrored). It is marker-driven so it
+ * cannot catch the frontend's full-screen logo/legal rects, which must stay
+ * pinned. */
 
 Gfx *gunbarrelBloodOverlayDL(Gfx *gdl) {
    gDPSetTextureLUT(gdl++, G_TT_NONE);

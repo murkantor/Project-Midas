@@ -576,12 +576,16 @@ extern "C" void gfx_set_target_fps(int fps) {
     gfx_wapi->set_target_fps(fps);
 }
 
-extern "C" void gfx_set_vsync(int on) {
+/* interval: 0 off, 1 vsync, -1 adaptive (video.c videoSwapInterval) */
+extern "C" void gfx_set_vsync(int interval) {
+    if (interval > 1) {
+        interval = 1;
+    }
     if (gfx_async_mode) { /* SDL_GL_SetSwapInterval needs the context - latch for the render thread */
-        gfx_async_pending_swapint.store(on ? 1 : 0);
+        gfx_async_pending_swapint.store(interval);
         return;
     }
-    gfx_wapi->set_swap_interval(on ? 1 : 0);
+    gfx_wapi->set_swap_interval(interval);
 }
 
 extern "C" void gfx_set_texture_filter(enum FilteringMode mode) {

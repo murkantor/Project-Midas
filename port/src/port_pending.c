@@ -82,8 +82,6 @@
 #include "fr.h"
 #include "assets/obseg/text/LmiscE.h"
 #include <bondtypes.h>
-#include "port_host.h"
-#include "port_fonts.h"
 #include "snd.h"
 #include "music.h"
 #include "vi.h"
@@ -256,10 +254,6 @@ s32 sPortWatchAteClick;
 s32 sPortWatchDrag;
 void portWatchMouseReset(void) { }
 void portWatchMouseTick(void) { }
-
-/* port/src/port_fonts.c */
-const unsigned char * portFontGlyph(int set, int ch, int *cw, int *chgt) { return (void *) ""; }
-int portFontFit(int which, const struct fontchar *chars) { return 0; }
 
 /* port/src/port_mpcheats.c */
 s32 portFixBodyHeight(void) { return 0; }

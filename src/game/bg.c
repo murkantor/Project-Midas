@@ -1917,15 +1917,13 @@ Gfx *bgLevelRender(Gfx *arg0)
         return arg0;
     }
 
-#ifndef TARGET_N64
     /* in-band marker for the renderer: a player's world view begins here -
-     * reopens the deferred-XLU capture window (0x46 = G_DXLU_NEWVIEW_EXT).
+     * reopens the deferred-XLU capture window (G_DXLU_NEWVIEW_EXT).
      * Emitted in the DL because this function runs at BUILD time; the
      * capture window is an EXECUTION-time concept. */
-    arg0->words.w0 = (u32)0x46 << 24;
+    arg0->words.w0 = PORT_GBIEX_W0(G_DXLU_NEWVIEW_EXT);
     arg0->words.w1 = 0;
     arg0++;
-#endif
     gSPSetLights1(arg0++, GlobalLight);
     gSPLookAt(arg0++, sub_GAME_7F078474());
     gSPSegment(arg0++, SPSEGMENT_BG_DL, ptr_bg_data);

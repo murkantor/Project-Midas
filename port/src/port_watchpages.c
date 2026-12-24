@@ -153,6 +153,7 @@ static const struct PortWatchRowDef sVideo[] = {
     { PWROW_RESOLUTION, NULL,         "Resolution\n", 0, 0 },   /* the window / fullscreen size */
     { PWROW_OPT,        "vsync",      NULL, 0, 0 },
     { PWROW_OPT,        "widescreen", NULL, 0, 0 },
+    { PWROW_OPT,        "hd_font",    NULL, 0, 0 },
     /* CLASSIC MODE SITS OVER WHAT IT FORCES: every row below it is one of
      * port_options.c's classic keys, locked while it is on (rowClassicLocked).
      * A row classic mode does not own goes ABOVE it - same rule as the folder. */
@@ -165,6 +166,11 @@ static const struct PortWatchRowDef sVideo[] = {
     { PWROW_OPT,        "msaa",       NULL, 0, 0 },
     { PWROW_OPT,        "filter_2d",  NULL, 0, 0 },
     { PWROW_OPT,        "maxfps",     NULL, 0, 0 },
+#ifdef GE_GPU
+    { PWROW_OPT,        "renderer",   NULL, 0, 0, 1 },   /* next start; deferred like fullscreen */
+    { PWROW_OPT,        "hdr",        NULL, 0, 0, 1 },
+    { PWROW_OPT,        "hdr_paper_white", NULL, 0, 0 },
+#endif
     { PWROW_BACK,       NULL, "Back\n", 0, 0 },
 };
 static const struct PortWatchRowDef sAudio[] = {

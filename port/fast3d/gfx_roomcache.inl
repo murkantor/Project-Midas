@@ -641,7 +641,8 @@ static void roc_xlu_replay_unit(int32_t unit, const uint16_t* idx, uint32_t n) {
         }
     }
     gfx_rapi->retained_draw_indexed(u.desc, idx, n, u.mvp, u.fx, u.fogp, u.fogsel, u.fog_rgb, u.cull_mode,
-                                    u.has_lights ? u.lights : NULL, u.prim_env, u.decal);
+                                    u.has_lights ? u.lights : NULL, u.prim_env,
+                                    roc_xlu_decal_override != NULL ? roc_xlu_decal_override : u.decal);
     roc_stat_tris += n / 3u;
     roc_stat_draw_origin[8]++; /* an XLU replay draw, like the float path's flushes */
 }
@@ -965,7 +966,7 @@ static bool roc_replay_gpu(RocRoom& r) {
 
     for (size_t di = 0; di < r.draws.size(); di++) {
         const RocDraw& d = r.draws[di];
-        if (d.lit || d.xlu) { /* lit: the shared issue path handles lights; XLU: it enqueues to the sorter */
+        if (d.lit || d.xlu || d.state.core_ok >= 2) { /* lit: the shared issue path handles lights; XLU: it enqueues to the sorter; a cut-out: it may draw directly */
             roc_issue_gpu_draw(r, d);
             continue;
         }
@@ -1123,6 +1124,7 @@ static void roc_record_tri(struct ShaderProgram* prg, const ColorCombiner* comb,
     s.depth_source_prim = depth_source_prim;
     s.zmode = zmode;
     s.depth_mode_enc = depth_mode;
+    s.core_ok = (uint8_t)ge_tri_core_cls; /* 3..5: a cut-out while prim / env alpha stay 255 (roc_xlu_enqueue, roc_issue_gpu_draw) */
     /* viewport/scissor are entry state: the replay uses the frame's own */
     for (int t = 0; t < 2; t++) {
         if (used_textures[t] && rendering_state.textures[t] != NULL) {
@@ -1614,9 +1616,14 @@ static void roc_frame_stats(unsigned frame) {
             static unsigned long long run_us0; static uint32_t draws0;
             const unsigned long long run_us = g_PortGfxRunUs - run_us0;
             const uint32_t draws = g_PortGfxDraws - draws0;
-            roc_trace("roc: per frame: gfx_run %u us | xlu tris %u sort %u us replay %u us draws %u | gl draws %u (300-frame means)",
-                      (unsigned)(run_us / 300u), dxlu_stat_frame_tris / 300u, (unsigned)(dxlu_stat_sort_us / 300u),
+            roc_trace("roc: per frame: gfx_run %u us | xlu tris %u (core %u in %u runs, %u us; direct %u in %u draws) sort %u us replay %u us draws %u | gl draws %u (300-frame means)",
+                      (unsigned)(run_us / 300u), dxlu_stat_frame_tris / 300u, dxlu_stat_core_tris / 300u,
+                      dxlu_stat_core_runs / 300u, (unsigned)(dxlu_stat_core_us / 300u),
+                      dxlu_stat_direct_tris / 300u, dxlu_stat_direct_draws / 300u,
+                      (unsigned)(dxlu_stat_sort_us / 300u),
                       (unsigned)(dxlu_stat_replay_us / 300u), dxlu_stat_frame_draws / 300u, draws / 300u);
+            dxlu_stat_core_tris = dxlu_stat_core_runs = 0; dxlu_stat_core_us = 0;
+            dxlu_stat_direct_tris = dxlu_stat_direct_draws = 0;
             run_us0 = g_PortGfxRunUs; draws0 = g_PortGfxDraws;
             dxlu_stat_sort_us = dxlu_stat_replay_us = 0; dxlu_stat_frame_tris = dxlu_stat_frame_draws = 0;
         }

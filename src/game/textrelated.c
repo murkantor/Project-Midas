@@ -376,6 +376,7 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
                 gDPSetTile(gdl++,G_IM_FMT_I,G_IM_SIZ_8b,0,0,G_TX_RENDERTILE,0,G_TX_NOMIRROR | G_TX_WRAP,G_TX_NOMASK,G_TX_NOLOD,G_TX_NOMIRROR | G_TX_WRAP,G_TX_NOMASK,G_TX_NOLOD);
                 gDPSetTileSize(gdl++, G_TX_RENDERTILE, 0, 0, (curchar->unkc - 1) << 2, (curchar->height - 1) << 2);
                 */
+                PORT_FONT_TAG(gdl, font, curchar);
                 gDPLoadTextureBlock(gdl++, curchar->pixeldata, G_IM_FMT_I, G_IM_SIZ_8b, ((curchar->width + 7) & 0xF8), curchar->height, 0, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOMASK, 0, 0);
             }
             else
@@ -679,6 +680,7 @@ Gfx *textRenderGlyphOutlined(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar,
     s32 tmpx;
     s32 tmpy;
     u32 rgba;
+    s32 outlined = FALSE;   /* PORT: by the player's font, below */
 
     drawY = *y + yOffset;
 
@@ -694,6 +696,24 @@ Gfx *textRenderGlyphOutlined(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar,
             && drawY + curchar->baseline + curchar->height >= clipY) {
         if (curchar->index < 0x80) {
             gDPSetTextureLUT(gdl++, G_TT_NONE);
+#ifdef GE_VIDEO
+            if (portFontOwn(font))
+            {   /* PORT: the player's font has a picture of the outline: once, not eight copies */
+                const s32 has = portFontHas(portFontOwn(font), curchar->index + 0x21);
+
+                if (has)
+                {
+                    port_font_outline = PORT_FONT_OUTLINE;
+                    PORT_FONT_TAG(gdl, font, curchar);
+                    port_font_outline = 0;
+                    gDPLoadTextureBlock(gdl++, curchar->pixeldata, G_IM_FMT_I, G_IM_SIZ_8b, ((curchar->width + 7) & 0xF8), curchar->height, 0, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOMASK, 0, 0);
+                    gDPSetPrimColor(gdl++, 0, 0, M_COLOR_R(outlineColour), M_COLOR_G(outlineColour), M_COLOR_B(outlineColour), portTextStackAlpha(M_COLOR_A(outlineColour), 4));
+                    gdl = textDrawGlyphQuad(gdl, *x, drawY, curchar, clipX, clipY, clipWidth, clipHeight);
+                    outlined = TRUE;
+                }
+            }
+#endif
+            PORT_FONT_TAG(gdl, font, curchar);
             gDPLoadTextureBlock(gdl++, curchar->pixeldata, G_IM_FMT_I, G_IM_SIZ_8b, ((curchar->width + 7) & 0xF8), curchar->height, 0, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOMASK, 0, 0);
         } else {
             gDPPipeSync(gdl++);
@@ -723,6 +743,7 @@ Gfx *textRenderGlyphOutlined(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar,
         rgba = outlineColour;
         gDPSetPrimColor(gdl++, 0, 0, M_COLOR_R(rgba), M_COLOR_G(rgba), M_COLOR_B(rgba), M_COLOR_A(rgba));
 
+        if (!outlined)
         for (offsetX = -1; offsetX < 2; offsetX++) {
             for (offsetY = -1; offsetY < 2; offsetY++) {
                 tmpx = *x + offsetX;
