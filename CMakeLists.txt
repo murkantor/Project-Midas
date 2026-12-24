@@ -579,7 +579,7 @@ add_dependencies(ge ge_buildinfo)
 # GE_BUILD_NAME="CLOSED NETPLAY": a named build - the window title and the
 # legal screen's build line read "<name> Build <YYYYMMDD>" (the day it was
 # built) in place of "<branch> Build <count>-<YYYYMMDD>". Empty = as ever.
-set(GE_BUILD_NAME "" CACHE STRING "A named build: shown with the build date in place of the branch and build number; empty = the branch")
+set(GE_BUILD_NAME "1.1.0" CACHE STRING "A named build: shown with the build date in place of the branch and build number; empty = the branch")
 if(GE_BUILD_NAME)
     set_source_files_properties(${CMAKE_SOURCE_DIR}/port/src/sysstubs.c PROPERTIES COMPILE_DEFINITIONS "GE_BUILD_NAME=\"${GE_BUILD_NAME}\"")
     message(STATUS "NAMED BUILD: ${GE_BUILD_NAME}")
