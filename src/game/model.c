@@ -1,4 +1,7 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
+#include <stdio.h>  /* GE_FLASHDBG */
+#include <stdlib.h>
 #include <memp.h>
 #include "model.h"
 #include "../rmon.h" /*<PR/rmon.h>*/
@@ -14,6 +17,10 @@
 #include "objecthandler.h"
 #include "quaternion.h"
 #include "random.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "othermodemicrocode.h"
+#include "ramrom.h"
+#include "port_game.h"
 
 
 typedef struct ModelGroupMtxBuildArg {
@@ -56,6 +63,7 @@ Model *modelmgrInstantiateModel(ModelFileHeader *header)
     {
         s32 i;
 
+
         for (i = 0; i < (g_MaxModelSlots - 30); i++)
         {
             if (g_ModelSlots[i].unk08 == 0)
@@ -67,7 +75,8 @@ Model *modelmgrInstantiateModel(ModelFileHeader *header)
 
         if (model == NULL)
         {
-            model = mempAllocBytesInBank(0x20, MEMPOOL_STAGE);
+            /* 0x20 on N64: the fields before anim, wider with 8-byte pointers */
+            model = mempAllocBytesInBank((u32) offsetof(Model, anim), MEMPOOL_STAGE);
         }
 
         if (header->numRecords > 0)
@@ -137,7 +146,7 @@ Model *modelmgrInstantiateModelWithAnim(ModelFileHeader *modelFileHeader)
 
         if (newModel == NULL)
         {
-            newModel = mempAllocBytesInBank(0xc0, MEMPOOL_STAGE);
+            newModel = mempAllocBytesInBank((sizeof(Model) + 0xf) & ~0xf, MEMPOOL_STAGE); /* 0xc0 on N64 */
         }
 
         requiredRwdatalen = modelFileHeader->numRecords;
@@ -173,6 +182,32 @@ Model *modelmgrInstantiateModelWithAnim(ModelFileHeader *modelFileHeader)
     {
         animInit(newModel, modelFileHeader, rwdatas);
         newModel->rwdatalen = rwdatalen;
+    }
+    else
+    {
+        /* PORT: callers use the returned Model without a NULL check (retail
+         * sized the pools so this could not fail). A mod whose models carry
+         * more rwdata records than the N64-sized slots hold lands here and
+         * then faults in the caller, so say which slot ran out and why. */
+        s32 freeslots = 0;
+        s32 bestlen = 0;
+        s32 j;
+
+        for (j = 0; j < g_MaxAnimModelSlots; j++)
+        {
+            if (g_AnimModelSlots[j].unk08 == 0)
+            {
+                freeslots++;
+
+                if (g_AnimModelSlots[j].unk02 > bestlen)
+                {
+                    bestlen = g_AnimModelSlots[j].unk02;
+                }
+            }
+        }
+
+        printf("ge: modelmgr: no anim slot for %d records (%d/%d slots free, largest rwdata %d)\n",
+                modelFileHeader->numRecords, freeslots, g_MaxAnimModelSlots, bestlen);
     }
 
     return newModel;
@@ -287,18 +322,14 @@ s32 modelFindNodeMtxIndex(ModelNode *node, s32 arg1)
 
     while (node)
     {
-#ifndef TARGET_N64
         /* PORT: a hat attachment once led to a garbage node in multiplayer; report it
          * and return -1 (the caller then returns a NULL matrix) instead of crashing. */
         {
-            extern int portPtrLooksBad(const void *);
-            extern void portModelAuditReport(const char *, const void *, const void *, const void *);
             if (portPtrLooksBad(node)) {
                 portModelAuditReport("modelFindNodeMtxIndex:node", node, NULL, NULL);
                 return -1;
             }
         }
-#endif
         switch (node->Opcode & 0xff)
         {
             case MODELNODE_OPCODE_HEADER:
@@ -457,7 +488,7 @@ union ModelRwData* modelGetNodeRwData(Model *Objinst, ModelNode *root)
         }
     }
 
-    return &data[index];
+    return MODEL_RWDATA_SLOT(data, index);
 }
 
 
@@ -922,7 +953,7 @@ u16 modelAnimReadRootMotionValue(ModelAnimation *anim, s32 fieldIndex, s32 extra
     u8 bitsThisRead;
 
     result = 0;
-    desc = anim->bitDescriptors + fieldIndex;
+    desc = (struct ModelAnimBitField *) (uintptr_t) anim->bitDescriptors + fieldIndex;
     bitsRemaining = desc->bitCount;
 
     if (bitsRemaining > 0)
@@ -930,7 +961,7 @@ u16 modelAnimReadRootMotionValue(ModelAnimation *anim, s32 fieldIndex, s32 extra
         totalBitOffset = extraBitOffset + desc->bitOffset;
         byteIndex = totalBitOffset >> 3;
         totalBitOffset &= 7;
-        byteptr = anim->bitStream + byteIndex;
+        byteptr = (u8 *) (uintptr_t) anim->bitStream + byteIndex;
         bitsThisRead = 8 - totalBitOffset;
 
         if (bitsRemaining >= bitsThisRead)
@@ -1095,6 +1126,11 @@ void sub_GAME_7F06D490(Model *model, ModelNode *modelNode)
     rw->Header.pos.x = sp2c.x;
     rw->Header.pos.y = ((f32) sp2c.y) + rw->Header.ground;
     rw->Header.pos.z = sp2c.z;
+    {   /* CO-OP WATCH ARM (bondview2.c): a body in the watch pose keeps its
+         * standing height on every pass that places it, not just playerTick's */
+
+        portCoopWatchHoldRoot(model, rw);
+    }
 
     rw->Header.unk34.x += sp38.x;
     rw->Header.unk34.z += sp38.z;
@@ -1462,14 +1498,12 @@ void sub_GAME_7F06DEC0(s32 jointnum, s32 flip, ModelSkeleton *skeleton, ModelAni
     u8 width;
     u16 rotation[3];
 
-#ifndef TARGET_N64
     /* A chr mid-setup can tick with no animation bound, where the N64 read junk through NULL;
      * keeping the caller's default rotation is the safe equivalent. */
     if (anim == NULL || bitstream == NULL)
     {
         return;
     }
-#endif
 
     width = anim->unk06;
 
@@ -1486,7 +1520,7 @@ void sub_GAME_7F06DEC0(s32 jointnum, s32 flip, ModelSkeleton *skeleton, ModelAni
     width = anim->unk06;
 
     rotation[0] = modelAnimReadBitsAsU16Angle(bitstream, width, bitoffset);
-    bitoffset += (unsigned long) width;
+    bitoffset += (u32) width;
 
     rotation[1] = modelAnimReadBitsAsU16Angle(bitstream, width, bitoffset);
     bitoffset += width;
@@ -1523,6 +1557,152 @@ void sub_GAME_7F06DEC0(s32 jointnum, s32 flip, ModelSkeleton *skeleton, ModelAni
 }
 
 
+/* CO-OP WATCH ARM, upper body only (bondview2.c portCoopLegBase): while a
+ * Co-Op body wears bond_watch, the pelvis and legs keep the pose it had when
+ * the menu opened (a crouch stays a crouch) and only the torso, head and arms
+ * take the watch pose - Murk 2026-11-01: crouching, the legs stood up and
+ * clipped through the floor. modelUpdateMatrices decodes that pose's frame
+ * here for the one model it is building. */
+static Model *s_PortLegModel;
+static struct PortCoopLegPose s_PortLeg;
+static s32 s_PortLegFromBits;
+static s32 s_PortLegToBits;
+
+/* the human skeleton (skeleton_guard, joints 0-15): 1 pelvis, 2 torso, 3 head,
+ * 4-9 shoulders / elbows / hands, 10-15 hips / knees / feet */
+static s32 portLegJoint(s32 joint)
+{
+    return joint == 1 || (joint >= 10 && joint <= 15);
+}
+
+#define PORT_JOINT_PELVIS 1
+#define PORT_JOINT_TORSO  2
+
+/* a joint's rotation in one anim slot as a quaternion: slot 1 = model->anim
+ * (its two frames lerped by unk2c), slot 2 = anim2 (by unk5c) */
+static void portSlotQuat(Model *model, ModelSkeleton *skeleton, s32 joint, s32 slot, quatf q)
+{
+    coord3d a = { 0.0f, 0.0f, 0.0f };
+    coord3d b = { 0.0f, 0.0f, 0.0f };
+
+    if (slot == 1)
+    {
+        sub_GAME_7F06DEC0(joint, model->gunhand, skeleton, model->anim, (u8 *) model->unk34, &a);
+        if (model->unk2c != 0.0f)
+        {
+            sub_GAME_7F06DEC0(joint, model->gunhand, skeleton, model->anim, (u8 *) model->unk38, &b);
+            sub_GAME_7F06D160(&a, &b, model->unk2c);
+        }
+    }
+    else
+    {
+        sub_GAME_7F06DEC0(joint, model->unk25, skeleton, model->anim2, (u8 *) model->unk64, &a);
+        if (model->unk5c != 0.0f)
+        {
+            sub_GAME_7F06DEC0(joint, model->unk25, skeleton, model->anim2, (u8 *) model->unk68, &b);
+            sub_GAME_7F06D160(&a, &b, model->unk5c);
+        }
+    }
+    quaternion_set_rotation_around_xyzf((f32 *) &a, q);
+}
+
+/* the held leg pose for a pelvis / leg joint: `from` slerped to `to` by t */
+static void portHeldQuat(ModelSkeleton *skeleton, s32 joint, quatf q)
+{
+    coord3d a = { 0.0f, 0.0f, 0.0f };
+    coord3d b = { 0.0f, 0.0f, 0.0f };
+    quatf qa, qb;
+
+    sub_GAME_7F06DEC0(joint, s_PortLeg.fromflip, skeleton, s_PortLeg.from, (u8 *) s_PortLegFromBits, &a);
+    quaternion_set_rotation_around_xyzf((f32 *) &a, qa);
+    if (s_PortLeg.to == NULL || s_PortLeg.t <= 0.0f)
+    {
+        q[0] = qa[0]; q[1] = qa[1]; q[2] = qa[2]; q[3] = qa[3];
+        return;
+    }
+    sub_GAME_7F06DEC0(joint, s_PortLeg.toflip, skeleton, s_PortLeg.to, (u8 *) s_PortLegToBits, &b);
+    quaternion_set_rotation_around_xyzf((f32 *) &b, qb);
+    quaternion_ensure_shortest_path(qa, qb);
+    quaternion_slerp(qa, qb, s_PortLeg.t, q);
+}
+
+/* what a masked joint wears in place of the watch pose, for the watch's slot:
+ * a pelvis / leg joint the held pose; the torso the watch pose's own torso,
+ * leaned as the watch pose leans it. A joint's world turn is parent (x) child
+ * (matrix_4x4_multiply_homogeneous puts the child first in row-vector terms;
+ * checked against the rendered matrices), so the correction onto the held
+ * pelvis is c = conj(held pelvis) (x) watch pelvis. Only its swing is kept:
+ * its twist about the up axis turned the chest clockwise off the hips when
+ * standing (Murk 2026-11-01), so the chest faces where the hips face and
+ * keeps the watch pose's lean. torso' = swing(c) (x) watch torso. */
+/* the yaw (twist about y, w x y z) of a quaternion, normalised; identity
+ * for a half turn about a level axis */
+static void portYawOf(quatf q, quatf yaw)
+{
+    f32 len = sqrtf(q[0] * q[0] + q[2] * q[2]);
+
+    if (len > 0.0001f)
+    {
+        yaw[0] = q[0] / len; yaw[1] = 0.0f; yaw[2] = q[2] / len; yaw[3] = 0.0f;
+    }
+    else
+    {
+        yaw[0] = 1.0f; yaw[1] = 0.0f; yaw[2] = 0.0f; yaw[3] = 0.0f;
+    }
+}
+
+/* the held pelvis facing the way the watch pose faces: its own tilt (swing),
+ * the watch pelvis's yaw. The gun idles turn the hips well round (the aim
+ * stance, which play squares up elsewhere), and blending a run into that
+ * spun the body round (Murk 2026-11-01: "sometimes when running and
+ * pausing, the 3d model turns around"). pelvis' = yaw(watch) (x) conj(yaw(held)) (x) held */
+static void portFacedPelvis(Model *model, ModelSkeleton *skeleton, s32 slot, quatf q)
+{
+    quatf hp, wp, hy, wy, sw;
+
+    portHeldQuat(skeleton, PORT_JOINT_PELVIS, hp);
+    portSlotQuat(model, skeleton, PORT_JOINT_PELVIS, slot, wp);
+    portYawOf(hp, hy);
+    portYawOf(wp, wy);
+    hy[2] = -hy[2];   /* conj */
+    quaternion_multiply(hy, hp, sw);
+    quaternion_multiply(wy, sw, q);
+}
+
+static void portMaskedQuat(Model *model, ModelSkeleton *skeleton, s32 joint, s32 slot, quatf q)
+{
+    quatf hp, wp, wt, c, tw, sw;
+    f32 len;
+
+    if (joint == PORT_JOINT_PELVIS)
+    {
+        portFacedPelvis(model, skeleton, slot, q);
+        return;
+    }
+    if (joint != PORT_JOINT_TORSO)
+    {
+        portHeldQuat(skeleton, joint, q);
+        return;
+    }
+    portFacedPelvis(model, skeleton, slot, hp);
+    portSlotQuat(model, skeleton, PORT_JOINT_PELVIS, slot, wp);
+    portSlotQuat(model, skeleton, PORT_JOINT_TORSO, slot, wt);
+    hp[1] = -hp[1]; hp[2] = -hp[2]; hp[3] = -hp[3];
+    quaternion_multiply(hp, wp, c);
+    /* swing-twist about y (w, x, y, z): twist = normalise(w, 0, y, 0) */
+    len = sqrtf(c[0] * c[0] + c[2] * c[2]);
+    if (len > 0.0001f)
+    {
+        tw[0] = c[0] / len; tw[1] = 0.0f; tw[2] = -c[2] / len; tw[3] = 0.0f;   /* conj(twist) */
+        quaternion_multiply(c, tw, sw);
+    }
+    else
+    {
+        sw[0] = c[0]; sw[1] = c[1]; sw[2] = c[2]; sw[3] = c[3];   /* a half turn: keep it whole */
+    }
+    quaternion_multiply(sw, wt, q);
+}
+
 void process_02_position(ModelRenderData *arg0, Model *model, ModelNode *node)
 {
     union
@@ -1547,6 +1727,42 @@ void process_02_position(ModelRenderData *arg0, Model *model, ModelNode *node)
 
     rot1 = D_80036094;
 
+    /* CO-OP WATCH ARM: a pelvis / leg joint, or the torso, wherever bond_watch
+     * supplies it (the anim, or the blend source as the menu closes) */
+    if (model == s_PortLegModel && (portLegJoint(jointnum.v) || jointnum.v == PORT_JOINT_TORSO)
+        && (model->anim == s_PortLeg.watch || (model->unk84 != 0.0f && model->anim2 == s_PortLeg.watch)))
+    {
+        quatf p1, p2;
+
+        if (model->anim == s_PortLeg.watch)
+        {
+            portMaskedQuat(model, skeleton, jointnum.v, 1, p1);
+        }
+        else
+        {
+            portSlotQuat(model, skeleton, jointnum.v, 1, p1);
+        }
+        if (model->unk84 != 0.0f)
+        {
+            if (model->anim2 == s_PortLeg.watch)
+            {
+                portMaskedQuat(model, skeleton, jointnum.v, 2, p2);
+            }
+            else
+            {
+                portSlotQuat(model, skeleton, jointnum.v, 2, p2);
+            }
+            quaternion_ensure_shortest_path(p1, p2);
+            quaternion_slerp(p1, p2, model->unk84, result);
+        }
+        else
+        {
+            result[0] = p1[0]; result[1] = p1[1]; result[2] = p1[2]; result[3] = p1[3];
+        }
+        sub_GAME_7F06DB5C(arg0, model, node, result);
+        return;
+    }
+    {
     sub_GAME_7F06DEC0(jointnum.v, model->gunhand, skeleton, model->anim, model->unk34, &rot1);
 
     if (model->unk2c != 0.0f)
@@ -1555,10 +1771,12 @@ void process_02_position(ModelRenderData *arg0, Model *model, ModelNode *node)
         sub_GAME_7F06DEC0(jointnum.v, model->gunhand, skeleton, model->anim, model->unk38, &rot2);
         sub_GAME_7F06D160(&rot1, &rot2, model->unk2c);
     }
+    }
 
     if (model->unk84 != 0.0f)
     {
         rot3 = D_800360AC;
+        {
         sub_GAME_7F06DEC0(jointnum.v, model->unk25, skeleton, model->anim2, model->unk64, &rot3);
 
         if (model->unk5c != 0.0f)
@@ -1566,6 +1784,7 @@ void process_02_position(ModelRenderData *arg0, Model *model, ModelNode *node)
             rot4 = D_800360B8;
             sub_GAME_7F06DEC0(jointnum.v, model->unk25, skeleton, model->anim2, model->unk68, &rot4);
             sub_GAME_7F06D160(&rot3, &rot4, model->unk5c);
+        }
         }
 
         quaternion_set_rotation_around_xyzf(&rot1, q1);
@@ -1803,15 +2022,10 @@ void modelUpdateDistanceRelations(Model* model, ModelNode* node)
     Mtxf *mtx = modelFindNodeMtx(model, node, 0);
     f32 distance;
 
-#ifndef TARGET_N64
     /* midas.ini [display] high_lod=1: always select the highest-detail LOD
      * (distance 0 picks the MinDistance-0 record) - same mechanism the
      * game itself uses for showcase screens via g_ModelDistanceDisabled. */
-    extern s32 portHighLod(void);
     if (g_ModelDistanceDisabled || portHighLod())
-#else
-    if (g_ModelDistanceDisabled)
-#endif
     {
         distance = 0;
     }
@@ -2185,9 +2399,21 @@ void modelUpdateNodeRelations(Model *model)
 }
 
 
+/* PORT: a model from modelmgrInstantiateModel's pool (a held weapon, a hat, an object) is only the
+ * fields BEFORE anim: past them lies the next slot. Rare's held props have no animated joint, but a
+ * cart or a mod can hand out one that has (the Silver PP7 pickup, held: anim read 0x01000000, the
+ * next slot's header, and the game crashed). Its joints take their rest pose. */
+static s32 portModelSlotHasNoAnim(const Model *model)
+{
+    const struct ModelSlot *slot = (const struct ModelSlot *) model;
+
+    return slot >= g_ModelSlots && slot < g_ModelSlots + g_MaxModelSlots;
+}
+
 void modelUpdateMatrices(ModelRenderData *arg0, Model *model)
 {
     ModelNode *node = model->obj->RootNode;
+    const s32 noanim = portModelSlotHasNoAnim(model);
 
     while (node)
     {
@@ -2200,10 +2426,22 @@ void modelUpdateMatrices(ModelRenderData *arg0, Model *model)
                 break;
 
             case MODELNODE_OPCODE_GROUP:
+                if (noanim)
+                {
+                    coord3d rest = D_80036094;
+
+                    modelBuildGroupMatrices((Mtxf **) arg0, model, (ModelGroupMtxBuildArg *) node, &rest);
+                    break;
+                }
                 process_02_position(arg0, model, node);
                 break;
 
             case MODELNODE_OPCODE_OP03:
+                if (noanim)
+                {
+                    sub_GAME_7F06E2B8(arg0, model, node, 0.0f);
+                    break;
+                }
                 process_03_unknown(arg0, model, node);
                 break;
 
@@ -2389,6 +2627,19 @@ void subcalcmatrices(ModelRenderData *arg0, struct Model *arg1)
             }
         }
 
+        {   /* CO-OP WATCH ARM: the held leg poses, for process_02_position */
+            s_PortLegModel = NULL;
+            if (arg1->obj->Skeleton != NULL && arg1->obj->Skeleton->numjoints == 16
+                && portCoopLegBase(arg1, &s_PortLeg))
+            {
+                s_PortLegFromBits = loadAnimationFrame(s_PortLeg.from, s_PortLeg.fromframe, arg1->obj->Skeleton);
+                if (s_PortLeg.to != NULL)
+                {
+                    s_PortLegToBits = loadAnimationFrame(s_PortLeg.to, s_PortLeg.toframe, arg1->obj->Skeleton);
+                }
+                s_PortLegModel = arg1;
+            }
+        }
         modelResetAnimationsScratchBuffer();
     }
 
@@ -2551,6 +2802,22 @@ void modelSetAnimation2(Model *model, ModelAnimation *anim, s32 flip, f32 frame,
     s32 padding;
     s32 type;
 
+    /* PORT: an animation walks model->obj->Skeleton's joints. A model whose
+     * header has no skeleton (a mod's record the port could not give one -
+     * romdata_tables.c cdataSkeletonFromCart logs it) is left unanimated
+     * rather than read a NULL skeleton (AV in sub_GAME_7F06D2E4). */
+    if (anim != NULL && (model->obj == NULL || model->obj->Skeleton == NULL))
+    {
+        static s32 warned;
+
+        if (warned < 4)
+        {
+            warned++;
+            fprintf(stderr, "ge: model: an animation on a model with no skeleton is skipped (header %p)\n", (void *) model->obj);
+        }
+        return;
+    }
+
     if (model->anim2 != NULL) {
         model->unk88 = arg5;
         model->unk8c = 0.0f;
@@ -2584,6 +2851,7 @@ void modelSetAnimation2(Model *model, ModelAnimation *anim, s32 flip, f32 frame,
         f32 angleDelta;
         coord3d tmppos[2];
         ModelSkeleton *skeleton;
+        f32 lift;
 
         animPart = rodata->AnimPart;
         skeleton = model->obj->Skeleton;
@@ -2602,10 +2870,14 @@ void modelSetAnimation2(Model *model, ModelAnimation *anim, s32 flip, f32 frame,
         cosAngle = cosf(rwdata->unk14);
         sinAngle = sinf(rwdata->unk14);
         scale = model->unk2c;
+        /* REAL BODY HEIGHT (bondview2.c): a player's body drawn in the air has
+         * that lift in its root's height; the anim starts from the height
+         * without it (0 for every other model, and for a body on the floor) */
+        lift = portModelRootLift(model, rwdata->pos.f[1]);
 
         if (model->unk2c == 0.0f) {
             rwdata->unk34.x = rwdata->pos.f[0];
-            rwdata->unk34.y = rwdata->pos.f[1] - rwdata->ground;
+            rwdata->unk34.y = rwdata->pos.f[1] - rwdata->ground - lift;
             rwdata->unk34.z = rwdata->pos.f[2];
 
             rwdata->unk30 = rwdata->unk14;
@@ -2645,7 +2917,7 @@ void modelSetAnimation2(Model *model, ModelAnimation *anim, s32 flip, f32 frame,
             rwdata->unk24.z = tmppos[0].z;
 
             rwdata->unk34.f[0] = rwdata->unk24.f[0] - x;
-            rwdata->unk34.f[1] = (rwdata->pos.f[1] - rwdata->ground) - (y - (rwdata->pos.f[1] - rwdata->ground)) * model->unk2c / (1.0f - model->unk2c);
+            rwdata->unk34.f[1] = (rwdata->pos.f[1] - rwdata->ground - lift) - (y - (rwdata->pos.f[1] - rwdata->ground - lift)) * model->unk2c / (1.0f - model->unk2c);
             rwdata->unk34.f[2] = rwdata->unk24.f[2] - z;
 
             temp_f14 = rwdata->unk14 - angleDelta;
@@ -2817,18 +3089,14 @@ void modelSetAnimFrame(Model* model, f32 frame)
     s32 frameb;
     bool forwards;
 
-#ifndef TARGET_N64
     /* PORT: model->anim has been seen holding a small raw value instead of a pointer
      * in multiplayer; report and skip instead of crashing in modelConstrainOrWrapAnimFrame. */
     {
-        extern int portPtrLooksBad(const void *);
-        extern void portModelAuditReport(const char *, const void *, const void *, const void *);
         if (portPtrLooksBad(model->anim)) {
             portModelAuditReport("modelSetAnimFrame:anim", model->anim, model, model->obj);
             return;
         }
     }
-#endif
 
     framea = floorFloatToInt(frame);
 
@@ -2868,11 +3136,8 @@ void modelSetAnimFrame2(Model* model, f32 frame1, f32 frame2)
 
     if (model->anim2 != NULL)
     {
-#ifndef TARGET_N64
         /* PORT: same raw-value-as-pointer guard for anim2. */
         {
-            extern int portPtrLooksBad(const void *);
-            extern void portModelAuditReport(const char *, const void *, const void *, const void *);
             if (portPtrLooksBad(model->anim2)) {
                 portModelAuditReport("modelSetAnimFrame2:anim2", model->anim2, model, model->obj);
                 return;
@@ -2885,11 +3150,9 @@ void modelSetAnimFrame2(Model* model, f32 frame1, f32 frame2)
          * write a bad frame2a/frame2b that subcalcmatrices then reads out of
          * bounds. */
         if (frame2 != frame2 || frame2 > 1000000.0f || frame2 < -1000000.0f) {
-            extern void portModelAuditReport(const char *, const void *, const void *, const void *);
             portModelAuditReport("modelSetAnimFrame2:frame2(NaN/huge)", model->anim2, model, model->obj);
             return;
         }
-#endif
         framea = floorFloatToInt(frame2);
 
         forwards = (model->speed2 >= 0.0f);
@@ -2967,14 +3230,11 @@ void modelSetAnimFrame2WithChrStuff(Model *model, f32 framea, f32 frameb, f32 fr
     f32 inv;
     s32 end2;
 
-#ifndef TARGET_N64
     /* PORT: modelSetAnimFrame/modelSetAnimFrame2 already guard model->anim
      * against a bad pointer; this ChrStuff variant needs the same guard so a
      * model ticked before its animation is assigned is reported and skipped
      * instead of faulting. */
     {
-        extern int portPtrLooksBad(const void *);
-        extern void portModelAuditReport(const char *, const void *, const void *, const void *);
         if (portPtrLooksBad(model->anim)) {
             portModelAuditReport("modelSetAnimFrame2WithChrStuff:anim", model->anim, model, model->obj);
             return;
@@ -2993,11 +3253,9 @@ void modelSetAnimFrame2WithChrStuff(Model *model, f32 framea, f32 frameb, f32 fr
         || frame2a != frame2a || frame2b != frame2b
         || frame2a > 1000000.0f || frame2a < -1000000.0f
         || frame2b > 1000000.0f || frame2b < -1000000.0f) {
-        extern void portModelAuditReport(const char *, const void *, const void *, const void *);
         portModelAuditReport("modelSetAnimFrame2WithChrStuff:frame(NaN/huge)", model->anim, model, model->obj);
         return;
     }
-#endif
 
     modelptr = model;
     root = modelptr->obj->RootNode;
@@ -3335,15 +3593,10 @@ void modelSetAnimFrame2WithChrStuff(Model *model, f32 framea, f32 frameb, f32 fr
 }
 
 
-#ifndef TARGET_N64
 /* PC: the vanilla body plus one extra step scaled by `frac` for a fractional tick; the whole ticks
  * still run bit-identically to vanilla (see frametiming.c "Sub-field SMOOTHING"). */
 static void modelTickAnimCore(struct Model *model, s32 numticks, f32 frac, s32 update_chrstuff)
 #define ANIMSTEP(x) ((x) * s)
-#else
-void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff)
-#define ANIMSTEP(x) (x)
-#endif
 {
     f32 frame;
     f32 frame2;
@@ -3352,18 +3605,11 @@ void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff)
     frame = model->animframe1;
     frame2 = model->animframe2;
 
-#ifndef TARGET_N64
     if (numticks > 0 || frac > 0.0f)
     {
         while (numticks > 0 || frac > 0.0f)
         {
             f32 s = 1.0f;
-#else
-    if (numticks > 0)
-    {
-        while (numticks > 0)
-        {
-#endif
             f32 playspeed;
             f32 speed;
             f32 limit;
@@ -3374,13 +3620,11 @@ void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff)
             f32 saved_elapsespeed;
             f32 loopframe;
 
-#ifndef TARGET_N64
             if (numticks <= 0)
             {
                 s = frac;       /* the trailing fractional step */
                 frac = 0.0f;
             }
-#endif
 
             if (model->unkb0 > 0.0f)
             {
@@ -3560,7 +3804,6 @@ void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff)
 }
 #undef ANIMSTEP
 
-#ifndef TARGET_N64
 void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff)
 {
     modelTickAnimCore(model, numticks, 0.0f, update_chrstuff);
@@ -3586,7 +3829,6 @@ void modelTickAnimF(struct Model *model, f32 ticks, s32 update_chrstuff)
 
     modelTickAnimCore(model, whole, frac, update_chrstuff);
 }
-#endif
 
 
 /**
@@ -4217,11 +4459,9 @@ void modelApplyCullMode(ModelRenderData *renderdata)
 }
 
 
-#ifndef TARGET_N64
 /* port (GPU-retained model parts, port/fast3d/gfx_roomcache.inl): the next
  * G_DL is a part list whose vertices load through segment vtxseg (roc_hooks.c) */
 extern Gfx *portPartCacheEmit(Gfx *gdl, s32 vtxseg);
-#endif
 void modelRenderNodeGundl(ModelRenderData* renderdata, ModelNode* arg1)
 {
     ModelRoData_DisplayListRecord* rodata = &arg1->Data->DisplayList;
@@ -4254,18 +4494,14 @@ void modelRenderNodeGundl(ModelRenderData* renderdata, ModelNode* arg1)
                 modelApplyRenderModeType2(renderdata);
             }
 
-#ifndef TARGET_N64
             /* the gun-DL node's lists address their vertices through SPSEGMENT_MODEL_COL1 = the model's base */
             renderdata->gdl = portPartCacheEmit(renderdata->gdl, SPSEGMENT_MODEL_COL1);
-#endif
             gSPDisplayList(renderdata->gdl++, rodata->Primary);
 
             if ((rodata->ModelType == 3) && rodata->Secondary)
             {
                 modelApplyRenderModeType3(renderdata, 0);
-#ifndef TARGET_N64
                 renderdata->gdl = portPartCacheEmit(renderdata->gdl, SPSEGMENT_MODEL_COL1);
-#endif
                 gSPDisplayList(renderdata->gdl++, rodata->Secondary);
             }
         }
@@ -4280,9 +4516,7 @@ void modelRenderNodeGundl(ModelRenderData* renderdata, ModelNode* arg1)
             }
 
             modelApplyRenderModeType4(renderdata, 0);
-#ifndef TARGET_N64
             renderdata->gdl = portPartCacheEmit(renderdata->gdl, SPSEGMENT_MODEL_COL1);
-#endif
             gSPDisplayList(renderdata->gdl++, rodata->Secondary);
         }
     }
@@ -4416,10 +4650,8 @@ void modelRenderNodeDl(ModelRenderData *renderdata, Model *model, ModelNode *nod
 {
     union ModelRoData *rodata = node->Data;
 
-#ifndef TARGET_N64
     { /* GE_PARTDBG=1: logs each DLCOLLISION render visit (which pass, and whether the
        * part's primary/secondary DLs are live), up to a cap. */
-        extern char *getenv(const char *);
         static s32 pd = -1;
         static s32 pdn = 0;
         if (pd < 0) { pd = getenv("GE_PARTDBG") != NULL; }
@@ -4437,7 +4669,6 @@ void modelRenderNodeDl(ModelRenderData *renderdata, Model *model, ModelNode *nod
                     rodata->DisplayListCollisions.Vertices);
         }
     }
-#endif
 
     if (!renderdata->unk18)
     {
@@ -4447,12 +4678,9 @@ void modelRenderNodeDl(ModelRenderData *renderdata, Model *model, ModelNode *nod
 
             if (rwdata->DisplayListCollisions.gdl)
             {
-#ifndef TARGET_N64
                 { /* bring-up trace: DL nodes with a live gdl (GE_GFX_STATS) */
-                    extern u32 ge_dbg2;
                     ge_dbg2++;
                 }
-#endif
                 gSPSegment(renderdata->gdl++, SPSEGMENT_MODEL_COL1, osVirtualToPhysical(rodata->DisplayListCollisions.BaseAddr));
 
                 if (renderdata->cullmode)
@@ -4478,18 +4706,14 @@ void modelRenderNodeDl(ModelRenderData *renderdata, Model *model, ModelNode *nod
                 }
 
                 gSPSegment(renderdata->gdl++, SPSEGMENT_MODEL_VTX, osVirtualToPhysical(rwdata->DisplayListCollisions.Vertices));
-#ifndef TARGET_N64
                 renderdata->gdl = portPartCacheEmit(renderdata->gdl, SPSEGMENT_MODEL_VTX);
-#endif
 
                 gSPDisplayList(renderdata->gdl++, rwdata->DisplayListCollisions.gdl);
 
                 if (rodata->DisplayListCollisions.ModelType == 3 && rodata->DisplayListCollisions.Secondary)
                 {
                     modelApplyRenderModeType3(renderdata, FALSE);
-#ifndef TARGET_N64
                     renderdata->gdl = portPartCacheEmit(renderdata->gdl, SPSEGMENT_MODEL_VTX);
-#endif
                     gSPDisplayList(renderdata->gdl++, rodata->DisplayListCollisions.Secondary);
                 }
             }
@@ -4511,9 +4735,7 @@ void modelRenderNodeDl(ModelRenderData *renderdata, Model *model, ModelNode *nod
                 gSPSegment(renderdata->gdl++, SPSEGMENT_MODEL_VTX, osVirtualToPhysical(rwdata->DisplayListCollisions.Vertices));
 
                 modelApplyRenderModeType4(renderdata, FALSE);
-#ifndef TARGET_N64
                 renderdata->gdl = portPartCacheEmit(renderdata->gdl, SPSEGMENT_MODEL_VTX);
-#endif
 
                 gSPDisplayList(renderdata->gdl++, rodata->DisplayListCollisions.Secondary);
             }
@@ -4978,6 +5200,30 @@ void dogfnegx(ModelRenderData *renderdata, Model *model, ModelNode *node)
         sp9c.f[0] = rodata->Size.f[0] * scale;
         sp9c.f[1] = rodata->Size.f[1] * scale;
         sp9c.f[2] = rodata->Size.f[2] * scale;
+        {
+            /* GE_FLASHDBG=1: the third-person (chr-held prop) muzzle flash
+             * inputs from the served model's GUNFIRE node and the matrix it
+             * is placed with (capped; muzzle-flash RCA) */
+            static int flashdbg = -1, prints = 0;
+            if (flashdbg < 0)
+            {
+                flashdbg = getenv("GE_FLASHDBG") != NULL;
+            }
+            if (flashdbg && prints < 48)
+            {
+                prints++;
+                if (prints <= 6)
+                {
+                    ge_shot_force = 1;
+                }
+                fprintf(stderr, "ge: flash3p off=(%.1f %.1f %.1f) size=(%.1f %.1f %.1f) roscale=%.1f modelscale=%.4f dist=%.1f mtxpos=(%.1f %.1f %.1f) mtxaxis0=%.3f\n",
+                        (double) rodata->Offset.f[0], (double) rodata->Offset.f[1], (double) rodata->Offset.f[2],
+                        (double) rodata->Size.f[0], (double) rodata->Size.f[1], (double) rodata->Size.f[2],
+                        (double) rodata->Scale, (double) model->scale, (double) distance,
+                        (double) mtx->m[3][0], (double) mtx->m[3][1], (double) mtx->m[3][2],
+                        (double) (mtx->m[0][0] * mtx->m[0][0] + mtx->m[0][1] * mtx->m[0][1] + mtx->m[0][2] * mtx->m[0][2]));
+            }
+        }
 
         spcc = sp9c.f[0] * spdc * 0.5f;
         spc8 = sp9c.f[2] * spd8 * 0.5f;
@@ -5065,19 +5311,13 @@ void dogfnegx(ModelRenderData *renderdata, Model *model, ModelNode *node)
 
 void sub_GAME_7F073FC8(s32 arg0)
 {
-#ifdef TARGET_N64
-    D_800363F0 = arg0;
-#else
     /* Every character shadow's intensity passes through here and is scaled by
      * midas.ini [display] shadow_alpha (percent of vanilla), because shadows look
      * darker on PC than on real hardware; GE_SHADOWALPHA=N overrides it. */
-    extern s32 portShadowAlphaPct(void);
     s32 pct = portShadowAlphaPct();
     D_800363F0 = (arg0 * pct) / 100;
-#endif
 }
 
-#ifndef TARGET_N64
 /* The title-screen Bond-walk intro's shadow (title.c sets 80) is fixed at 15% of vanilla to match
  * real hardware, with no ini setting and no shadow_alpha scaling (80 * 15 / 100 = 12). */
 #define PORT_INTRO_SHADOW_PCT 15
@@ -5085,7 +5325,6 @@ void portShadowIntensityIntro(s32 arg0)
 {
     D_800363F0 = (arg0 * PORT_INTRO_SHADOW_PCT) / 100;
 }
-#endif
 
 
 
@@ -5192,48 +5431,6 @@ void doshadow(ModelRenderData *renderdata, Model *model, ModelNode *node)
     {
         image = shadow->image;
 
-#ifndef TARGET_N64
-        { /* diagnostic (GE_DUMP_BOND): logs the shadow image's actual format
-           * (texture entry vs pool record). */
-            extern char *getenv(const char *);
-            static int logged;
-            if (logged < 2 && getenv("GE_DUMP_BOND") != NULL)
-            {
-                extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-                extern void ge_dbg_gfxdump(const char *tag, void *gdl, int count);
-                f32 v[6];
-                logged++;
-                v[0] = (f32)image->index;
-                v[1] = (f32)image->width;
-                v[2] = (f32)image->height;
-                v[3] = (f32)image->format;
-                v[4] = (f32)image->depth;
-                v[5] = (f32)image->level;
-                ge_dbg_vec("shadowimg idx/w/h/fmt/depth/lvl", v, 6);
-                if (image->index >= 0x10000000u)
-                {
-                    extern struct tex *texFindInPool(s32 texturenum, struct texpool *pool);
-                    extern struct texpool *portModelTexPool(void);
-                    u16 texnum = ((u16 *)image->index)[-4];
-                    struct tex *recglobal = texFindInPool(texnum, NULL);
-                    struct tex *recmodel = texFindInPool(texnum, portModelTexPool());
-                    v[0] = (f32)texnum;
-                    v[1] = (f32)(recglobal != NULL);
-                    v[2] = (f32)(recmodel != NULL);
-                    ge_dbg_vec("shadowpool num/global/model", v, 3);
-                    if (recglobal != NULL)
-                    {
-                        ge_dbg_gfxdump("shadowrec-global", recglobal, 2);
-                    }
-                    if (recmodel != NULL)
-                    {
-                        ge_dbg_gfxdump("shadowrec-model", recmodel, 2);
-                    }
-                }
-            }
-        }
-#endif
-
         vtx[0].v.tc[0] = 0;
         vtx[0].v.tc[1] = 0;
         vtx[1].v.tc[0] = (image->width << 5) - 1;
@@ -5277,8 +5474,26 @@ void sub_GAME_7F074524(Gfx *param_1,struct Model *param_2, struct ModelNode *par
 }
 
 
+/* PORT prototype (game_modes.c portModeCtfHandFlag): 1 = of the model being drawn, only what a
+ * SWITCH node holds is drawn - a first-person gun's hand and sleeve, not the gun */
+s32 g_PortGunBodyHide;
+
 void sub_GAME_7F074534(ModelRenderData* data, Model* model, ModelNode* node) {
     u32 id = node->Opcode & 0xFF;
+
+    if (g_PortGunBodyHide && id == MODELNODE_OPCODE_DL)
+    {
+        const ModelNode *up = node->Parent;
+
+        while (up != NULL && (up->Opcode & 0xFF) != MODELNODE_OPCODE_SWITCH)
+        {
+            up = up->Parent;
+        }
+        if (up == NULL)
+        {
+            return;
+        }
+    }
     switch (id) {
     case MODELNODE_OPCODE_LOD:
         modelApplyDistanceRelations(model, node);
@@ -5361,6 +5576,7 @@ void subdraw(ModelRenderData *mrData, Model *mdl)
     }
     #endif
     gSPSegment(mrData->gdl++, 3, osVirtualToPhysical(mdl->render_pos));
+
 
     while (root != NULL)
     {
@@ -5935,18 +6151,51 @@ void modelResetAnimationsScratchBuffer(void)
 }
 
 
-#ifdef TARGET_N64
-#define PROMOTE(var) \
-    if (var) \
-        var = (void *)((u32)var + diff)
-#else
 /* PORT: compiled-in model files hold real pointers except about 105 raw
  * segment-5 words the asset generator left behind, so only 0x05-tagged values
  * are rebased onto the file base (real pointers and NULL never look like that). */
 #define PROMOTE(var) \
-    if (((u32)(var) & 0xFF000000) == 0x05000000) \
-        var = (void *)((u32)(var) - 0x05000000 + (u32)vma + (u32)diff)
+    if (((u32)(uintptr_t)(var) & 0xFF000000) == 0x05000000) { \
+        if (portPromoteSize != 0 && ((u32)(uintptr_t)(var) & 0x00FFFFFF) >= portPromoteSize) { \
+            portPromoteOutOfRange++; \
+            var = NULL; \
+        } else { \
+            var = (void *)(uintptr_t)((u32)(uintptr_t)(var) - 0x05000000 + (u32)vma + (u32)diff); \
+        } \
+    }
+/* the same for a slot that is a u32 on the 64-bit build (Vertex.LinkedTo,
+ * Op11.unk0c[15]): see PORT_VTXLINK */
+#define PROMOTE_U32(var) \
+    if (((u32)(uintptr_t)(var) & 0xFF000000) == 0x05000000) { \
+        if (portPromoteSize != 0 && ((u32)(uintptr_t)(var) & 0x00FFFFFF) >= portPromoteSize) { \
+            portPromoteOutOfRange++; \
+            var = 0; \
+        } else { \
+            var = PORT_VTXLINK((u32)(uintptr_t)(var) - 0x05000000 + (u32)vma + (u32)diff); \
+        } \
+    }
+#if IS_64_BIT
+#define PORT_VTXLINK(w) ((u32)(w))
+#else
+#define PORT_VTXLINK(w) ((void *)(u32)(w))
 #endif
+
+u32 portPromoteBase = 0;
+u32 portPromoteSize = 0;
+u32 portPromoteOutOfRange = 0;
+
+/** Is this node inside the image we are promoting? Only checked for a
+ *  ROM-converted image; a node outside it is a mis-parse, not a model. */
+static s32 portPromoteNodeSane(const void *node)
+{
+    uintptr_t a = (uintptr_t) node;
+
+    if (portPromoteSize == 0) {
+        return 1;
+    }
+
+    return a >= (uintptr_t) portPromoteBase && a < (uintptr_t) portPromoteBase + portPromoteSize;
+}
 
 void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr)
 {
@@ -5955,7 +6204,17 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
 
     while (node)
     {
-        u32 type = node->Opcode & 0xff;
+        u32 type;
+
+        if (!portPromoteNodeSane(node))
+        {
+            /* a mis-parsed graph pointing outside its own file - stop here
+             * rather than read it (docs/port/mod-table-indexes.md) */
+            portPromoteOutOfRange++;
+            break;
+        }
+
+        type = node->Opcode & 0xff;
 
         PROMOTE(node->Data);
         PROMOTE(node->Parent);
@@ -5990,13 +6249,11 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                 {
                     ModelRoData_DisplayListRecord* rodata = &node->Data->DisplayList;
                     PROMOTE(rodata->Vertices);
-#ifndef TARGET_N64
                     /* Models loaded from the ROM hold 0x05 segment offsets that
                      * the CPU DL walkers can't use, so promote them to real
                      * pointers here (a no-op for compiled-in models). */
                     PROMOTE(rodata->Primary);
                     PROMOTE(rodata->Secondary);
-#endif
                     rodata->BaseAddr = (void *)fileramaddr;
                     break;
                 }
@@ -6004,23 +6261,18 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
             case MODELNODE_OPCODE_DLCOLLISION:
                 {
                     ModelRoData_DisplayList_CollisionRecord* rodata = &node->Data->DisplayListCollisions;
-#ifndef TARGET_N64
                     /* PORT: the byte-order fixups below must run exactly once
                      * per record, but on PC this walk re-runs over the same
                      * compiled-in bytes on every reload; BaseAddr (0 until set
                      * at the end of this case) marks done. */
                     s32 raw = (rodata->BaseAddr != (void *)fileramaddr);
-#endif
-#ifndef TARGET_N64
                     PROMOTE(rodata->Primary);   /* ROM-loaded models (see DL case) */
                     PROMOTE(rodata->Secondary);
-#endif
                     PROMOTE(rodata->Vertices);
                     PROMOTE(rodata->CollisionVertices);
                     PROMOTE(rodata->PointUsage);
                     for (i = 0; i < rodata->numCollisionVertices; i++)
                     {
-#ifndef TARGET_N64
                         if (raw)
                         {
                             /* For collision vertices the +0x8 union is a
@@ -6028,12 +6280,12 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                              * texcoords, so on little-endian its halves are
                              * swapped; unswap it (low half 0x0500) or
                              * chrCreateBloodStain crashes. */
-                            u32 w = (u32) rodata->CollisionVertices[i].LinkedTo;
+                            u32 w = (u32) (uintptr_t) rodata->CollisionVertices[i].LinkedTo;
 
                             if (w != 0 && (w & 0x0000FFFFu) == 0x00000500u)
                             {
                                 rodata->CollisionVertices[i].LinkedTo =
-                                    (void *)((w << 16) | (w >> 16));
+                                    PORT_VTXLINK((w << 16) | (w >> 16));
 
                                 /* Same problem for the +0xc union: emitted as
                                  * r/g/b/a bytes, its s16 CollisionRelatedIndex
@@ -6047,8 +6299,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                                 }
                             }
                         }
-#endif
-                        PROMOTE(rodata->CollisionVertices[i].LinkedTo);
+                        PROMOTE_U32(rodata->CollisionVertices[i].LinkedTo);
                     }
                     rodata->BaseAddr = (void *)fileramaddr;
                     break;
@@ -6137,7 +6388,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
             case MODELNODE_OPCODE_OP11:
                 {
                     ModelRoData_Op11Record* rodata = &node->Data->Op11;
-                    PROMOTE(rodata->unk0c[15]);
+                    PROMOTE_U32(rodata->unk0c[15]);
                     rodata->BaseAddr = (void *)fileramaddr;
                     break;
                 }
@@ -6163,9 +6414,7 @@ void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr
                 {
                     ModelRoData_DisplayListPrimaryRecord* rodata = &node->Data->DisplayListPrimary;
                     PROMOTE(rodata->Vertices);
-#ifndef TARGET_N64
                     PROMOTE(rodata->Primary);   /* ROM-loaded models (see DL case) */
-#endif
                     rodata->BaseAddr = (void *)fileramaddr;
                     break;
                 }
@@ -6208,7 +6457,6 @@ void sub_GAME_7F075A90(ModelFileHeader *header, s32 vma, u32 addr) {
     modelPromoteNodeOffsetsToPointers(header->RootNode, vma, addr);
 }
 
-#ifndef TARGET_N64
 /**
  * PORT diagnostic: GE_COLAUDIT=1 checks a model's collision related-node links
  * right after the promote walk.
@@ -6230,7 +6478,6 @@ void portModelCollisionAudit(ModelNode *node, const char *name)
 
     if (armed < 0)
     {
-        extern char *getenv(const char *);
         armed = getenv("GE_COLAUDIT") != NULL;
     }
 
@@ -6248,7 +6495,7 @@ void portModelCollisionAudit(ModelNode *node, const char *name)
 
             for (i = 0; i < rodata->numCollisionVertices; i++)
             {
-                ModelNode  *rel = (ModelNode *) rodata->CollisionVertices[i].CollisionRelatedNode;
+                ModelNode  *rel = (ModelNode *) (uintptr_t) rodata->CollisionVertices[i].CollisionRelatedNode;
                 s32         idx = rodata->CollisionVertices[i].CollisionRelatedIndex;
                 const char *fault = NULL;
 
@@ -6310,7 +6557,6 @@ void portModelCollisionAudit(ModelNode *node, const char *name)
 
     printf("ge: COLAUDIT %s: %d collision link(s), %d bad\n", name, links, bad);
 }
-#endif
 
 /**
  * unreferenced
@@ -6609,14 +6855,11 @@ void modelInit(struct Model *objinst, struct ModelFileHeader *header, u32 *data)
   objinst->attachedto = NULL;
   objinst->attachedto_objinst = NULL;
   objinst->scale = 1.0;
-#ifndef TARGET_N64
   /* PORT: GE_MODEL_AUDIT=1 checks the node tree at load and reports bad links,
    * naming the model instead of crashing later. */
   {
-      extern void portModelAuditWalk(const void *, const void *);
       portModelAuditWalk(header, header->RootNode);
   }
-#endif
   modelInitRwData(objinst, header->RootNode);
 }
 
@@ -6654,7 +6897,7 @@ void modelAttachPart(Model *pmodel, ModelFileHeader *pmodeldef, ModelNode *pnode
     ModelNode *node;
 
     rwdata->ModelFileHeader = cmodeldef;
-    rwdata->RwDatas = &pmodel->datas[pmodeldef->numRecords];
+    rwdata->RwDatas = MODEL_RWDATA_SLOT(pmodel->datas, pmodeldef->numRecords);
 
     pnode->Child = cmodeldef->RootNode;
 

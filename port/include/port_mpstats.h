@@ -6,7 +6,6 @@
 #ifndef PORT_MPSTATS_H
 #define PORT_MPSTATS_H
 
-#ifndef TARGET_N64
 
 #include <ultra64.h>
 
@@ -66,5 +65,4 @@ void portMpStatsRecord(const struct PortMpMatchLine *lines, s32 count, s32 secon
 /* front.c's Stats page: NAME's totals, all zero when it has none yet */
 void portMpStatsLoad(const char *name, s32 out[PORT_MPSTAT_COUNT]);
 
-#endif /* !TARGET_N64 */
 #endif /* PORT_MPSTATS_H */

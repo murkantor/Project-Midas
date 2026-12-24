@@ -1,4 +1,5 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 
 #include <bondtypes.h>
 #include <bondconstants.h>
@@ -7,10 +8,15 @@
 #include "bondview.h"
 #include "bgfog.h"
 #include <limits.h>
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "player.h"
+#include "port_game.h"
+extern double atof(const char *); /* libc; the hosted <stdlib.h> clashes with game headers */
 
 /**
  * Address 0x800825C0.
 */
+//D:800825C0
 s32 g_FogSkyIsEnabled;
 
 /**
@@ -44,16 +50,19 @@ f32 g_DifferenceFromFarFogIntensity;
 /**
  * Address 0x800825E8.
 */
+//D:800825E8
 EnvironmentRecord *g_EnvironmentFoundp;
 
 /**
  * Address 0x800825EC.
 */
+//D:800825EC
 EnvironmentRecord * g_EnvironmentMainp;
 
 /**
  * Address 0x800825F0.
 */
+//D:800825F0
 EnvironmentRecord * g_EnvironmentAltp;
 
 /**
@@ -67,13 +76,11 @@ s32 D_800825F4;
 struct NearFogRecordF eu_loadCurrentNearFog;
 #endif
 
-#ifndef TARGET_N64
 /* PORT: props fog with the same curve as the world's vertex fog, alpha = A -
  * B/w with w = zDepth * visScale, so they no longer tint heavier than the
  * scenery around them. Computed per environment load; A = -1 disables it. */
 static f32 g_PropFogRegA = -1.0f;
 static f32 g_PropFogRegB = 0.0f;
-#endif
 
 /**
  * Unreferenced.
@@ -86,11 +93,13 @@ s32 D_80044DC0 = 0;
 /**
  * Address 0x80044DC4.
 */
+//D:80044DC4
 f32 g_ScaledFarFogIntensity = FLT_MAX;
 
 /**
  * Address 0x80044DC8.
 */
+//D:80044DC8
 f32 g_ScaledDifferenceFromFarFogIntensity = 0.0;
 
 /**
@@ -179,6 +188,7 @@ EnvironmentRecord fog_tables[] = {
 /**
  * Address 0x80044E10.
 */
+//D:80044E10
 EnvironmentRecord fog_tables[] = {
      //stageID                              blendmultiplier    farfog    nearfog  mvisrng  mobfnrng  mnvisrng   intensity  dif_ght  far_alight    red     green     blue    clouds   cloudrept skyimid reserved  cloudred   green    blue   iswater  padding[3]  waterrepeat  waterid reserved2   water red,green,blue  waterconcavity
     {LEVELID_STATUE                             ,        15,      3500,    2000,     2500,    2000,        0,      0x3E7,    0x3E4,    0x3E8,       0,       0,       8,        1,      5000,    0,        0,        170,    100,     40,        0,    0,0,0,         -1000,       0,        0,        0,     0,    0,    30.0 },
@@ -233,6 +243,7 @@ EnvironmentRecord fog_tables[] = {
 #endif
 
 
+//D:80045F50
 EnvironmentFoglessRecord fog_tables2[] = {
     {LEVELID_NONE   ,    0,       0x10,    0x40,    0,        5000.0,        0,        0,        255.0,        255.0,        255.0,        0,        0,        0,        0,           0.0,        0,        0,          0.0,          0.0,          0.0,        0.0},
     {LEVELID_FRIGATE,    0x10,    0x30,    0x60,    1,        3000.0,        0,        0,        230.0,        230.0,        230.0,        1,        0,        0,        0,        -150.0,        2,        0,        255.0,        255.0,        150.0,        0.0},
@@ -331,7 +342,6 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
     g_CurFogDetails.far_fog_dist_scaled = ((pk4 * -sp20 * (pk0 + 1.0f)) / (pk4 - pk0)) / 255.0f;
     g_CurFogDetails.near_fog_dist_scaled = ((sp20 * (pk4 + 1.0f) / (pk4 - pk0)) + sp1C) / 255.0f;
 
-#ifndef TARGET_N64
     { /* register-curve prop-fog coefficients (see g_PropFogRegA note and
        * fogGetPropDistColor). alpha255(z_ndc) = z_ndc*fm + fo with
        * z_ndc(w) = 2F(1-n/w)-1 expands to A - B/w. */
@@ -364,13 +374,8 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
        *   regA/regB  = the register curve props tint with (clip-w; culled where it crosses 1)
        *   scaledfar  = fog/room cull radius (world units)
        *   nfd        = chr visibility fade (NearFog/MaxVisRange/MaxObfuscationRange) */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
         static int audit = -1;
-        if (audit < 0)
-        {
-            audit = getenv("GE_FOG_AUDIT") != NULL;
-        }
+        portEnvSet("GE_FOG_AUDIT", &audit);
         if (audit)
         {
             printf("fogaudit: n=%.1f f=%.1f mn=%d mx=%d vs=%f curve_near=%f curve_far=%f "
@@ -393,7 +398,6 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
                    (f32) arg0->Visibility.Nfd.MaxObfuscationRange);
         }
     }
-#endif
 
     g_CurrentEnvironment.DifferenceFromFarIntensity = (s32) arg0->Fog.DifferenceFromFarIntensity;
     g_CurrentEnvironment.FarIntensity = arg0->Fog.FarIntensity;
@@ -438,16 +442,11 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
 
 #undef FOG_ZERO
 
-#ifndef TARGET_N64
     /* GE_NOFOG=1 (diagnostic): run the level as a fogless environment, to tell
      * fog pipeline bugs apart from texture/shading bugs. */
     {
-        extern char *getenv(const char *);
         static int nofog = -1;
-        if (nofog < 0)
-        {
-            nofog = getenv("GE_NOFOG") != NULL;
-        }
+        portEnvSet("GE_NOFOG", &nofog);
         if (nofog)
         {
             g_NearFogValuesP = NULL;
@@ -455,15 +454,12 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
             return;
         }
     }
-#endif
 
     g_FogSkyIsEnabled = 1;
-#ifndef TARGET_N64
     { /* GE_FARX=n (diagnostic): multiply the far plane by n after all fog/cull
        * values are derived, so only the GL far clip and bg.c's zrange room cull
        * move. Used to check whether missing distant geometry is caused by the
        * zrange cull. */
-        extern char *getenv(const char *);
         static f32 farx = -1.0f;
         if (farx < 0.0f)
         {
@@ -476,7 +472,6 @@ void fogLoadCurrentEnvironment(EnvironmentRecord *arg0)
             viSetZRange(arg0->Visibility.BlendMultiplier, arg0->Visibility.FarFog * farx);
         }
     }
-#endif
 }
 
 /**
@@ -512,6 +507,9 @@ void fogRemoved7F0BAA5C(s32 a)
 }
 
 
+s32 port_fog_setup_tables = 0;   /* romdata_tables.c: the cart's lookup is Tournament Edition's */
+static s32 portFogSetupLookup(s32 level_id, s32 arg1);
+
 /**
  * Address 0x7F0BAA64.
 */
@@ -522,13 +520,27 @@ void fogLoadLevelEnvironment(s32 level_id, s32 arg1)
     EnvironmentFoglessRecord *sp1C;
     s32 num_players;
 
+    if (port_fog_setup_tables && portFogSetupLookup(level_id, arg1))
+    {
+        return;
+    }
     sp1C = NULL;
 
-    num_players = getPlayerCount();
+    num_players = portRegimeCount();
+    if (num_players > MAX_LOCAL_PLAYERS)
+    {
+        num_players = MAX_LOCAL_PLAYERS;   /* PORT: 5-8 online seats take the 4P fog entry */
+    }
 
     if (num_players == 1)
     {
         num_players = 0;
+    }
+    {
+        if (portCoopActive())
+        {
+            num_players = 0;   /* Co-Op: the mission's fog, not the arena entry */
+        }
     }
 
     g_ScaledFarFogIntensity = FLT_MAX;
@@ -774,12 +786,9 @@ s32 fogGetPropDistColor(PropRecord *prop, rgba_f32 *color)
     color->rgba[0] = (f32) g_CurrentEnvironment.Red / 255.0f;
     color->rgba[1] = (f32) g_CurrentEnvironment.Green / 255.0f;
     color->rgba[2] = (f32) g_CurrentEnvironment.Blue / 255.0f;
-#ifdef TARGET_N64
-    color->rgba[3] = (g_CurFogDetails.far_fog_dist_scaled / prop->zDepth) + g_CurFogDetails.near_fog_dist_scaled;
-#else
     { /* PORT: fog props with the same curve as the world's vertex fog, at the
        * prop's clip-space depth (zDepth * visScale), so props and rooms fog
-       * alike. Rare's original CPU curve (the TARGET_N64 line) is about twice
+       * alike. Rare's original CPU curve is about twice
        * as steep mid-range and over-tints props. */
         f32 w = prop->zDepth * bgGetLevelVisibilityScale();
         if ((g_PropFogRegA > 0.0f) && (w > 0.001f))
@@ -791,10 +800,9 @@ s32 fogGetPropDistColor(PropRecord *prop, rgba_f32 *color)
             color->rgba[3] = -1.0f;
         }
         { /* GE_PROPFOG_RARE=1 (diagnostic): use Rare's original CPU curve
-           * (the TARGET_N64 line) for the alpha, for A/B comparisons. */
-            extern char *getenv(const char *);
+           * for the alpha, for A/B comparisons. */
             static int rare = -1;
-            if (rare < 0) rare = getenv("GE_PROPFOG_RARE") != NULL;
+            portEnvSet("GE_PROPFOG_RARE", &rare);
             if (rare)
             {
                 color->rgba[3] = (g_CurFogDetails.far_fog_dist_scaled / prop->zDepth) + g_CurFogDetails.near_fog_dist_scaled;
@@ -802,21 +810,6 @@ s32 fogGetPropDistColor(PropRecord *prop, rgba_f32 *color)
         }
     }
 
-    { /* diagnostic (GE_DUMP_BOND): prop fog-tint census - curve inputs
-       * and result once per second. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
-        static int dump = -1;
-        static u32 calls;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && (calls++ % 61) == 0)
-        {
-            printf("propfog: zdepth=%f regA=%f regB=%f alpha=%f\n",
-                   prop->zDepth, g_PropFogRegA, g_PropFogRegB,
-                   color->rgba[3]);
-        }
-    }
-#endif
 
     if (color->rgba[3] < 0.0f)
     {
@@ -825,7 +818,6 @@ s32 fogGetPropDistColor(PropRecord *prop, rgba_f32 *color)
 
     if (color->rgba[3] > 1.0f)
     {
-#ifndef TARGET_N64
         /* midas.ini [display] distance_fading (off by default): don't let
          * fog saturation CULL props outright (the disappearing this
          * option is meant to prevent) - clamp to fully fogged instead
@@ -833,20 +825,17 @@ s32 fogGetPropDistColor(PropRecord *prop, rgba_f32 *color)
          * fog colour rather than vanishing. The tint above (the Dam truck fix)
          * keeps applying either way, and distance_fading=1 restores the
          * authentic cull. */
-        extern s32 portDistanceFadingEnabled(void);
         if (!portDistanceFadingEnabled())
         {
             color->rgba[3] = 1.0f;
             return 1;
         }
-#endif
         return 0; // Prop is completely obscured by fog (don't render)
     }
 
     return 1; // Fog color will be applied to prop
 }
 
-#ifndef TARGET_N64
 #include <stdio.h>
 #include <string.h>
 /* ROM loading: convert the ROM's big-endian fog/environment tables (fog_tables,
@@ -865,18 +854,150 @@ static void portFogSwapEntry(u8 *p, const u16 *w4, int n4, const u16 *w2, int n2
     }
 }
 
+/* EnvironmentRecord (92 B): coord/f32/s32 fields swap W4, the two image
+ * ids + reserved swap W2, the sky/water RGB + flag bytes stay */
+static const u16 envW4[] = { 0, 4, 8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24,
+                             0x2c, 0x34, 0x38, 0x3c, 0x44, 0x4c, 0x50, 0x54, 0x58 };
+static const u16 envW2[] = { 0x30, 0x32, 0x48, 0x4a };
+/* EnvironmentFoglessRecord (56 B) */
+static const u16 flW4[] = { 0, 8, 0x10, 0x14, 0x18, 0x20, 0x28, 0x2c, 0x30, 0x34 };
+static const u16 flW2[] = { 0xc, 0xe, 0x24, 0x26 };
+
+/* TOURNAMENT EDITION'S ENVIRONMENT LOOKUP (Zoinkity's rewrite of
+ * fogLoadLevelEnvironment, 7F0BAA64). Each MP setup carries its own fog and
+ * sky: a boundpadnames entry whose first word is "E1SK" is followed by
+ * EnvironmentRecords (92 B, big-endian, Id 0 ends the table), "E2SK" by
+ * EnvironmentFoglessRecords. The ids tried, in order: level + players*100
+ * (2+ players), level + 900 (the cinema request), the BASE level - so MP
+ * shares the solo entry - and -1; for each, the setup's tables first, then
+ * the stock tables. The tables are converted into the arrays below per load.
+ * Returns 0 only when nothing was set (the stock lookup then runs). */
+extern stagesetup g_CurrentSetup;   /* chrprop.c: the loaded setup */
+#define PORT_SETUP_ENV_MAX 96
+static EnvironmentRecord sPortSetupEnv[PORT_SETUP_ENV_MAX];
+static EnvironmentFoglessRecord sPortSetupFogless[PORT_SETUP_ENV_MAX];
+
+/* the setup's tables tagged `magic`, copied (swapped) into dst; each table
+ * keeps its Id-0 terminator so `found + 1` stays the next record; *starts
+ * gets each table's first record. Returns the number of tables. */
+static s32 portSetupEnvCollect(const char *magic, u8 *dst, u32 recsize, const u16 *w4, int n4, const u16 *w2, int n2,
+                               u8 **starts, s32 maxtables)
+{
+    s32 i, ntables = 0;
+    u32 used = 0;
+
+    if (g_CurrentSetup.boundpadnames == NULL)
+    {
+        return 0;
+    }
+    for (i = 0; g_CurrentSetup.boundpadnames[i].p != NULL && ntables < maxtables; i++)
+    {
+        const u8 *p = (const u8 *) g_CurrentSetup.boundpadnames[i].p;
+        u32 k;
+
+        if (memcmp(p, magic, 4) != 0)
+        {
+            continue;
+        }
+        p += 4;
+        starts[ntables++] = dst + used * recsize;
+        for (k = 0; used < PORT_SETUP_ENV_MAX - 1; k++)
+        {
+            u8 *rec = dst + used * recsize;
+            memcpy(rec, p + k * recsize, recsize);
+            portFogSwapEntry(rec, w4, n4, w2, n2);
+            used++;
+            if (*(s32 *) rec == 0)
+            {
+                break;   /* the table's terminator, kept */
+            }
+        }
+        if (used >= PORT_SETUP_ENV_MAX - 1)
+        {
+            memset(dst + used * recsize, 0, recsize);   /* cut: still terminated */
+            used++;
+            break;
+        }
+    }
+    return ntables;
+}
+
+static s32 portFogSetupLookup(s32 level_id, s32 arg1)
+{
+    u8 *envStarts[8], *flStarts[8];
+    s32 ids[4], nids = 0, nenv, nfl, i, t;
+    s32 players = portCoopActive() ? 1 : portRegimeCount();
+
+    if (players > MAX_LOCAL_PLAYERS)
+    {
+        players = MAX_LOCAL_PLAYERS;   /* PORT: arena fog has 2P/3P/4P entries only; 5-8 online seats take 4P */
+    }
+
+    if (players >= 2)
+    {
+        ids[nids++] = level_id + players * 100;
+    }
+    if (arg1)
+    {
+        ids[nids++] = level_id + 900;
+    }
+    ids[nids++] = level_id;
+    ids[nids++] = -1;
+
+    nenv = portSetupEnvCollect("E1SK", (u8 *) sPortSetupEnv, sizeof(EnvironmentRecord), envW4,
+                               (int) (sizeof(envW4) / sizeof(envW4[0])), envW2, (int) (sizeof(envW2) / sizeof(envW2[0])), envStarts, 7);
+    envStarts[nenv++] = (u8 *) fog_tables;
+    nfl = portSetupEnvCollect("E2SK", (u8 *) sPortSetupFogless, sizeof(EnvironmentFoglessRecord), flW4,
+                              (int) (sizeof(flW4) / sizeof(flW4[0])), flW2, (int) (sizeof(flW2) / sizeof(flW2[0])), flStarts, 7);
+    flStarts[nfl++] = (u8 *) fog_tables2;
+
+    g_ScaledFarFogIntensity = FLT_MAX;
+    g_ScaledDifferenceFromFarFogIntensity = 0.0f;
+
+    for (i = 0; i < nids; i++)
+    {
+        for (t = 0; t < nenv; t++)
+        {
+            EnvironmentRecord *e;
+            for (e = (EnvironmentRecord *) envStarts[t]; e->Id != 0; e++)
+            {
+                if (e->Id == ids[i])
+                {
+                    g_EnvironmentFoundp = e;
+                    g_EnvironmentMainp = e;
+                    g_EnvironmentAltp = e + 1;
+                    fogLoadCurrentEnvironment(e);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    viSetZRange(15.0f, 10000.0f);
+    g_FogSkyIsEnabled = 0;
+    for (i = 0; i < nids; i++)
+    {
+        for (t = 0; t < nfl; t++)
+        {
+            EnvironmentFoglessRecord *f;
+            for (f = (EnvironmentFoglessRecord *) flStarts[t]; f->Id != 0; f++)
+            {
+                if (f->Id == ids[i])
+                {
+                    fogLoadFoglessCurrentEnvironment(f);
+                    g_EnvironmentFoundp = NULL;
+                    return 1;
+                }
+            }
+        }
+    }
+    fogLoadFoglessCurrentEnvironment(&fog_tables2[0]);
+    g_EnvironmentFoundp = NULL;
+    return 1;
+}
+
 void portFogServeFromRom(void)
 {
-    extern const u8 *romdataCdata(u32 *size);
-    extern u32 romdataCdataVaddr(void);
-    /* EnvironmentRecord (92 B): coord/f32/s32 fields swap W4, the two image
-     * ids + reserved swap W2, the sky/water RGB + flag bytes stay */
-    static const u16 envW4[] = { 0, 4, 8, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24,
-                                 0x2c, 0x34, 0x38, 0x3c, 0x44, 0x4c, 0x50, 0x54, 0x58 };
-    static const u16 envW2[] = { 0x30, 0x32, 0x48, 0x4a };
-    /* EnvironmentFoglessRecord (56 B) */
-    static const u16 flW4[] = { 0, 8, 0x10, 0x14, 0x18, 0x20, 0x28, 0x2c, 0x30, 0x34 };
-    static const u16 flW2[] = { 0xc, 0xe, 0x24, 0x26 };
     u32 csize = 0;
     const u8 *cdata = romdataCdata(&csize);
     u32 vaddr, off, i, n;
@@ -911,4 +1032,4 @@ void portFogServeFromRom(void)
         }
     }
 }
-#endif
+

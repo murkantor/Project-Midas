@@ -3,6 +3,10 @@
 #include <memp.h>
 #include "alloc_window_pieces.h"
 #include "glass.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "lv.h"
+#include "player.h"
+#include "port_game.h"
 
 
 
@@ -25,6 +29,9 @@ void alloc_shattered_window_pieces(void)
     for(i=0; i<SHATTERED_WINDOW_PIECES_BUFFER_LEN; i++)
     {
         ptr_shattered_window_pieces[i].active = 0;
+    }
+    {   /* glass.c: the next update pass rescans */
+        g_PortShardsLive = 1;
     }
 
     g_NextShardNum = 0;

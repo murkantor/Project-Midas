@@ -15,8 +15,8 @@
  *                            modelInit time and report bad links up front
  *                            (name the culprit at load, not crash at use).
  *
- * Guard sites live in src/game/model.c and src/game/chr.c under
- * #ifndef TARGET_N64 — they print + skip instead of crashing. See
+ * Guard sites live in src/game/model.c and src/game/chr.c; they
+ * print + skip instead of crashing. See
  * docs/port/bug-triage-2026-08.md F1 for the ledger.
  *
  * Honest limits: the check is deliberately conservative (near-NULL and

@@ -23,6 +23,7 @@
  * IN PLACE (portIniWriteStrs, video.c) - only those keys change.
  */
 #include <stdio.h>
+#include "port_util.h"
 #include <stdlib.h> /* atexit: portOptSaveHold's quit-time flush */
 #include <string.h>
 #include <ultra64.h>
@@ -58,7 +59,8 @@ enum {
     KIND_ENUM,
     KIND_INT,
     KIND_TENTHS,
-    KIND_PCT      /* raw units on the owning side + in the ini; shown and stepped as a percent of `base` */
+    KIND_PCT,     /* raw units on the owning side + in the ini; shown and stepped as a percent of `base` */
+    KIND_HUNDREDTHS /* like KIND_TENTHS in hundredths: 0.25 steps (mouse sensitivity, Murk 2026-11-01) */
 };
 
 struct PortOpt {
@@ -132,6 +134,8 @@ static const char *const sAimControlText[] = { "Hold\n", "Toggle\n" };
 /* health_wide: a separate 4:3 / Wide setting for the health / armour arcs, so
  * ammo and messages can sit at the screen edges while health stays centred
  * (options.c healthAnchorsToEdges) */
+/* Language: Rare's text banks from the ROM (L*E or L*J), applied at the next launch */
+
 static const s32 sHealthWideVals[] = { 0, 1 };
 static const char *const sHealthWideText[] = { "4:3\n", "Wide\n" };
 
@@ -177,6 +181,30 @@ static const char *const sStickSensIni[] = {
 #define ENUMR(key, sec, label, cat, vals, text, ini)  { key, sec, label, cat, KIND_ENUM, (s32)(sizeof(vals) / sizeof(vals[0])), 0, 1, "", 0, vals, text, ini }
 #define INTR(key, sec, label, cat, lo, hi, st, suf)   { key, sec, label, cat, KIND_INT, lo, hi, st, suf, 0, NULL, NULL, NULL }
 #define TENTHS(key, sec, label, cat, lo, hi, st)      { key, sec, label, cat, KIND_TENTHS, lo, hi, st, "", 0, NULL, NULL, NULL }
+#define HUNDREDTHS(key, sec, label, cat, lo, hi, st)  { key, sec, label, cat, KIND_HUNDREDTHS, lo, hi, st, "", 0, NULL, NULL, NULL }
+
+/* A hundredths value as text: 2.25, and 2.5 / 3.0 rather than 2.50 / 3.00.
+ * `nl` adds the row text's line break. */
+static void optHundredthsText(char *buf, size_t n, s32 v, const char *suffix, s32 nl)
+{
+    const s32 a = (v < 0) ? -v : v;
+
+    if ((a % 100) % 10 == 0)
+    {
+        snprintf(buf, n, "%s%d.%d%s%s", v < 0 ? "-" : "", a / 100, (a % 100) / 10, suffix, nl ? "\n" : "");
+    }
+    else
+    {
+        snprintf(buf, n, "%s%d.%02d%s%s", v < 0 ? "-" : "", a / 100, a % 100, suffix, nl ? "\n" : "");
+    }
+}
+/* A tenths value as text: 2.5, -0.3. */
+static void optTenthsText(char *buf, size_t n, s32 v, const char *suffix, s32 nl)
+{
+    const s32 a = (v < 0) ? -v : v;
+
+    snprintf(buf, n, "%s%d.%d%s%s", v < 0 ? "-" : "", a / 10, a % 10, suffix, nl ? "\n" : "");
+}
 #define PCT(key, sec, label, cat, lo, hi, st, base)   { key, sec, label, cat, KIND_PCT, lo, hi, st, "%", base, NULL, NULL, NULL }
 /* an enum over raw units shown as a percent of `base`: an off-list value reads as its percent */
 #define ENUMP(key, sec, label, cat, vals, text, base) { key, sec, label, cat, KIND_ENUM, (s32)(sizeof(vals) / sizeof(vals[0])), 0, 1, "%", base, vals, text, NULL }
@@ -298,8 +326,9 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("p1_hybrid",      "[input]", "P1 Hybrid Input\n", PORTOPT_CAT_MOUSE),
     /* mouse_mode is retired (direct mouse input only; the smoothed mode felt laggy);
      * the key is still parsed as a no-op. */
-    TENTHS("mouse_sens_x",   "[input]", "Sensitivity X\n",   PORTOPT_CAT_MOUSE, 5, 100, 5),
-    TENTHS("mouse_sens_y",   "[input]", "Sensitivity Y\n",   PORTOPT_CAT_MOUSE, 5, 100, 5),
+    /* 0.25 to 10.00 in 0.25 steps (input_pc.c's int bridge is in hundredths) */
+    HUNDREDTHS("mouse_sens_x", "[input]", "Sensitivity X\n",   PORTOPT_CAT_MOUSE, 25, 1000, 25),
+    HUNDREDTHS("mouse_sens_y", "[input]", "Sensitivity Y\n",   PORTOPT_CAT_MOUSE, 25, 1000, 25),
     TENTHS("mouse_sens_aim", "[input]", "Aim Sensitivity\n", PORTOPT_CAT_MOUSE, 2, 30, 2),
 
     /* controller - [input], input_pc.c + joy_port.c */
@@ -371,6 +400,14 @@ static s32 optSet(const char *key, s32 v)
 }
 
 /** ENUM: list index of a value, -1 when the ini holds something off-list. */
+/* An enum row whose values are tenths and whose ini spelling is a decimal
+ * ("1.5" for 15: stick_scale). A value that is not one of its rows must still
+ * be written and parsed as tenths, not as a whole number. */
+static s32 enumIniTenths(const struct PortOpt *o)
+{
+    return o->kind == KIND_ENUM && o->iniText != NULL && o->min > 0 && strchr(o->iniText[0], '.') != NULL;
+}
+
 static s32 enumIndex(const struct PortOpt *o, s32 v)
 {
     s32 i;
@@ -487,6 +524,14 @@ s32 portOptAvailable(s32 i)
     return optGet(sOpts[i].key, &v);
 }
 
+/** 1 = an online test build (CMakeLists.txt GE_ONLINE_TEST), for the files that do not carry the
+ * define: front.c's scenario list leaves the mission scenarios out (Murk 2026-12-18: "remove
+ * Cooperative Mission from the scenario list") */
+s32 portOnlineTestBuild(void)
+{
+    return 0;
+}
+
 /** 1 = a plain on/off row, so a screen can colour it by its state. */
 s32 portOptIsToggle(s32 i)
 {
@@ -544,7 +589,10 @@ const char *portOptValueText(s32 i)
         }
         break;
     case KIND_TENTHS:
-        sprintf(sNum, "%s%d.%d%s\n", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10, (v < 0 ? -v : v) % 10, o->suffix);
+        optTenthsText(sNum, sizeof(sNum), v, o->suffix, 1);
+        return sNum;
+    case KIND_HUNDREDTHS:
+        optHundredthsText(sNum, sizeof(sNum), v, o->suffix, 1);
         return sNum;
     case KIND_PCT:
         v = (v * 100 + o->base / 2) / o->base;
@@ -631,14 +679,24 @@ void portOptStep(s32 i, s32 dir)
 }
 
 /** ini spelling of a row's current value into buf; 0 when unreadable. */
+static s32 optIniTextV(const struct PortOpt *o, s32 v, char *buf, s32 len);
+
 static s32 optIniText(const struct PortOpt *o, char *buf, s32 len)
 {
-    s32 v, idx;
+    s32 v;
 
     if (!optGet(o->key, &v))
     {
         return 0;
     }
+    return optIniTextV(o, v, buf, len);
+}
+
+/** ...a given value as midas.ini spells it */
+static s32 optIniTextV(const struct PortOpt *o, s32 v, char *buf, s32 len)
+{
+    s32 idx;
+
     if (o->kind == KIND_ENUM && o->iniText != NULL)
     {
         idx = enumIndex(o, v);
@@ -648,9 +706,14 @@ static s32 optIniText(const struct PortOpt *o, char *buf, s32 len)
             return 1;
         }
     }
-    if (o->kind == KIND_TENTHS)
+    if (o->kind == KIND_TENTHS || enumIniTenths(o))
     {
-        snprintf(buf, len, "%s%d.%d", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10, (v < 0 ? -v : v) % 10);
+        optTenthsText(buf, len, v, "", 0);
+        return 1;
+    }
+    if (o->kind == KIND_HUNDREDTHS)
+    {
+        optHundredthsText(buf, len, v, "", 0);
         return 1;
     }
     snprintf(buf, len, "%d", v);
@@ -671,6 +734,7 @@ static s32 sSaveHold;
 void portOptSave(void)
 {
     static char bufs[PORTOPT_COUNT][24];
+    static s8 rowSec[PORTOPT_COUNT];   /* 1 + the row's index in sSections, -1 = a section that is never saved; 0 = not looked up yet */
     const char *keys[PORTOPT_COUNT];
     const char *vals[PORTOPT_COUNT];
     s32 sec, i, n;
@@ -680,12 +744,27 @@ void portOptSave(void)
         return;   /* a held analog ramp: one write when the stick is let go */
     }
 
+    if (rowSec[0] == 0)
+    {
+        for (i = 0; i < PORTOPT_COUNT; i++)
+        {
+            rowSec[i] = -1;
+            for (sec = 0; sec < (s32)(sizeof(sSections) / sizeof(sSections[0])); sec++)
+            {
+                if (strcmp(sOpts[i].section, sSections[sec]) == 0)
+                {
+                    rowSec[i] = (s8) (sec + 1);
+                    break;
+                }
+            }
+        }
+    }
     for (sec = 0; sec < (s32)(sizeof(sSections) / sizeof(sSections[0])); sec++)
     {
         n = 0;
         for (i = 0; i < PORTOPT_COUNT; i++)
         {
-            if (strcmp(sOpts[i].section, sSections[sec]) == 0 && optIniText(&sOpts[i], bufs[n], sizeof(bufs[n])))
+            if (rowSec[i] == sec + 1 && optIniText(&sOpts[i], bufs[n], sizeof(bufs[n])))
             {
                 keys[n] = sOpts[i].key;
                 vals[n] = bufs[n];
@@ -704,23 +783,6 @@ void portOptSave(void)
 /* The console addresses options by ini key and sets arbitrary values as text.
  * Everything below goes through the same optSet + portOptSave as the menus, so
  * both save identically. */
-
-static s32 optStrEqI(const char *a, const char *b)
-{
-    while (*a != '\0' && *b != '\0')
-    {
-        char ca = *a, cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca += 32;
-        if (cb >= 'A' && cb <= 'Z') cb += 32;
-        if (ca != cb)
-        {
-            return 0;
-        }
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
 
 /** Row text compare that ignores the table's trailing newline and case. */
 static s32 optRowTextEqI(const char *rowText, const char *s)
@@ -752,13 +814,13 @@ s32 portOptFind(const char *key)
     }
     /* hw_mipmaps is the mipmaps row's old name (video.c still loads it); map it to the row
      * so `set hw_mipmaps on` parses on/off properly instead of a raw ini write */
-    if (optStrEqI(key, "hw_mipmaps"))
+    if (portStrEqI(key, "hw_mipmaps"))
     {
         key = "mipmaps";
     }
     for (i = 0; i < PORTOPT_COUNT; i++)
     {
-        if (optStrEqI(sOpts[i].key, key))
+        if (portStrEqI(sOpts[i].key, key))
         {
             return i;
         }
@@ -837,6 +899,10 @@ s32 portOptRangeText(s32 i, char *buf, s32 n)
     case KIND_TENTHS:
         snprintf(buf, n, "%d.%d..%d.%d", o->min / 10, o->min % 10, o->max / 10, o->max % 10);
         return 1;
+    case KIND_HUNDREDTHS:
+        snprintf(buf, n, "%d.%02d..%d.%02d step %d.%02d", o->min / 100, o->min % 100, o->max / 100, o->max % 100,
+                 o->step / 100, o->step % 100);
+        return 1;
     case KIND_PCT:
         snprintf(buf, n, "%d..%d%%", o->min, o->max);
         return 1;
@@ -844,6 +910,58 @@ s32 portOptRangeText(s32 i, char *buf, s32 n)
         snprintf(buf, n, "%d..%d step %d", o->min, o->max, o->step);
         return 1;
     }
+}
+
+/** "2.25" -> 225 hundredths. 0 = not a number. Extra decimals are dropped. */
+static s32 optParseHundredths(const char *s, s32 *out)
+{
+    s32 sign = 1;
+    s32 whole = 0;
+    s32 frac = 0;
+    s32 fd = 0;
+    s32 digits = 0;
+
+    if (s == NULL || *s == '\0')
+    {
+        return 0;
+    }
+    if (*s == '-') { sign = -1; s++; }
+    else if (*s == '+') { s++; }
+    while (*s >= '0' && *s <= '9')
+    {
+        whole = whole * 10 + (*s - '0');
+        s++;
+        digits++;
+    }
+    if (*s == '.')
+    {
+        s++;
+        while (*s >= '0' && *s <= '9')
+        {
+            if (fd < 2)
+            {
+                frac = frac * 10 + (*s - '0');
+                fd++;
+            }
+            s++;
+            digits++;
+        }
+    }
+    if (digits == 0)
+    {
+        return 0;
+    }
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '\0')
+    {
+        return 0;
+    }
+    if (fd == 1)
+    {
+        frac *= 10;   /* "2.5" is 250 */
+    }
+    *out = sign * (whole * 100 + frac);
+    return 1;
 }
 
 /** "12", "-3", "2.5" -> tenths. 0 = not a number. */
@@ -927,13 +1045,13 @@ s32 portOptSetIni(s32 i, const char *text)
     switch (o->kind)
     {
     case KIND_TOGGLE:
-        if (optStrEqI(text, "on") || optStrEqI(text, "1") || optStrEqI(text, "true")
-            || optStrEqI(text, "yes"))
+        if (portStrEqI(text, "on") || portStrEqI(text, "1") || portStrEqI(text, "true")
+            || portStrEqI(text, "yes"))
         {
             v = 1;
         }
-        else if (optStrEqI(text, "off") || optStrEqI(text, "0") || optStrEqI(text, "false")
-                 || optStrEqI(text, "no"))
+        else if (portStrEqI(text, "off") || portStrEqI(text, "0") || portStrEqI(text, "false")
+                 || portStrEqI(text, "no"))
         {
             v = 0;
         }
@@ -946,7 +1064,7 @@ s32 portOptSetIni(s32 i, const char *text)
     case KIND_ENUM:
         for (k = 0; k < o->min; k++)
         {
-            if (o->iniText != NULL && optStrEqI(o->iniText[k], text))
+            if (o->iniText != NULL && portStrEqI(o->iniText[k], text))
             {
                 v = o->values[k];
                 goto have_value;
@@ -962,7 +1080,7 @@ s32 portOptSetIni(s32 i, const char *text)
         }
         for (k = 0; k < (s32)(sizeof(sEnumAliases) / sizeof(sEnumAliases[0])); k++)
         {
-            if (optStrEqI(sEnumAliases[k].key, o->key) && optStrEqI(sEnumAliases[k].text, text))
+            if (portStrEqI(sEnumAliases[k].key, o->key) && portStrEqI(sEnumAliases[k].text, text))
             {
                 v = sEnumAliases[k].value;
                 goto have_value;
@@ -977,6 +1095,17 @@ s32 portOptSetIni(s32 i, const char *text)
 
     case KIND_TENTHS:
         if (!optParseTenths(text, &v))
+        {
+            return 0;
+        }
+        if (v < o->min || v > o->max)
+        {
+            return 0;
+        }
+        break;
+
+    case KIND_HUNDREDTHS:
+        if (!optParseHundredths(text, &v))
         {
             return 0;
         }
@@ -1056,6 +1185,11 @@ static const char *rangeText(const struct PortOpt *o, s32 v)
     {
         sprintf(text, "%s%d.%d%s\n", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10,
                 (v < 0 ? -v : v) % 10, o->suffix);
+        return text;
+    }
+    if (o->kind == KIND_HUNDREDTHS)
+    {
+        optHundredthsText(text, sizeof(text), v, o->suffix, 1);
         return text;
     }
     sprintf(text, "%d%s\n", v, o->suffix);
@@ -1540,6 +1674,7 @@ void portClassicSetLive(s32 on)
     portOptSave();
 }
 
+
 /**
  * The classic_toggle key (default Tab): flips classic mode in play exactly as
  * the watch's Classic Mode row does, with no on-screen message.
@@ -1559,3 +1694,4 @@ void portClassicToggle(void)
         portClassicSetLive(now);
     }
 }
+

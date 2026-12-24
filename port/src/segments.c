@@ -45,6 +45,7 @@
  * default ON = GE_ROMDATA=0 still runs); OFF drops them from the exe and
  * the ROM becomes mandatory.
  */
+#include "port_util.h"
 #include <ultra64.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -163,8 +164,10 @@ __asm__(
     "    .text\n"
 );
 
-u8 _animation_dataSegmentRomStart[0xE7E0];
-u8 _animation_entriesSegmentRomStart[0x169EC0];
+/* stock 0xE7E0 / 0x169EC0; room for a cart that adds animations (romdata.h;
+ * animdata.c lays its data out AFTER a stock-sized region of header copies) */
+u8 _animation_dataSegmentRomStart[0xE7E0 + ROMDATA_ANIM_DATA_CAP];
+u8 _animation_entriesSegmentRomStart[ROMDATA_ANIM_ENTRIES_CAP];
 
 /* ---- fonts (textrelated.c load_font_tables, lv.c lvInit) --------------- */
 /**
@@ -313,7 +316,7 @@ static void portFontFromRom(u8 *dst, const u8 *rom, u32 size, u32 nativewords)
     u32 w;
     memcpy(dst, rom, size);
     for (w = 0; w < nativewords; w++) {
-        u32 v = ((u32) rom[w * 4] << 24) | ((u32) rom[w * 4 + 1] << 16) | ((u32) rom[w * 4 + 2] << 8) | rom[w * 4 + 3];
+        u32 v = portBe32(rom + w * 4);
         memcpy(dst + w * 4, &v, 4);
     }
 }
@@ -410,6 +413,15 @@ u8 _rarewarelogoSegmentRomStart[0x6800]; /* 0x67F0 rounded to ALIGN64 */
  * full swap32 turns RGBA16 purple; see the legal-screen fix). One-shot:
  * compiled-in data persists across reloads.
  */
+/* the swap is in place on compiled-in asset globals: a soft reset puts them
+ * back unswapped, so it clears this too (portSegmentsSoftReset) */
+static int s_RareLogoFixed;
+
+void portSegmentsSoftReset(void)
+{
+    s_RareLogoFixed = 0;
+}
+
 void portRarewareLogoFixTexels(void)
 {
     extern u32 imgRAre_0x0020[];  /* 0x0020..0x0AD8 */
@@ -426,13 +438,12 @@ void portRarewareLogoFixTexels(void)
         { D_02004FE8,      0x1000 / 4 },
         { D_02005FF0,      0x0800 / 4 },
     };
-    static int done;
     u32 i, w;
 
-    if (done) {
+    if (s_RareLogoFixed) {
         return;
     }
-    done = 1;
+    s_RareLogoFixed = 1;
 
     for (i = 0; i < sizeof(blobs) / sizeof(blobs[0]); i++) {
         for (w = 0; w < blobs[i].words; w++) {
@@ -522,7 +533,7 @@ u8 *port_imagesSegmentRomStart; /* romdata fills it, or the build refuses to run
  *   inst bank image size  = _instrumentstbl - _instrumentsctl = 0x40
  * Each ctl image is a native-endian ALBankFile {revision=0, bankCount=1,
  * bankArray[0]=&portPcmBank} — a HOST pointer to the fake silent bank in
- * port/src/audio_stubs.c, which is why alBnkfNew can be a no-op: there
+ * port/src/audio_bnkf.c, which is why alBnkfNew can be a no-op: there
  * are no offsets left to patch. music.c copies the image and reads
  * bankArray[0] out of the copy (music.c:670/680); the pointer survives
  * memcpy. Real N64 sizes (0x5BC0/0x43A0) are NOT used: the game only
@@ -552,7 +563,7 @@ u8 *port_imagesSegmentRomStart; /* romdata fills it, or the build refuses to run
  * instruments.ctl 0x43A0 - the exact N64 sizes). music.c still measures
  * each ctl image by symbol adjacency (_sfxtbl - _sfxctl), so the four
  * symbols stay in ROM order inside one asm block. alBnkfNew (now a real
- * BE-aware patcher in audio_stubs.c) converts the copied image's fields
+ * BE-aware patcher in audio_bnkf.c) converts the copied image's fields
  * to native and its offsets to pointers; the crafted portPcmBank fake is
  * no longer referenced from here.
  */
@@ -642,6 +653,34 @@ static void portRomdataSegProbe(const char *name, const u8 *old, const u8 *rom, 
     portConLogf("ge: romdata: seg %-18s -> ROM (%u bytes)\n", name, size);
 }
 
+/* An expanded mod (GEMod: 16 MB) can RELOCATE the audio banks into its new
+ * area, so the stock romseg_list.h offsets then hold unrelated bytes - a
+ * garbage ALBankFile / a bogus seqCount that walks the sequence player off
+ * a cliff (__initFromBank, the GEMod boot crash). The bank locations are
+ * code constants, not in any directory the ROM exposes, so modded music is
+ * not served yet: validate the served bytes and, if they are not a
+ * well-formed bank, KEEP THE COMPILED-IN (stock) copy. GEMod then plays with
+ * stock music instead of crashing.
+ *   sfxctl / instrumentsctl : ALBankFile, revision 'B1' == 0x4231
+ *   musicsampletbl          : RareALSeqBankFile, u16 seqCount in 1..127
+ *   sfxtbl / instrumentstbl : raw sample data, no header - gated on their ctl
+ * Returns 1 = the ROM bytes are a usable bank, 0 = keep the compiled copy. */
+static int portRomAudioLooksValid(const char *name, const u8 *p, u32 size)
+{
+    if (p == NULL || size < 4) {
+        return 0;
+    }
+    if (strcmp(name, "sfxctl") == 0 || strcmp(name, "instrumentsctl") == 0) {
+        u16 rev = (u16) ((p[0] << 8) | p[1]);
+        return rev == 0x4231; /* 'B1' */
+    }
+    if (strcmp(name, "musicsampletbl") == 0) {
+        u16 seqCount = (u16) ((p[0] << 8) | p[1]);
+        return seqCount >= 1 && seqCount <= 127;
+    }
+    return 1; /* sfxtbl / instrumentstbl: decided by their ctl below */
+}
+
 void portRomdataSegsApply(void)
 {
     static const struct {
@@ -656,6 +695,7 @@ void portRomdataSegsApply(void)
         { "musicsampletbl", &port_musicsampletblSegmentRomStart },
         { "gunbarrel",      &port_unknown2 },
     };
+    int audioOk = 1;
     static const char *const ramrom[] = {
         "ramrom_Dam_1", "ramrom_Dam_2", "ramrom_Facility_1", "ramrom_Facility_2", "ramrom_Facility_3",
         "ramrom_Runway_1", "ramrom_Runway_2", "ramrom_BunkerI_1", "ramrom_BunkerI_2", "ramrom_Silo_1",
@@ -663,10 +703,55 @@ void portRomdataSegsApply(void)
     };
     size_t i;
     int missing = 0;
+    /* SOFT RESET INTO ANOTHER CART (docs/port/soft-reset.md): these pointers
+     * are port globals, so the reset does not put them back - after a switch
+     * they still point into the PREVIOUS cart's image, which is freed (the
+     * probe below read it and faulted: Goldfinger -> stock). Every apply
+     * starts from the compiled-in values, as the first one did; that is also
+     * what "keep the compiled-in copy" below has to mean on a later cart. */
+    static u8 *bootVar[sizeof(segs) / sizeof(segs[0])];
+    static u8 *bootUnknown2End;
+    static int bootCaptured;
+
+    if (!bootCaptured) {
+        for (i = 0; i < sizeof(segs) / sizeof(segs[0]); i++) {
+            bootVar[i] = *segs[i].var;
+        }
+        bootUnknown2End = port_unknown2_end;
+        bootCaptured = 1;
+    } else {
+        for (i = 0; i < sizeof(segs) / sizeof(segs[0]); i++) {
+            *segs[i].var = bootVar[i];
+        }
+        port_unknown2_end = bootUnknown2End;
+    }
+
+    /* pre-flight the audio group: if the ctl banks or the sequence table
+     * at the stock offsets are not well-formed, this ROM relocated its
+     * music - keep all five compiled-in (stock) rather than crash */
+    {
+        u32 s1 = 0, s2 = 0, s3 = 0;
+        const u8 *a1 = romdataSeg("sfxctl", &s1);
+        const u8 *a2 = romdataSeg("instrumentsctl", &s2);
+        const u8 *a3 = romdataSeg("musicsampletbl", &s3);
+        if (!portRomAudioLooksValid("sfxctl", a1, s1) ||
+            !portRomAudioLooksValid("instrumentsctl", a2, s2) ||
+            !portRomAudioLooksValid("musicsampletbl", a3, s3)) {
+            audioOk = 0;
+            fprintf(stderr, "ge: romdata: ROM audio banks are relocated or incompatible (expanded mod?) - keeping the compiled-in (stock) music/sfx; modded music is not served yet\n");
+        }
+    }
 
     for (i = 0; i < sizeof(segs) / sizeof(segs[0]); i++) {
         u32 size = 0;
-        const u8 *p = romdataSeg(segs[i].name, &size);
+        const u8 *p;
+        int isAudio = (segs[i].var == &port_sfxctlSegmentRomStart || segs[i].var == &port_sfxtblSegmentRomStart ||
+                       segs[i].var == &port_instrumentsctlSegmentRomStart || segs[i].var == &port_instrumentstblSegmentRomStart ||
+                       segs[i].var == &port_musicsampletblSegmentRomStart);
+        if (isAudio && !audioOk) {
+            continue; /* keep the compiled-in copy for the whole audio set */
+        }
+        p = romdataSeg(segs[i].name, &size);
         if (p == NULL) {
             portConLogf("ge: romdata: seg %-18s NOT in this ROM - keeping the compiled-in copy%s\n", segs[i].name,
                     *segs[i].var == NULL ? " (NONE IN THIS BUILD - will crash)" : "");
@@ -693,3 +778,4 @@ void portRomdataSegsApply(void)
     portConLogf("ge: romdata: Phase B consumers on the ROM: images, music (5 segments), ramrom (14), gunbarrel%s\n",
             missing ? " - SOME MISSING, see above" : "");
 }
+

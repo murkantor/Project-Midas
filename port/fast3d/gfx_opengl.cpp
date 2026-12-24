@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include "port_util.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,7 +10,7 @@
 #include <vector>
 #include <string>
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #ifndef _LANGUAGE_C
 #define _LANGUAGE_C
@@ -19,13 +20,17 @@
 #include "glad/glad.h"
 
 #include "gfx_cc.h"
+#include "gfx_cc_glsl.h"
 #include "gfx_rendering_api.h"
 #include "gfx_pc.h"
+#include "gfx_backend_common.h"
 
 #include <cstdarg>
 #include <cstdio>
 
 using namespace std;
+
+#include "gfx_gl_state.h"
 
 /* GE links the game's own sprintf (src/sprintf.c), whose return value is
  * written-1 by original-game quirk. This file accumulates shader text via
@@ -67,11 +72,20 @@ struct ShaderProgram {
     GLint frame_count_location;
     GLint noise_scale_location;
     GLint three_point_filter_locations[2];
+    GLint xlu_cut_location; /* GE solid-core XLU: the alpha window (SHADER_OPT_GE_XLU_CUT programs), else -1 */
+    float c_cut[2];
     /* GE retained geometry (below): the fragment shader object outlives the
      * link so the twin program can share it, plus the ids its features come from */
     GLuint fragment_shader;
     uint64_t shader_id0;
     uint32_t shader_id1;
+    /* what this program's uniforms hold (they live in the program object, so
+     * a switch back to it need not re-push them) */
+    GLuint vao; /* gl_prg_vaos: this program's arrays over the stream VBO, 0 = not made yet */
+    bool c_valid;
+    GLint c_frame_count;
+    float c_noise;
+    GLint c_three[2];
 };
 
 struct Framebuffer {
@@ -104,6 +118,10 @@ static bool current_textures_linear_filter[2] = {false, false};
  * (rp->c_three); this is the same for the interpreter, with -1 = nothing pushed
  * yet. */
 static GLint gl_pushed_three[2] = {-1, -1};
+/* GE solid-core XLU (set_xlu_pass): the pass of the draws that follow and the
+ * alpha window its programs keep (lo <= a < hi); (-1, 2) = everything */
+static int gl_xlu_pass = 0;
+static float gl_xlu_cut[2] = { -1.0f, 2.0f };
 /* moved up from the retained-draw section: the three-point sync below needs it */
 static struct ShaderProgram* gl_current_prg = nullptr; /* gfx_opengl_load_shader's last program */
 /* moved up too: the sync must not write into the retained twin program */
@@ -147,34 +165,79 @@ static struct GfxClipParameters gfx_opengl_get_clip_parameters(void) {
     return { false, framebuffers[current_framebuffer].invert_y };
 }
 
-static void gfx_opengl_vertex_array_set_attribs(struct ShaderProgram* prg) {
+static GLint gls_max_attribs = 16; /* GL_MAX_VERTEX_ATTRIBS, clamped to the shadow's size */
+
+static void gfx_opengl_vertex_array_set_attribs(struct ShaderProgram* prg, bool fresh_vao = false) {
     size_t num_floats = prg->num_floats;
     size_t pos = 0;
+    uint32_t want = 0;
 
     for (int i = 0; i < prg->num_attribs; i++) {
         if (prg->attrib_locations[i] >= 0) {
             glEnableVertexAttribArray(prg->attrib_locations[i]);
             glVertexAttribPointer(prg->attrib_locations[i], prg->attrib_sizes[i], GL_FLOAT, GL_FALSE,
                                 num_floats * sizeof(float), (void*)(pos * sizeof(float)));
+            if (prg->attrib_locations[i] < GLS_ATTRIBS) {
+                want |= 1u << prg->attrib_locations[i];
+            }
         }
         pos += prg->attrib_sizes[i];
+    }
+    if (gls_on() && !fresh_vao) {
+        /* the program switch no longer disables the old program's arrays up
+         * front (gfx_opengl_unload_shader), so turn off whatever this program
+         * does not read: on, or not known to be off */
+        for (GLint l = 0; l < gls_max_attribs; l++) {
+            const GlsAttrib* a = gls_attr((GLuint)l);
+            if (!(want & (1u << l)) && (a == NULL || a->enabled != 0)) {
+                glDisableVertexAttribArray(l);
+            }
+        }
     }
 }
 
 static void gfx_opengl_set_uniforms(struct ShaderProgram* prg) {
-    if (prg->frame_count_location >= 0) {
+    const bool cv = prg->c_valid && gls_on();
+    if (prg->frame_count_location >= 0 && (!cv || prg->c_frame_count != (GLint)frame_count)) {
         glUniform1i(prg->frame_count_location, frame_count);
+        prg->c_frame_count = (GLint)frame_count;
     }
-    if (prg->noise_scale_location >= 0) {
+    if (prg->noise_scale_location >= 0
+        && (!cv || memcmp(&prg->c_noise, &current_noise_scale, sizeof(float)) != 0)) {
         glUniform1f(prg->noise_scale_location, current_noise_scale);
+        prg->c_noise = current_noise_scale;
     }
     for (int t = 0; t < 2; t++) {
         if (prg->three_point_filter_locations[t] >= 0) {
-            glUniform1i(prg->three_point_filter_locations[t], current_textures_linear_filter[t]);
+            if (!cv || prg->c_three[t] != (GLint) current_textures_linear_filter[t]) {
+                glUniform1i(prg->three_point_filter_locations[t], current_textures_linear_filter[t]);
+                prg->c_three[t] = (GLint) current_textures_linear_filter[t];
+            }
             gl_pushed_three[t] = (GLint) current_textures_linear_filter[t];
         } else {
             gl_pushed_three[t] = -1;
         }
+    }
+    if (prg->xlu_cut_location >= 0
+        && (!cv || prg->c_cut[0] != gl_xlu_cut[0] || prg->c_cut[1] != gl_xlu_cut[1])) {
+        glUniform2f(prg->xlu_cut_location, gl_xlu_cut[0], gl_xlu_cut[1]);
+        prg->c_cut[0] = gl_xlu_cut[0];
+        prg->c_cut[1] = gl_xlu_cut[1];
+    }
+    prg->c_valid = true;
+}
+
+/* the alpha window can move without the program changing (the three passes of
+ * gfx_dxlu_draw share one program): push it before an interpreter draw */
+static inline void gfx_opengl_sync_xlu_cut(void) {
+    struct ShaderProgram* prg = gl_current_prg;
+    if (prg == NULL || prg->xlu_cut_location < 0 || gl_ret_active) {
+        return;
+    }
+    if (prg->c_cut[0] != gl_xlu_cut[0] || prg->c_cut[1] != gl_xlu_cut[1]) {
+        glUniform2f(prg->xlu_cut_location, gl_xlu_cut[0], gl_xlu_cut[1]);
+        prg->c_cut[0] = gl_xlu_cut[0];
+        prg->c_cut[1] = gl_xlu_cut[1];
     }
 }
 
@@ -196,14 +259,19 @@ static void gfx_opengl_sync_three_point(void) {
         if (prg->three_point_filter_locations[t] >= 0
             && gl_pushed_three[t] != (GLint) current_textures_linear_filter[t]) {
             gl_pushed_three[t] = (GLint) current_textures_linear_filter[t];
+            prg->c_three[t] = gl_pushed_three[t];
             glUniform1i(prg->three_point_filter_locations[t], current_textures_linear_filter[t]);
         }
     }
 }
 
+static bool gl_prg_vaos; /* per-program VAOs, below */
+
 static void gfx_opengl_unload_shader(struct ShaderProgram* old_prg) {
     gl_ret_restore(); /* a retained draw's VAO may be bound: its arrays are not ours to disable */
-    if (old_prg != NULL) {
+    /* with the state shadow the next load_shader turns off what it does not
+     * use; with per-program VAOs the old program's arrays stay as they are */
+    if (old_prg != NULL && !gls_on() && !gl_prg_vaos) {
         for (int i = 0; i < old_prg->num_attribs; i++) {
             if (old_prg->attrib_locations[i] >= 0) {
                 glDisableVertexAttribArray(old_prg->attrib_locations[i]);
@@ -212,123 +280,53 @@ static void gfx_opengl_unload_shader(struct ShaderProgram* old_prg) {
     }
 }
 
+/* PER-PROGRAM VAOs (GL 3.0+ / ES 3): every program reads the stream VBO
+ * from offset 0 with its own stride and attribute set, so its arrays are
+ * recorded once in a VAO of its own and a program switch binds that VAO
+ * instead of re-pointing (and enabling / disabling) every array. The ring
+ * upload (gl_stream_upload) keeps the pointers valid: it only ever moves the
+ * draw's first vertex, and an orphan keeps the buffer object. GE_GLPRGVAO=0
+ * keeps one shared set of arrays. */
+
+/* the VAO interpreter draws read: the current program's, else the shared one */
+static void gl_bind_draw_vao(void) {
+    if (gl_prg_vaos && gl_current_prg != nullptr && gl_current_prg->vao != 0) {
+        glBindVertexArray(gl_current_prg->vao);
+    } else {
+        glBindVertexArray((gl_core_profile || gl_es) ? opengl_vao : 0);
+    }
+}
+
 static void gfx_opengl_load_shader(struct ShaderProgram* new_prg) {
     // if (!new_prg) return;
     gl_current_prg_set(new_prg);
     gl_ret_restore(); /* a retained draw may have moved the buffer binding / attribute arrays */
     glUseProgram(new_prg->opengl_program_id);
-    gfx_opengl_vertex_array_set_attribs(new_prg);
+    if (gl_prg_vaos) {
+        if (new_prg->vao == 0) {
+            glGenVertexArrays(1, &new_prg->vao);
+            glBindVertexArray(new_prg->vao);
+            glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
+            gfx_opengl_vertex_array_set_attribs(new_prg, true);
+        } else {
+            glBindVertexArray(new_prg->vao);
+        }
+    } else {
+        gfx_opengl_vertex_array_set_attribs(new_prg);
+    }
     gfx_opengl_set_uniforms(new_prg);
 }
 
-static void append_str(char* buf, size_t* len, const char* str) {
-    while (*str != '\0') {
-        buf[(*len)++] = *str++;
-    }
-}
-
-static void append_line(char* buf, size_t* len, const char* str) {
-    while (*str != '\0') {
-        buf[(*len)++] = *str++;
-    }
-    buf[(*len)++] = '\n';
-}
-
-#define RAND_NOISE "((random(vec3(floor(gl_FragCoord.xy * noise_scale), float(frame_count))) + 1.0) / 2.0)"
-
-static const char* shader_item_to_str(uint32_t item, bool with_alpha, bool only_alpha, bool inputs_have_alpha,
-                                      bool hint_single_element) {
-    if (!only_alpha) {
-        switch (item) {
-            case SHADER_0:
-                return with_alpha ? "vec4(0.0, 0.0, 0.0, 0.0)" : "vec3(0.0, 0.0, 0.0)";
-            case SHADER_1:
-                return with_alpha ? "vec4(1.0, 1.0, 1.0, 1.0)" : "vec3(1.0, 1.0, 1.0)";
-            case SHADER_INPUT_1:
-                return with_alpha || !inputs_have_alpha ? "vInput1" : "vInput1.rgb";
-            case SHADER_INPUT_2:
-                return with_alpha || !inputs_have_alpha ? "vInput2" : "vInput2.rgb";
-            case SHADER_INPUT_3:
-                return with_alpha || !inputs_have_alpha ? "vInput3" : "vInput3.rgb";
-            case SHADER_INPUT_4:
-                return with_alpha || !inputs_have_alpha ? "vInput4" : "vInput4.rgb";
-            case SHADER_TEXEL0:
-                return with_alpha ? "texVal0" : "texVal0.rgb";
-            case SHADER_TEXEL0A:
-                return hint_single_element ? "texVal0.a"
-                                           : (with_alpha ? "vec4(texVal0.a, texVal0.a, texVal0.a, texVal0.a)"
-                                                         : "vec3(texVal0.a, texVal0.a, texVal0.a)");
-            case SHADER_TEXEL1A:
-                return hint_single_element ? "texVal1.a"
-                                           : (with_alpha ? "vec4(texVal1.a, texVal1.a, texVal1.a, texVal1.a)"
-                                                         : "vec3(texVal1.a, texVal1.a, texVal1.a)");
-            case SHADER_TEXEL1:
-                return with_alpha ? "texVal1" : "texVal1.rgb";
-            case SHADER_COMBINED:
-                return with_alpha ? "texel" : "texel.rgb";
-            case SHADER_NOISE:
-                return with_alpha ? "vec4(" RAND_NOISE ", " RAND_NOISE ", " RAND_NOISE ", " RAND_NOISE ")"
-                                  : "vec3(" RAND_NOISE ", " RAND_NOISE ", " RAND_NOISE ")";
-        }
-    } else {
-        switch (item) {
-            case SHADER_0:
-                return "0.0";
-            case SHADER_1:
-                return "1.0";
-            case SHADER_INPUT_1:
-                return "vInput1.a";
-            case SHADER_INPUT_2:
-                return "vInput2.a";
-            case SHADER_INPUT_3:
-                return "vInput3.a";
-            case SHADER_INPUT_4:
-                return "vInput4.a";
-            case SHADER_TEXEL0:
-                return "texVal0.a";
-            case SHADER_TEXEL0A:
-                return "texVal0.a";
-            case SHADER_TEXEL1A:
-                return "texVal1.a";
-            case SHADER_TEXEL1:
-                return "texVal1.a";
-            case SHADER_COMBINED:
-                return "texel.a";
-            case SHADER_NOISE:
-                return RAND_NOISE;
-        }
-    }
-    return "";
-}
-
-#undef RAND_NOISE
-
-static void append_formula(char* buf, size_t* len, uint8_t c[2][4], bool do_single, bool do_multiply, bool do_mix,
-                           bool with_alpha, bool only_alpha, bool opt_alpha) {
-    if (do_single) {
-        append_str(buf, len, shader_item_to_str(c[only_alpha][3], with_alpha, only_alpha, opt_alpha, false));
-    } else if (do_multiply) {
-        append_str(buf, len, shader_item_to_str(c[only_alpha][0], with_alpha, only_alpha, opt_alpha, false));
-        append_str(buf, len, " * ");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][2], with_alpha, only_alpha, opt_alpha, true));
-    } else if (do_mix) {
-        append_str(buf, len, "mix(");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][1], with_alpha, only_alpha, opt_alpha, false));
-        append_str(buf, len, ", ");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][0], with_alpha, only_alpha, opt_alpha, false));
-        append_str(buf, len, ", ");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][2], with_alpha, only_alpha, opt_alpha, true));
-        append_str(buf, len, ")");
-    } else {
-        append_str(buf, len, "(");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][0], with_alpha, only_alpha, opt_alpha, false));
-        append_str(buf, len, " - ");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][1], with_alpha, only_alpha, opt_alpha, false));
-        append_str(buf, len, ") * ");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][2], with_alpha, only_alpha, opt_alpha, true));
-        append_str(buf, len, " + ");
-        append_str(buf, len, shader_item_to_str(c[only_alpha][3], with_alpha, only_alpha, opt_alpha, false));
-    }
+/* the GLSL dialect of this context for the shared generator (gfx_cc_glsl.cpp) */
+static struct CcGlslTarget gl_glsl_target(void) {
+    struct CcGlslTarget t;
+    t.version = gl_glsl_version_str;
+    t.glsl_version = gl_glsl_version;
+    t.es = gl_es;
+    t.depth_clamp = GLAD_GL_ARB_depth_clamp != 0;
+    t.vulkan = false;
+    t.three_point = current_filter_mode == FILTER_THREE_POINT;
+    return t;
 }
 
 extern "C" unsigned long long portProfNow(void);
@@ -339,399 +337,13 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
     struct CCFeatures cc_features = { 0 };
     gfx_cc_get_features(shader_id0, shader_id1, &cc_features);
 
-    char vs_buf[2048];
-    char fs_buf[8192];
-    size_t vs_len = 0;
-    size_t fs_len = 0;
-    size_t num_floats = 4;
-
-    // Vertex shader
-
-    vs_len += sprintf(vs_buf + vs_len, "#version %s\n", gl_glsl_version_str);
-
-    if (gl_es) {
-        append_line(vs_buf, &vs_len, "precision mediump float;");
-    }
-
-    if (gl_glsl_version >= 130) {
-        append_line(vs_buf, &vs_len, "#define INPUT in");
-        append_line(vs_buf, &vs_len, "#define OUTPUT out");
-    } else {
-        append_line(vs_buf, &vs_len, "#define INPUT attribute");
-        append_line(vs_buf, &vs_len, "#define OUTPUT varying");
-    }
-
-    append_line(vs_buf, &vs_len, "INPUT vec4 aVtxPos;");
-
-    for (int i = 0; i < 2; i++) {
-        if (cc_features.used_textures[i]) {
-            vs_len += sprintf(vs_buf + vs_len, "INPUT vec2 aTexCoord%d;\n", i);
-            vs_len += sprintf(vs_buf + vs_len, "OUTPUT vec2 vTexCoord%d;\n", i);
-            num_floats += 2;
-            for (int j = 0; j < 2; j++) {
-                if (cc_features.clamp[i][j]) {
-                    vs_len += sprintf(vs_buf + vs_len, "INPUT float aTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
-                    vs_len += sprintf(vs_buf + vs_len, "OUTPUT float vTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
-                    num_floats += 1;
-                }
-            }
-        }
-    }
-    if (cc_features.opt_fog) {
-        append_line(vs_buf, &vs_len, "INPUT vec4 aFog;");
-        append_line(vs_buf, &vs_len, "OUTPUT vec4 vFog;");
-        num_floats += 4;
-    }
-    if (cc_features.opt_ge_farclip || cc_features.opt_ge_pixfog) {
-        /* GE far clip + per-pixel fog: clip z,w
-         * to the fragment stage; both interpolate perspective-correct, so
-         * z/w is the fragment's true NDC depth. No extra attribute. */
-        append_line(vs_buf, &vs_len, "OUTPUT vec2 vGeZw;");
-    }
-    if (cc_features.opt_ge_pixfog) {
-        /* fog register curve (mul, offset) rides as a constant attribute */
-        append_line(vs_buf, &vs_len, "INPUT vec2 aGeFogP;");
-        append_line(vs_buf, &vs_len, "OUTPUT vec2 vGeFogP;");
-        num_floats += 2;
-    }
-    if (cc_features.opt_ge_sky_pixdiv) {
-        /* GE sky/water: the texcoords arrive multiplied by q (the RDP's
-         * 1/W plane, normalised per command); u*q, v*q and q are all linear
-         * in screen space and these vertices have w = 1, so the plain
-         * varyings interpolate them exactly as the RDP walks S, T and W. */
-        append_line(vs_buf, &vs_len, "INPUT float aGeSkyQ;");
-        append_line(vs_buf, &vs_len, "OUTPUT float vGeSkyQ;");
-        num_floats += 1;
-    }
-
-    if (cc_features.opt_grayscale) {
-        append_line(vs_buf, &vs_len, "INPUT vec4 aGrayscaleColor;");
-        append_line(vs_buf, &vs_len, "OUTPUT vec4 vGrayscaleColor;");
-        num_floats += 4;
-    }
-
-    /* GE SHADER_OPT_NOPERSP_SHADE (sky/water cells with real clip W): the
-     * RDP interpolates shade screen-linearly, so the colour varyings take
-     * the GLSL 1.30 'noperspective' qualifier (desktop GL only - ES has no
-     * core equivalent, it silently keeps perspective there). */
-    const char* shade_qual = (cc_features.opt_nopersp_shade && gl_glsl_version >= 130 && !gl_es) ? "noperspective " : "";
-    for (int i = 0; i < cc_features.num_inputs; i++) {
-        vs_len += sprintf(vs_buf + vs_len, "INPUT vec%d aInput%d;\n", cc_features.opt_alpha ? 4 : 3, i + 1);
-        vs_len += sprintf(vs_buf + vs_len, "%sOUTPUT vec%d vInput%d;\n", shade_qual, cc_features.opt_alpha ? 4 : 3, i + 1);
-        num_floats += cc_features.opt_alpha ? 4 : 3;
-    }
-
-    append_line(vs_buf, &vs_len, "void main() {");
-    for (int i = 0; i < 2; i++) {
-        if (cc_features.used_textures[i]) {
-            vs_len += sprintf(vs_buf + vs_len, "    vTexCoord%d = aTexCoord%d;\n", i, i);
-            for (int j = 0; j < 2; j++) {
-                if (cc_features.clamp[i][j]) {
-                    vs_len += sprintf(vs_buf + vs_len, "    vTexClamp%s%d = aTexClamp%s%d;\n", j == 0 ? "S" : "T", i,
-                                      j == 0 ? "S" : "T", i);
-                }
-            }
-        }
-    }
-    if (cc_features.opt_fog) {
-        append_line(vs_buf, &vs_len, "    vFog = aFog;");
-    }
-    if (cc_features.opt_grayscale) {
-        append_line(vs_buf, &vs_len, "    vGrayscaleColor = aGrayscaleColor;");
-    }
-    for (int i = 0; i < cc_features.num_inputs; i++) {
-        vs_len += sprintf(vs_buf + vs_len, "    vInput%d = aInput%d;\n", i + 1, i + 1);
-    }
-
-    if (cc_features.opt_ge_farclip || cc_features.opt_ge_pixfog) {
-        append_line(vs_buf, &vs_len, "    vGeZw = aVtxPos.zw;");
-    }
-    if (cc_features.opt_ge_pixfog) {
-        append_line(vs_buf, &vs_len, "    vGeFogP = aGeFogP;");
-    }
-    if (cc_features.opt_ge_sky_pixdiv) {
-        append_line(vs_buf, &vs_len, "    vGeSkyQ = aGeSkyQ;");
-    }
-    append_line(vs_buf, &vs_len, "    gl_Position = aVtxPos;");
-    if (!GLAD_GL_ARB_depth_clamp) {
-        // HACK: workaround for no GL_DEPTH_CLAMP
-        append_line(vs_buf, &vs_len, "    gl_Position.z *= 0.3f;");
-    }
-    append_line(vs_buf, &vs_len, "}");
-
-    // Fragment shader
-
-    fs_len += sprintf(fs_buf + fs_len, "#version %s\n", gl_glsl_version_str);
-
-    if (gl_es) {
-        append_line(fs_buf, &fs_len, "precision mediump float;");
-    }
-
-    if (gl_glsl_version >= 130) {
-        append_line(fs_buf, &fs_len, "#define INPUT in");
-        append_line(fs_buf, &fs_len, "#define OUTPUT_COLOR outColor");
-        append_line(fs_buf, &fs_len, "#define SAMPLE_TEX(tex, uv) texture(tex, uv)");
-    } else {
-        append_line(fs_buf, &fs_len, "#define INPUT varying");
-        append_line(fs_buf, &fs_len, "#define OUTPUT_COLOR gl_FragColor");
-        append_line(fs_buf, &fs_len, "#define SAMPLE_TEX(tex, uv) texture2D(tex, uv)");
-    }
-
-    // Reference approach to color wrapping as per GLideN64
-    // Return wrapped value of x in interval [low, high)
-    append_line(fs_buf, &fs_len, "#define WRAP(x, low, high) mod((x)-(low), (high)-(low)) + (low)");
-
-    append_line(fs_buf, &fs_len, "#define TEX_OFFSET(tex, uv, texSize, off) SAMPLE_TEX(tex, uv - (off)/texSize)");
-
-    // append_line(fs_buf, &fs_len, "precision mediump float;");
-    for (int i = 0; i < 2; i++) {
-        if (cc_features.used_textures[i]) {
-            fs_len += sprintf(fs_buf + fs_len, "INPUT vec2 vTexCoord%d;\n", i);
-            for (int j = 0; j < 2; j++) {
-                if (cc_features.clamp[i][j]) {
-                    fs_len += sprintf(fs_buf + fs_len, "INPUT float vTexClamp%s%d;\n", j == 0 ? "S" : "T", i);
-                }
-            }
-        }
-    }
-    if (cc_features.opt_fog) {
-        append_line(fs_buf, &fs_len, "INPUT vec4 vFog;");
-    }
-    if (cc_features.opt_ge_farclip || cc_features.opt_ge_pixfog) {
-        append_line(fs_buf, &fs_len, "INPUT vec2 vGeZw;");
-    }
-    if (cc_features.opt_ge_pixfog) {
-        append_line(fs_buf, &fs_len, "INPUT vec2 vGeFogP;");
-    }
-    if (cc_features.opt_ge_sky_pixdiv) {
-        append_line(fs_buf, &fs_len, "INPUT float vGeSkyQ;");
-    }
-    if (cc_features.opt_grayscale) {
-        append_line(fs_buf, &fs_len, "INPUT vec4 vGrayscaleColor;");
-    }
-    for (int i = 0; i < cc_features.num_inputs; i++) {
-        fs_len += sprintf(fs_buf + fs_len, "%sINPUT vec%d vInput%d;\n", shade_qual, cc_features.opt_alpha ? 4 : 3, i + 1);
-    }
-
-    if (cc_features.used_textures[0]) {
-        append_line(fs_buf, &fs_len, "uniform sampler2D uTex0;");
-        if (current_filter_mode == FILTER_THREE_POINT)
-            append_line(fs_buf, &fs_len, "uniform int three_point_filter0;");
-    }
-    if (cc_features.used_textures[1]) {
-        append_line(fs_buf, &fs_len, "uniform sampler2D uTex1;");
-        if (current_filter_mode == FILTER_THREE_POINT)
-            append_line(fs_buf, &fs_len, "uniform int three_point_filter1;");
-    }
-
-    append_line(fs_buf, &fs_len, "uniform int frame_count;");
-    append_line(fs_buf, &fs_len, "uniform float noise_scale;");
-
-    append_line(fs_buf, &fs_len, "float random(in vec3 value) {");
-    append_line(fs_buf, &fs_len, "    float random = dot(sin(value), vec3(12.9898, 78.233, 37.719));");
-    append_line(fs_buf, &fs_len, "    return fract(sin(random) * 143758.5453);");
-    append_line(fs_buf, &fs_len, "}");
-
-    if (current_filter_mode == FILTER_THREE_POINT) {
-        append_line(fs_buf, &fs_len, "vec4 filter3point(in sampler2D tex, in vec2 texCoord, in vec2 texSize) {");
-        append_line(fs_buf, &fs_len, "    vec2 offset = fract(texCoord*texSize - vec2(0.5));");
-        append_line(fs_buf, &fs_len, "    offset -= step(1.0, offset.x + offset.y);");
-        append_line(fs_buf, &fs_len, "    vec4 c0 = TEX_OFFSET(tex, texCoord, texSize, offset);");
-        append_line(fs_buf, &fs_len, "    vec4 c1 = TEX_OFFSET(tex, texCoord, texSize, vec2(offset.x - sign(offset.x), offset.y));");
-        append_line(fs_buf, &fs_len, "    vec4 c2 = TEX_OFFSET(tex, texCoord, texSize, vec2(offset.x, offset.y - sign(offset.y)));");
-        append_line(fs_buf, &fs_len, "    return c0 + abs(offset.x)*(c1-c0) + abs(offset.y)*(c2-c0);");
-        append_line(fs_buf, &fs_len, "}");
-    }
-
-    if (cc_features.opt_blur) {
-        // blur filter, used for menu backgrounds
-        // used to be two for loops from 0 to 4, but apparently intel drivers crashed trying to unroll it
-        // used to have a const weight array, but apparently drivers for the GT620 don't like const array initializers
-
-        if (current_filter_mode == FILTER_THREE_POINT)
-            append_line(fs_buf, &fs_len, "lowp vec4 hookTexture2D(in sampler2D t, in vec2 uv, in vec2 texSize, in int three_point_filter) {");
-        else
-            append_line(fs_buf, &fs_len, "lowp vec4 hookTexture2D(in sampler2D t, in vec2 uv, in vec2 texSize) {");
-
-        append_line(fs_buf, &fs_len, "    lowp vec4 cw = vec4(0.0);");
-        append_line(fs_buf, &fs_len, "    for (int i = 0; i < 16; ++i) {");
-        append_line(fs_buf, &fs_len, "        vec2 xy = vec2(float(i & 3), float(i >> 2));");
-        append_line(fs_buf, &fs_len, "        lowp float w = 0.009947 - length(xy) * 0.001;");
-        append_line(fs_buf, &fs_len, "        vec2 scaled_uv = uv + (vec2(-1.5) + xy) / texSize;");
-
-        if (current_filter_mode == FILTER_THREE_POINT)
-            append_line(fs_buf, &fs_len, "        lowp vec4 tex = mix(SAMPLE_TEX(t, scaled_uv), filter3point(t, scaled_uv, texSize), three_point_filter);");
-        else
-            append_line(fs_buf, &fs_len, "        lowp vec4 tex = SAMPLE_TEX(t, scaled_uv);");
-
-        append_line(fs_buf, &fs_len, "        cw += vec4(tex.rgb * w, w);");
-        append_line(fs_buf, &fs_len, "    }");
-        append_line(fs_buf, &fs_len, "    return vec4(cw.rgb / cw.a, 1.0);");
-        append_line(fs_buf, &fs_len, "}");
-    } else {
-        if (current_filter_mode == FILTER_THREE_POINT) {
-            append_line(fs_buf, &fs_len, "vec4 hookTexture2D(in sampler2D tex, in vec2 uv, in vec2 texSize, in int three_point_filter) {");
-            append_line(fs_buf, &fs_len, "    return mix(SAMPLE_TEX(tex, uv), filter3point(tex, uv, texSize), three_point_filter);");
-            append_line(fs_buf, &fs_len, "}");
-        } else {
-            append_line(fs_buf, &fs_len, "vec4 hookTexture2D(in sampler2D tex, in vec2 uv, in vec2 texSize) {");
-            append_line(fs_buf, &fs_len, "    return SAMPLE_TEX(tex, uv);");
-            append_line(fs_buf, &fs_len, "}");
-        }
-    }
-
-    if (gl_glsl_version >= 130) {
-        append_line(fs_buf, &fs_len, "out vec4 outColor;");
-    }
-
-    append_line(fs_buf, &fs_len, "void main() {");
-
-    if (cc_features.opt_ge_farclip) {
-        /* GE far clip: fragment past the projection far plane - the console
-         * clips fogless geometry there. */
-        append_line(fs_buf, &fs_len, "    if (vGeZw.x > vGeZw.y) discard;");
-    }
-
-    for (int i = 0; i < 2; i++) {
-        if (cc_features.used_textures[i]) {
-            bool s = cc_features.clamp[i][0], t = cc_features.clamp[i][1];
-
-            fs_len += sprintf(fs_buf + fs_len, "    vec2 texSize%d = vec2(textureSize(uTex%d, 0));\n", i, i);
-
-            /* GE sky/water per-pixel divide: S/W and T/W by 1/W at this pixel,
-             * as the RDP does (the old CPU grid only approximated it). q is
-             * normalised to 1 at the nearest corner; the floor only guards the
-             * horizon line itself. */
-            const char* tc = cc_features.opt_ge_sky_pixdiv ? "geSkyTc" : "vTexCoord";
-            if (cc_features.opt_ge_sky_pixdiv) {
-                fs_len += sprintf(fs_buf + fs_len, "    vec2 geSkyTc%d = vTexCoord%d / max(vGeSkyQ, 1e-7);\n", i, i);
-            }
-
-            if (!s && !t) {
-                fs_len += sprintf(fs_buf + fs_len, "    vec2 vTexCoordAdj%d = %s%d;\n", i, tc, i);
-            } else {
-                if (s && t) {
-                    fs_len += sprintf(fs_buf + fs_len,
-                                      "    vec2 vTexCoordAdj%d = clamp(%s%d, 0.5 / texSize%d, "
-                                      "vec2(vTexClampS%d, vTexClampT%d));\n",
-                                      i, tc, i, i, i, i);
-                } else if (s) {
-                    fs_len += sprintf(fs_buf + fs_len,
-                                      "    vec2 vTexCoordAdj%d = vec2(clamp(%s%d.s, 0.5 / "
-                                      "texSize%d.s, vTexClampS%d), %s%d.t);\n",
-                                      i, tc, i, i, i, tc, i);
-                } else {
-                    fs_len += sprintf(fs_buf + fs_len,
-                                      "    vec2 vTexCoordAdj%d = vec2(%s%d.s, clamp(%s%d.t, "
-                                      "0.5 / texSize%d.t, vTexClampT%d));\n",
-                                      i, tc, i, tc, i, i, i);
-                }
-            }
-
-            if (current_filter_mode == FILTER_THREE_POINT)
-                fs_len += sprintf(fs_buf + fs_len, "    vec4 texVal%d = hookTexture2D(uTex%d, vTexCoordAdj%d, texSize%d, three_point_filter%d);\n", i, i, i, i, i);
-            else
-                fs_len += sprintf(fs_buf + fs_len, "    vec4 texVal%d = hookTexture2D(uTex%d, vTexCoordAdj%d, texSize%d);\n", i, i, i, i);
-        }
-    }
-
-    append_line(fs_buf, &fs_len, cc_features.opt_alpha ? "    vec4 texel;" : "    vec3 texel;");
-    for (int c = 0; c < (cc_features.opt_2cyc ? 2 : 1); c++) {
-        append_str(fs_buf, &fs_len, "    texel = ");
-        if (!cc_features.color_alpha_same[c] && cc_features.opt_alpha) {
-            append_str(fs_buf, &fs_len, "vec4(");
-            append_formula(fs_buf, &fs_len, cc_features.c[c], cc_features.do_single[c][0],
-                           cc_features.do_multiply[c][0], cc_features.do_mix[c][0], false, false, true);
-            append_str(fs_buf, &fs_len, ", ");
-            append_formula(fs_buf, &fs_len, cc_features.c[c], cc_features.do_single[c][1],
-                           cc_features.do_multiply[c][1], cc_features.do_mix[c][1], true, true, true);
-            append_str(fs_buf, &fs_len, ")");
-        } else {
-            append_formula(fs_buf, &fs_len, cc_features.c[c], cc_features.do_single[c][0],
-                           cc_features.do_multiply[c][0], cc_features.do_mix[c][0], cc_features.opt_alpha, false,
-                           cc_features.opt_alpha);
-        }
-        append_line(fs_buf, &fs_len, ";");
-
-        if (c == 0) {
-            append_line(fs_buf, &fs_len, "    texel = WRAP(texel, -1.01, 1.01);");
-        }
-    }
-
-    append_line(fs_buf, &fs_len, "    texel = WRAP(texel, -0.51, 1.51);");
-    append_line(fs_buf, &fs_len, "    texel = clamp(texel, 0.0, 1.0);");
-    // TODO discard if alpha is 0?
-    if (cc_features.opt_fog) {
-        static int passthru = -1;
-        if (passthru < 0) { const char* e = getenv("GE_PIXFOG_PASSTHRU"); passthru = (e && e[0] != '0') ? 1 : 0; }
-        if (cc_features.opt_ge_pixfog && !passthru) {
-            /* GE per-pixel fog: the RDP fogs each pixel from its own depth,
-             * whereas vertex fog interpolated across a huge triangle mid-fogs
-             * entire slabs. This recomputes the fog register curve at the
-             * fragment's true z/w, matching the vertex value at the vertices. */
-            append_line(fs_buf, &fs_len,
-                        "    float geFogA = clamp((vGeZw.x / vGeZw.y) * vGeFogP.x + vGeFogP.y, 0.0, 255.0) / 255.0;");
-        } else {
-            append_line(fs_buf, &fs_len, "    float geFogA = vFog.a;");
-        }
-        if (cc_features.opt_alpha) {
-            append_line(fs_buf, &fs_len, "    texel = vec4(mix(texel.rgb, vFog.rgb, geFogA), texel.a);");
-        } else {
-            append_line(fs_buf, &fs_len, "    texel = mix(texel, vFog.rgb, geFogA);");
-        }
-    }
-
-    if (cc_features.opt_texture_edge && cc_features.opt_alpha) {
-        append_line(fs_buf, &fs_len, "    if (texel.a > 0.19) texel.a = 1.0; else discard;");
-    }
-
-    if (cc_features.opt_alpha && cc_features.opt_noise) {
-        append_line(fs_buf, &fs_len,
-                    "    texel.a *= floor(clamp(random(vec3(floor(gl_FragCoord.xy * noise_scale), float(frame_count))) + "
-                    "texel.a, 0.0, 1.0));");
-    }
-
-    if (cc_features.opt_grayscale) {
-        append_line(fs_buf, &fs_len, "    float intensity = (texel.r + texel.g + texel.b) / 3.0;");
-        append_line(fs_buf, &fs_len, "    vec3 new_texel = vGrayscaleColor.rgb * intensity;");
-        append_line(fs_buf, &fs_len, "    texel.rgb = mix(texel.rgb, new_texel, vGrayscaleColor.a);");
-    }
-
-    if (cc_features.opt_alpha) {
-        if (cc_features.opt_alpha_threshold) {
-            append_line(fs_buf, &fs_len, "    if (texel.a < 8.0 / 256.0) discard;");
-        }
-        if (cc_features.opt_invisible) {
-            append_line(fs_buf, &fs_len, "    texel.a = 0.0;");
-        }
-        if (cc_features.opt_alpha_cvg_sel) {
-            /* GE: with RDP ALPHA_CVG_SEL the blender uses coverage, not the
-             * combiner alpha, so interior pixels are always opaque; without
-             * this, AA_ZB_OPA geometry with vertex alpha below 255 turns
-             * see-through. Under G_AC_DITHER, pixels the dithered compare
-             * rejected (alpha 0) are discarded before forcing opaque. */
-            if (cc_features.opt_noise) {
-                append_line(fs_buf, &fs_len, "    if (texel.a <= 0.0) discard;");
-            }
-            append_line(fs_buf, &fs_len, "    texel.a = 1.0;");
-        }
-
-        if (cc_features.opt_sky_rgb5) {
-            /* GE: N64 RGBA5551 framebuffer truncation for sky/water draws */
-            append_line(fs_buf, &fs_len, "    texel.rgb = floor(texel.rgb * 31.0) / 31.0;");
-        }
-        append_line(fs_buf, &fs_len, "    OUTPUT_COLOR = texel;");
-    } else {
-        if (cc_features.opt_sky_rgb5) {
-            append_line(fs_buf, &fs_len, "    texel = floor(texel * 31.0) / 31.0;");
-        }
-        append_line(fs_buf, &fs_len, "    OUTPUT_COLOR = vec4(texel, 1.0);");
-    }
-
-    append_line(fs_buf, &fs_len, "}");
-
-    vs_buf[vs_len] = '\0';
-    fs_buf[fs_len] = '\0';
+    std::string vs_src, fs_src;
+    const struct CcGlslTarget glsl_target = gl_glsl_target();
+    const size_t num_floats = gfx_cc_glsl_combiner(&cc_features, &glsl_target, vs_src, fs_src);
+    const char* vs_buf = vs_src.c_str();
+    const char* fs_buf = fs_src.c_str();
+    const size_t vs_len = vs_src.size();
+    const size_t fs_len = fs_src.size();
 
     const GLchar* sources[2] = { vs_buf, fs_buf };
     const GLint lengths[2] = { (GLint)vs_len, (GLint)fs_len };
@@ -745,7 +357,7 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
         GLint max_length = 1024;
         glGetShaderiv(vertex_shader, GL_INFO_LOG_LENGTH, &max_length);
         char error_log[1024];
-        glGetShaderInfoLog(vertex_shader, max_length, &max_length, &error_log[0]);
+        glGetShaderInfoLog(vertex_shader, (GLsizei)sizeof(error_log), &max_length, &error_log[0]);   /* the buffer's size, not the log's */
         sysLogPrintf(LOG_ERROR, "Failed to compile this vertex shader (ID %llx, %x):\n%s", shader_id0, shader_id1, vs_buf);
         sysFatalError("Vertex shader compilation failed:\n%s", error_log);
     }
@@ -758,7 +370,7 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
         GLint max_length = 1024;
         glGetShaderiv(fragment_shader, GL_INFO_LOG_LENGTH, &max_length);
         char error_log[1024];
-        glGetShaderInfoLog(fragment_shader, max_length, &max_length, &error_log[0]);
+        glGetShaderInfoLog(fragment_shader, (GLsizei)sizeof(error_log), &max_length, &error_log[0]);
         sysLogPrintf(LOG_ERROR, "Failed to compile this fragment shader (ID %llx, %x):\n%s", shader_id0, shader_id1, fs_buf);
         sysFatalError("Fragment shader compilation failed:\n%s", error_log);
     }
@@ -840,6 +452,8 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
     prg->fragment_shader = fragment_shader;
     prg->shader_id0 = shader_id0;
     prg->shader_id1 = shader_id1;
+    prg->c_valid = false;
+    prg->vao = 0;
 
     gl_ret_restore(); /* the new program's attribute arrays are bound to the stream VBO below */
     gl_current_prg_set(prg);
@@ -858,6 +472,7 @@ static struct ShaderProgram* gfx_opengl_create_and_load_new_shader(uint64_t shad
     prg->noise_scale_location = glGetUniformLocation(shader_program, "noise_scale");
     prg->three_point_filter_locations[0] = glGetUniformLocation(shader_program, "three_point_filter0");
     prg->three_point_filter_locations[1] = glGetUniformLocation(shader_program, "three_point_filter1");
+    prg->xlu_cut_location = cc_features.opt_ge_xlu_cut ? glGetUniformLocation(shader_program, "xlu_cut") : -1;
 
     gfx_opengl_load_shader(prg);
 
@@ -881,6 +496,9 @@ static void gfx_opengl_clear_shaders(void) {
     glUseProgram(0);
     gl_ret_clear_programs();
     for (auto& pair : shader_program_pool) {
+        if (pair.second.vao != 0) {
+            glDeleteVertexArrays(1, &pair.second.vao);
+        }
         glDeleteProgram(pair.second.opengl_program_id);
         glDeleteShader(pair.second.fragment_shader);
     }
@@ -953,7 +571,7 @@ static void gfx_opengl_upload_texture(const uint8_t* rgba32_buf, uint32_t width,
        * texall_<n>_<w>x<h>.bin (contact-sheet triage, F2.5 blue floor).
        * Capped; uniqueness by cheap content hash. */
         static int dumpall = -1;
-        if (dumpall < 0) dumpall = getenv("GE_TEXDUMP_ALL") != NULL;
+        portEnvSet("GE_TEXDUMP_ALL", &dumpall);
         if (dumpall) {
             static uint32_t seen[512];
             static int nseen = 0, nfile = 0;
@@ -1067,10 +685,10 @@ static uint32_t gfx_cm_to_opengl(uint32_t val) {
 }
 
 extern "C" int ge_sky_tri_active; /* gfx_pc: inside an RDP-triangle (sky/water) draw */
-extern "C" int ge_mip_active;     /* gfx_pc: this sampler serves a G_TL_LOD draw - minify through mips */
 
-static void gfx_opengl_set_sampler_parameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt) {
-    const GLint filter = linear_filter && (current_filter_mode == FILTER_LINEAR) ? GL_LINEAR : GL_NEAREST;
+extern "C" bool gfx_sampler_smooth; /* gfx_pc: this texture is bilinear in every filter mode */
+static void gfx_opengl_set_sampler_parameters(int tile, bool linear_filter, uint32_t cms, uint32_t cmt, bool mip) {
+    const GLint filter = gfx_sampler_smooth || (linear_filter && current_filter_mode == FILTER_LINEAR) ? GL_LINEAR : GL_NEAREST;
     /* THIS is the value the draw actually wants - gfx_pc computes it per draw
      * and calls here, while select_texture only ever saw the texture's CACHED
      * flag. Record it and push, or the shader keeps the previous draw's. */
@@ -1103,7 +721,7 @@ static void gfx_opengl_set_sampler_parameters(int tile, bool linear_filter, uint
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gfx_cm_to_opengl(cmt));
         return;
     }
-    if (ge_mip_active && !ge_sky_tri_active) {
+    if (mip && !ge_sky_tri_active) {
         /* GE N64 mipmaps: the RDP walked a mip chain for this draw, so give GL
          * one (once per upload, box-filtered like GE's own builder) and minify
          * through it to avoid moire. Bilerp becomes trilinear and point /
@@ -1130,15 +748,7 @@ static void gfx_opengl_set_sampler_parameters(int tile, bool linear_filter, uint
          * repeating clouds. Trilinear mips blur it into haze, and regenerating
          * them on each sky draw keeps the shared texture correct for its other
          * uses. */
-        /* GE_SKY_NOMIP=1: diagnostic kill-switch for the sniper-zoom
-         * cloud-slide bisect (zoom sweeps the LOD ramp; if the slide dies
-         * with mips off, the mip chain is implicated). */
-        static int skynomip = -1;
-        if (skynomip < 0) {
-            const char* e = getenv("GE_SKY_NOMIP");
-            skynomip = (e != NULL) && (e[0] != '0');
-        }
-        if (skynomip) {
+        if (gfx_sky_nomip()) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         } else {
             glGenerateMipmap(GL_TEXTURE_2D);
@@ -1221,14 +831,61 @@ static void gfx_opengl_set_depth_mode(bool depth_test, bool depth_update, bool d
                     glEnable(GL_POLYGON_OFFSET_FILL);
                     glPolygonOffset(ge_dec_bias_f, ge_dec_bias_u);
                     break;
+
+                case GFX_ZMODE_XRAY: { /* spectator X-ray: only where something nearer hides it (the
+                                        * body's vertices are pulled toward the eye, gfx_pc.cpp
+                                        * GE_XRAYPULL; GE_XRAYBIAS=slope,units adds a polygon
+                                        * offset, default none) */
+                    static float xb_f = 0.0f, xb_u = 0.0f;
+                    static int xb_init = 0;
+                    if (!xb_init) {
+                        const char* e = getenv("GE_XRAYBIAS");
+                        xb_init = 1;
+                        if (e) sscanf(e, "%f,%f", &xb_f, &xb_u);
+                    }
+                    glDepthFunc(GL_GREATER);
+                    glEnable(GL_POLYGON_OFFSET_FILL);
+                    glPolygonOffset(xb_f, xb_u);
+                    break;
+                }
             }
         } else {
             glDepthFunc(GL_ALWAYS);
             glDisable(GL_POLYGON_OFFSET_FILL);
             glPolygonOffset(0, 0);
         }
+        if (gl_xlu_pass == 1) {
+            /* GE solid-core XLU, the STAMP pass: depth is written whatever the
+             * mode said, a hair behind the surface (gfx_dxlu.inl pushes the
+             * vertices by a world distance; this floor covers interpolation
+             * error where that push is under a depth step). GE_XLU_STAMP_ZBIAS
+             * = factor,units. */
+            static float sb_f = 1.0f, sb_u = 4.0f;
+            static int sb_init = 0;
+            if (!sb_init) {
+                const char* e = getenv("GE_XLU_STAMP_ZBIAS");
+                sb_init = 1;
+                if (e) sscanf(e, "%f,%f", &sb_f, &sb_u);
+            }
+            glDepthMask(GL_TRUE);
+            current_depth_mask = true;
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(sb_f, sb_u);
+        }
     } else {
         glDisable(GL_DEPTH_TEST);
+    }
+}
+
+/* GE solid-core XLU: see gfx_rendering_api.h set_xlu_pass */
+static void gfx_opengl_set_xlu_pass(int pass, float cut) {
+    gl_xlu_pass = pass;
+    gl_xlu_cut[0] = (pass == 1 || pass == 2) ? cut : -1.0f;
+    gl_xlu_cut[1] = (pass == 3) ? cut : 2.0f;
+    if (pass == 1) {
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    } else {
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     }
 }
 
@@ -1238,7 +895,7 @@ static void gfx_opengl_set_depth_range(float znear, float zfar) {
      * buffer clears to 1.0 and opaque tests GL_LESS, so keep the far end a
      * hair inside 1.0 or every clamped far triangle fails the test. */
     if (zfar > 0.9999995f) zfar = 0.9999995f;
-    if (glDepthRangef) {
+    if (glad_glDepthRangef) {
         glDepthRangef(znear, zfar);
     } else {
         glDepthRange(znear, zfar);
@@ -1282,21 +939,80 @@ static void gfx_opengl_set_use_alpha(bool use_alpha, bool modulate) {
  * window is a world distance at every range. Immediate draws only; retained
  * room decals keep the one-sided test. GE_DEC_CLIP=0 = old behaviour,
  * GE_DEC_TOL=<world units> (default 8). */
-extern float gfx_ge_dec_b, gfx_ge_dec_d;
+/* STREAM VBO: every interpreter draw used to re-specify the whole buffer
+ * (glBufferData, a fresh allocation per draw). Instead the draws are packed
+ * into one ring: each upload lands at the next offset that is a multiple of
+ * its vertex stride and the draw starts at that vertex (glDrawArrays first),
+ * so the attribute pointers stay at offset 0. Only when the ring is full is
+ * it orphaned (glBufferData with no data: new storage, the old one lives on
+ * until the draws that read it are done), so no write can touch data a
+ * queued draw still reads - which is also what makes the unsynchronized map
+ * below safe. Same vertices, same draw order: the output is unchanged.
+ * GE_GLSTREAM=0 = the old per-draw glBufferData, 1 = ring + glBufferSubData,
+ * 2 = ring + unsynchronized glMapBufferRange. */
+#ifndef GL_STREAM_DEFAULT
+#define GL_STREAM_DEFAULT 1
+#endif
+#define GL_STREAM_RING_BYTES ((size_t)4 << 20)
+static int gl_stream_mode = -1;
+static size_t gl_stream_size = 0; /* the ring's current storage size, 0 = none yet */
+static size_t gl_stream_ofs = 0;  /* the first free byte */
+
+static GLint gl_stream_upload(const float* data, size_t nfloats, size_t nverts) {
+    if (gl_stream_mode < 0) {
+        const char* e = getenv("GE_GLSTREAM");
+        gl_stream_mode = (e != NULL) ? atoi(e) : GL_STREAM_DEFAULT;
+        if (gl_stream_mode == 2 && (glad_glMapBufferRange == NULL || glad_glUnmapBuffer == NULL)) {
+            gl_stream_mode = 1;
+        }
+        if (gl_stream_mode < 0 || gl_stream_mode > 2) {
+            gl_stream_mode = GL_STREAM_DEFAULT;
+        }
+    }
+    const size_t bytes = sizeof(float) * nfloats;
+    if (gl_stream_mode == 0 || nverts == 0 || bytes % nverts != 0) {
+        glBufferData(GL_ARRAY_BUFFER, bytes, data, GL_STREAM_DRAW);
+        gl_stream_size = 0; /* the ring's storage is gone */
+        return 0;
+    }
+    const size_t stride = bytes / nverts;
+    size_t first = (gl_stream_ofs + stride - 1) / stride;
+    if (gl_stream_size == 0 || first * stride + bytes > gl_stream_size) {
+        const size_t sz = bytes > GL_STREAM_RING_BYTES ? bytes : GL_STREAM_RING_BYTES;
+        glBufferData(GL_ARRAY_BUFFER, sz, NULL, GL_STREAM_DRAW); /* orphan */
+        gl_stream_size = sz;
+        first = 0;
+    }
+    const size_t ofs = first * stride;
+    void* p = NULL;
+    if (gl_stream_mode == 2) {
+        p = glMapBufferRange(GL_ARRAY_BUFFER, (GLintptr)ofs, (GLsizeiptr)bytes,
+                             GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    }
+    if (p != NULL) {
+        memcpy(p, data, bytes);
+        glUnmapBuffer(GL_ARRAY_BUFFER);
+    } else {
+        glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)ofs, (GLsizeiptr)bytes, data);
+    }
+    gl_stream_ofs = ofs + bytes;
+    return (GLint)first;
+}
+
+/* the decal state's projection intercept and pull distance (set_decal_params) */
+static float gfx_ge_dec_b = 0.0f, gfx_ge_dec_d = 0.0f;
+static void gfx_opengl_set_decal_params(float b, float d) {
+    gfx_ge_dec_b = b;
+    gfx_ge_dec_d = d;
+}
 static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
     // printf("flushing %d tris\n", buf_vbo_num_tris);
-    static int clip = -1;
-    static float tol = 8.0f;
-    if (clip < 0) {
-        const char* e = getenv("GE_DEC_CLIP");
-        clip = (e == NULL || e[0] != '0') ? 1 : 0;
-        e = getenv("GE_DEC_TOL");
-        if (e != NULL && atof(e) > 0.0) tol = (float)atof(e);
-    }
+    const int clip = gfx_decal_clip_knobs().on;
     gl_ret_restore(); /* after a retained draw: the stream VBO + this program's arrays again */
+    gfx_opengl_sync_xlu_cut();
     if (!clip || !ge_dec_draw || gfx_ge_dec_b >= 0.0f || buf_vbo_num_tris == 0) {
-        glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
-        glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);
+        const GLint first = gl_stream_upload(buf_vbo, buf_vbo_len, 3 * buf_vbo_num_tris);
+        glDrawArrays(GL_TRIANGLES, first, 3 * buf_vbo_num_tris);
         return;
     }
 
@@ -1305,17 +1021,7 @@ static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_
      * heap. Leaked on purpose. */
     static std::vector<float>& pushed = *new std::vector<float>();
     const size_t nv = 3 * buf_vbo_num_tris;
-    const size_t stride = buf_vbo_len / nv;
-    const float b = gfx_ge_dec_b, d = gfx_ge_dec_d;
-    pushed.assign(buf_vbo, buf_vbo + buf_vbo_len);
-    for (size_t i = 0; i < nv; i++) {
-        float* v = &pushed[i * stride];
-        const float w = v[3];
-        const float dv = (w > 4.0f * d) ? d : 0.0f; /* gfx_sp_tri1 leaves near-plane verts unpulled */
-        if (w - dv > 1.0f) {
-            v[2] -= b * tol * w / ((w - dv) * (w - dv + tol));
-        }
-    }
+    gfx_decal_push(pushed, buf_vbo, buf_vbo_len, nv, gfx_ge_dec_b, gfx_ge_dec_d, gfx_decal_clip_knobs().tol);
 
     glEnable(GL_STENCIL_TEST);
     glStencilMask(0xFF);
@@ -1326,22 +1032,22 @@ static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_
     glDisable(GL_POLYGON_OFFSET_FILL);
     glStencilFunc(GL_ALWAYS, 1, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, pushed.data(), GL_STREAM_DRAW);
-    glDrawArrays(GL_TRIANGLES, 0, nv);
+    GLint first = gl_stream_upload(pushed.data(), buf_vbo_len, nv);
+    glDrawArrays(GL_TRIANGLES, first, nv);
     /* 2. draw */
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     gfx_opengl_set_depth_mode(ge_dm_args[0], ge_dm_args[1], ge_dm_args[2], ge_dm_args[3], ge_dm_zmode);
     glStencilFunc(GL_EQUAL, 1, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);
-    glDrawArrays(GL_TRIANGLES, 0, nv);
+    first = gl_stream_upload(buf_vbo, buf_vbo_len, nv);
+    glDrawArrays(GL_TRIANGLES, first, nv);
     /* 3. clear */
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glDepthMask(GL_FALSE);
     glDepthFunc(GL_ALWAYS);
     glStencilFunc(GL_ALWAYS, 0, 0xFF);
     glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
-    glDrawArrays(GL_TRIANGLES, 0, nv);
+    glDrawArrays(GL_TRIANGLES, first, nv);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_STENCIL_TEST);
     gfx_opengl_set_depth_mode(ge_dm_args[0], ge_dm_args[1], ge_dm_args[2], ge_dm_args[3], ge_dm_zmode);
@@ -1363,7 +1069,7 @@ static void gfx_opengl_enable_debug(void) {
     if (GLAD_GL_KHR_debug) {
         glEnable(GL_DEBUG_OUTPUT);
     }
-    if (glDebugMessageControl != NULL) {
+    if (glad_glDebugMessageControl != NULL) {
         // enable everything except some specific spam messages
         const GLuint disable[] = {
             0x20061, /* "Framebuffer detailed info" */
@@ -1372,7 +1078,7 @@ static void gfx_opengl_enable_debug(void) {
         glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, 0, NULL, GL_TRUE);
         glDebugMessageControl(GL_DEBUG_SOURCE_API, GL_DEBUG_TYPE_OTHER, GL_DONT_CARE, 2, disable, GL_FALSE);
     }
-    if (glDebugMessageCallback != NULL) {
+    if (glad_glDebugMessageCallback != NULL) {
         glDebugMessageCallback(gl_debug, NULL);
     }
 }
@@ -1435,7 +1141,8 @@ static void gfx_opengl_log_info(void) {
 }
 
 static void *gl_load_proc(const char *name) {
-    void *ret = SDL_GL_GetProcAddress(name);
+    /* SDL3 returns SDL_FunctionPointer, not void *; glad wants void * */
+    void *ret = (void *) SDL_GL_GetProcAddress(name);
     if (ret) {
         return ret;
     }
@@ -1445,7 +1152,7 @@ static void *gl_load_proc(const char *name) {
     char tmp[256] = { 0 };
     for (size_t i = 0; i < sizeof(post) / sizeof(*post); ++i) {
         snprintf(tmp, sizeof(tmp), "%s%s", name, post[i]);
-        ret = SDL_GL_GetProcAddress(tmp);
+        ret = (void *) SDL_GL_GetProcAddress(tmp);
         if (ret) {
             return ret;
         }
@@ -1490,8 +1197,24 @@ static void gfx_opengl_init_extensions(void) {
 }
 
 static void gfx_opengl_init(void) {
-    if (!gladLoadGLLoader(gl_load_proc) || glGetString == NULL || glEnable == NULL) {
+    if (!gladLoadGLLoader(gl_load_proc) || glad_glGetString == NULL || glad_glEnable == NULL) {
         sysFatalError("Could not load OpenGL.\nReported SDL error: %s", SDL_GetError());
+    }
+    /* a fresh context: nothing is known yet except that the default VAO (0)
+     * is bound; the interpreter's arrays live in it unless core/ES gives
+     * them opengl_vao below */
+    {
+        const char* e = getenv("GE_GLCACHE");
+        gls.on = (e != NULL && e[0] == '0') ? 0 : 1;
+    }
+    gls_invalidate();
+    gls.vao_valid = true;
+    gls.vao = 0;
+    gls.stream_vao = 0;
+    {
+        GLint ma = 16;
+        glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &ma);
+        gls_max_attribs = (ma < 1) ? 1 : (ma > GLS_ATTRIBS ? GLS_ATTRIBS : ma);
     }
 
     // check if we're using ES or core, which have more limited feature sets
@@ -1556,6 +1279,8 @@ static void gfx_opengl_init(void) {
 
     glGenBuffers(1, &opengl_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
+    gl_stream_size = 0; /* a new, empty stream VBO: the ring starts over */
+    gl_stream_ofs = 0;
 
     if (gl_core_profile || gl_es) {
         // warn user that funny things can happen
@@ -1563,9 +1288,17 @@ static void gfx_opengl_init(void) {
         // core/es will explode if we don't use a VAO for our VBO
         glGenVertexArrays(1, &opengl_vao);
         glBindVertexArray(opengl_vao);
+        gls.stream_vao = opengl_vao;
+    }
+    {
+        const char* e = getenv("GE_GLPRGVAO");
+        gl_prg_vaos = glad_glGenVertexArrays != NULL && glad_glBindVertexArray != NULL
+                      && glad_glDeleteVertexArrays != NULL && !(e != NULL && e[0] == '0');
     }
 
-    if (GLAD_GL_ARB_depth_clamp) {
+    /* GE_ORTHO (harness_ortho.c): a map capture's height slice IS the depth
+     * range - clamping would draw everything below it too, so it clips */
+    if (GLAD_GL_ARB_depth_clamp && getenv("GE_ORTHO") == NULL) {
         glEnable(GL_DEPTH_CLAMP);
     }
     gfx_opengl_set_depth_range(0.0f, 1.0f);
@@ -1579,6 +1312,7 @@ static void gfx_opengl_on_resize(void) {
 }
 
 static void gfx_opengl_start_frame(void) {
+    gl_cnt_frame();
     frame_count++;
 }
 
@@ -1643,7 +1377,7 @@ static void gfx_opengl_update_framebuffer_parameters(int fb_id, uint32_t width, 
         if (msaa_cap < 0) {
             GLint s = 0;
             glGetIntegerv(GL_MAX_SAMPLES, &s);
-            if (glTexImage2DMultisample != NULL) {
+            if (glad_glTexImage2DMultisample != NULL) {
                 GLint t = 0;
                 glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &t);
                 if (t > 0 && t < s) {
@@ -1664,7 +1398,7 @@ static void gfx_opengl_update_framebuffer_parameters(int fb_id, uint32_t width, 
         if (fb_id != 0) {
             /* GE N64 AA: the VI resolve reads samples, so the multisampled colour
              * target is a texture while gfx_n64_aa is set (a renderbuffer otherwise) */
-            const bool want_tex = msaa_level > 1 && gfx_n64_aa != 0 && glTexImage2DMultisample != NULL && msaa_tex_ok;
+            const bool want_tex = msaa_level > 1 && gfx_n64_aa != 0 && glad_glTexImage2DMultisample != NULL && msaa_tex_ok;
             if (fb.width != width || fb.height != height || fb.msaa_level != msaa_level || fb.msaa_is_texture != want_tex) {
                 realloc = true;
                 if (msaa_level <= 1) {
@@ -1804,11 +1538,13 @@ static void gfx_opengl_present_x(int fb_id, GLint full_w, GLint* x0, GLint* x1) 
  * window multisampled, and GL refuses a scaled blit into it, which left Classic
  * Mode and Low Res black. Into such a window a scaled blit goes through a plain
  * texture of the rect's size first, so the last step is a same-size copy. */
-static void gl_blit_to(GLuint dst_fbo, GLint sw, GLint sh, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLenum filter) {
+static void gl_blit_rect_to(GLuint dst_fbo, GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1,
+                            GLint dy1, GLenum filter) {
     static int win_ms = -1;
     static GLuint ws_fbo = 0, ws_tex = 0;
     static GLint ws_w = 0, ws_h = 0;
     const GLint rw = dx1 - dx0, rh = dy1 - dy0;
+    const GLint sw = sx1 - sx0, sh = sy1 - sy0;
 
     if (win_ms < 0) {
         GLint read_fbo = 0, sb = 0, samples = 0;
@@ -1825,7 +1561,7 @@ static void gl_blit_to(GLuint dst_fbo, GLint sw, GLint sh, GLint dx0, GLint dy0,
     }
     if (dst_fbo != 0 || !win_ms || (rw == sw && rh == sh) || rw <= 0 || rh <= 0) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst_fbo);
-        glBlitFramebuffer(0, 0, sw, sh, dx0, dy0, dx1, dy1, GL_COLOR_BUFFER_BIT, filter);
+        glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, GL_COLOR_BUFFER_BIT, filter);
         return;
     }
     if (ws_fbo == 0) {
@@ -1843,10 +1579,31 @@ static void gl_blit_to(GLuint dst_fbo, GLint sw, GLint sh, GLint dx0, GLint dy0,
         ws_w = rw;
         ws_h = rh;
     }
-    glBlitFramebuffer(0, 0, sw, sh, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, filter);
+    glBlitFramebuffer(sx0, sy0, sx1, sy1, 0, 0, rw, rh, GL_COLOR_BUFFER_BIT, filter);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, ws_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glBlitFramebuffer(0, 0, rw, rh, dx0, dy0, dx1, dy1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+static void gl_blit_to(GLuint dst_fbo, GLint sw, GLint sh, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLenum filter) {
+    gl_blit_rect_to(dst_fbo, 0, 0, sw, sh, dx0, dy0, dx1, dy1, filter);
+}
+
+/* GE per-player windows (gfx_pc.cpp gfx_present_player_windows): one player's
+ * rect of the frame onto the window that is current now. A scaled blit is
+ * bilinear (the frame has at least the window's density, so it only shrinks). */
+static void gfx_opengl_present_rect(int fb_src, int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1,
+                                    int dy1) {
+    if (!gfx_framebuffers_enabled || fb_src < 0 || fb_src >= (int)framebuffers.size()) {
+        return;
+    }
+    const Framebuffer& src = framebuffers[fb_src];
+    const GLenum filter = (sx1 - sx0 == dx1 - dx0 && sy1 - sy0 == dy1 - dy0) ? GL_NEAREST : GL_LINEAR;
+
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
+    gl_blit_rect_to(0, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, filter);
+    glBindFramebuffer(GL_FRAMEBUFFER, current_framebuffer < framebuffers.size() ? framebuffers[current_framebuffer].fbo : 0);
+    glEnable(GL_SCISSOR_TEST);
 }
 
 void gfx_opengl_resolve_msaa_color_buffer(int fb_id_target, int fb_id_source) {
@@ -1890,7 +1647,7 @@ void gfx_opengl_resolve_msaa_color_buffer(int fb_id_target, int fb_id_source) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_src.fbo);
     }
     gl_blit_to(fb_dst.fbo, fb_src.width, fb_src.height, dx0, 0, dx1, fb_dst.height, GL_NEAREST);
-    glBindFramebuffer(GL_FRAMEBUFFER, current_framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, current_framebuffer < framebuffers.size() ? framebuffers[current_framebuffer].fbo : 0);   /* the FBO's name, not its index */
     glEnable(GL_SCISSOR_TEST);
 }
 
@@ -2033,6 +1790,8 @@ struct GlRetainedProgram {
     int num_attribs = 0;
     GLint u_mats, u_mats1, u_fixup, u_fogp, u_fogsel, u_fogrgb, u_decal, u_light, u_shade, u_kind, u_prim, u_env, u_lod;
     GLint frame_count_location, noise_scale_location, three_point_filter_locations[2];
+    GLint xlu_cut_location = -1; /* GE solid-core XLU: the twin shares the fragment shader, not its uniform values */
+    float c_cut[2] = { 99.0f, 99.0f };
     /* uniform value cache: a program object keeps its uniforms between binds,
      * so a retained draw uploads only what changed since this program's last
      * one (the per-draw GL call count is the PC's cost, not the triangles) */
@@ -2066,8 +1825,9 @@ static void gl_ret_restore(void) {
         gl_ret_cull_state = 0;
     }
     if (gl_ret_vaos) {
-        /* the interpreter's arrays live in the default VAO (compat) / opengl_vao (core), untouched */
-        glBindVertexArray((gl_core_profile || gl_es) ? opengl_vao : 0);
+        /* the interpreter's arrays live in the program's VAO, or the default
+         * VAO (compat) / opengl_vao (core), untouched */
+        gl_bind_draw_vao();
         glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
         if (gl_current_prg != nullptr) {
             glUseProgram(gl_current_prg->opengl_program_id);
@@ -2100,126 +1860,11 @@ static GlRetainedProgram* gl_ret_program_get(struct ShaderProgram* prg) {
     struct CCFeatures cc = { 0 };
     gfx_cc_get_features(prg->shader_id0, prg->shader_id1, &cc);
 
-    char vs_buf[8192];
-    size_t vs_len = 0;
-    vs_len += sprintf(vs_buf + vs_len, "#version %s\n", gl_glsl_version_str);
-    if (gl_es) {
-        append_line(vs_buf, &vs_len, "precision mediump float;");
-    }
-    if (gl_glsl_version >= 130) {
-        append_line(vs_buf, &vs_len, "#define INPUT in");
-        append_line(vs_buf, &vs_len, "#define OUTPUT out");
-    } else {
-        append_line(vs_buf, &vs_len, "#define INPUT attribute");
-        append_line(vs_buf, &vs_len, "#define OUTPUT varying");
-    }
-    append_line(vs_buf, &vs_len, "INPUT vec4 aRetPos;");
-    append_line(vs_buf, &vs_len, "INPUT vec4 aRetNrm;");
-    for (int i = 0; i < 2; i++) {
-        if (cc.used_textures[i]) {
-            vs_len += sprintf(vs_buf + vs_len, "INPUT vec2 aTexCoord%d;\nOUTPUT vec2 vTexCoord%d;\n", i, i);
-            for (int j = 0; j < 2; j++) {
-                if (cc.clamp[i][j]) {
-                    vs_len += sprintf(vs_buf + vs_len, "INPUT float aTexClamp%s%d;\nOUTPUT float vTexClamp%s%d;\n",
-                                      j == 0 ? "S" : "T", i, j == 0 ? "S" : "T", i);
-                }
-            }
-        }
-    }
-    if (cc.opt_fog) {
-        append_line(vs_buf, &vs_len, "INPUT vec4 aFog;");
-        append_line(vs_buf, &vs_len, "OUTPUT vec4 vFog;");
-    }
-    if (cc.opt_ge_farclip || cc.opt_ge_pixfog) {
-        append_line(vs_buf, &vs_len, "OUTPUT vec2 vGeZw;");
-    }
-    if (cc.opt_ge_pixfog) {
-        append_line(vs_buf, &vs_len, "INPUT vec2 aGeFogP;");
-        append_line(vs_buf, &vs_len, "OUTPUT vec2 vGeFogP;");
-    }
-    if (cc.opt_grayscale) {
-        append_line(vs_buf, &vs_len, "INPUT vec4 aGrayscaleColor;");
-        append_line(vs_buf, &vs_len, "OUTPUT vec4 vGrayscaleColor;");
-    }
-    const char* shade_qual = (cc.opt_nopersp_shade && gl_glsl_version >= 130 && !gl_es) ? "noperspective " : "";
-    const int iw = cc.opt_alpha ? 4 : 3;
-    for (int i = 0; i < cc.num_inputs; i++) {
-        vs_len += sprintf(vs_buf + vs_len, "INPUT vec%d aInput%d;\n%sOUTPUT vec%d vInput%d;\n", iw, i + 1, shade_qual, iw, i + 1);
-    }
-    append_line(vs_buf, &vs_len, "uniform vec4 uMats[64];");
-    append_line(vs_buf, &vs_len, "uniform vec4 uFixup;");   /* (x scale, x offset, z scale, z offset) in NDC */
-    append_line(vs_buf, &vs_len, "uniform vec4 uFogP;");    /* (mul/255, ofs/255, 0.001, flat alpha) */
-    append_line(vs_buf, &vs_len, "uniform vec4 uFogSel;");  /* weights: (gpu fog, flat alpha, vertex alpha, 0) */
-    append_line(vs_buf, &vs_len, "uniform vec4 uFogRgb;");
-    append_line(vs_buf, &vs_len, "uniform vec4 uDecal;");   /* (b*k, k, 4k, 0) */
-    append_line(vs_buf, &vs_len, "uniform vec4 uLight[5];"); /* ambient, l0 dir, l0 col, l1 dir, l1 col */
-    append_line(vs_buf, &vs_len, "uniform int uShadeSlot;"); /* the combiner input the lighting replaces, -1 = unlit */
-    if (cc.num_inputs > 0) {
-        vs_len += sprintf(vs_buf + vs_len, "uniform int uInputKind[%d];\n", cc.num_inputs);
-    }
-    append_line(vs_buf, &vs_len, "uniform vec4 uPrim;");
-    append_line(vs_buf, &vs_len, "uniform vec4 uEnv;");
-    append_line(vs_buf, &vs_len, "uniform float uLod;");
-    append_line(vs_buf, &vs_len, "void main() {");
-    /* object space -> clip space through the vertex's own matrix slot (row-vector convention, as gfx_pc) */
-    append_line(vs_buf, &vs_len, "    int midx = int(aRetPos.w + 0.5) * 4;");
-    append_line(vs_buf, &vs_len, "    vec4 clip = aRetPos.x * uMats[midx] + aRetPos.y * uMats[midx + 1] + aRetPos.z * uMats[midx + 2] + uMats[midx + 3];");
-    /* GE decal pull (gfx_sp_tri1, ZMODE_DEC): z += b*k / (w - k) for w > 4k */
-    append_line(vs_buf, &vs_len, "    float pullMask = clip.w > uDecal.z ? 1.0 : 0.0;");
-    append_line(vs_buf, &vs_len, "    clip.z += (uDecal.x * pullMask) / max(clip.w - uDecal.y, 1.0);");
-    /* fog from the un-remapped z/w with gfx_sp_vertex's 1/w clamps */
-    append_line(vs_buf, &vs_len, "    float wf = max(clip.w, uFogP.z);");
-    append_line(vs_buf, &vs_len, "    float fogW = 1.0 / wf + (clip.w < -uFogP.z ? 31767.0 : 0.0);");
-    append_line(vs_buf, &vs_len, "    float fogGpu = clamp(clip.z * fogW * uFogP.x + uFogP.y, 0.0, 1.0);");
-    /* the interpreter's per-vertex fixups, in clip space (x' = x*kx + ox*w: the aspect pin; z remap) */
-    append_line(vs_buf, &vs_len, "    clip.x = clip.x * uFixup.x + uFixup.y * clip.w;");
-    append_line(vs_buf, &vs_len, "    clip.z = clip.z * uFixup.z + uFixup.w * clip.w;");
-    /* N64 lighting from the model-space normal (dirs already in model space) */
-    append_line(vs_buf, &vs_len, "    vec3 lit = min(uLight[0].xyz + max(0.0, dot(aRetNrm.xyz, uLight[1].xyz)) * uLight[2].xyz + max(0.0, dot(aRetNrm.xyz, uLight[3].xyz)) * uLight[4].xyz, 1.0);");
-    for (int i = 0; i < 2; i++) {
-        if (cc.used_textures[i]) {
-            vs_len += sprintf(vs_buf + vs_len, "    vTexCoord%d = aTexCoord%d;\n", i, i);
-            for (int j = 0; j < 2; j++) {
-                if (cc.clamp[i][j]) {
-                    vs_len += sprintf(vs_buf + vs_len, "    vTexClamp%s%d = aTexClamp%s%d;\n", j == 0 ? "S" : "T", i, j == 0 ? "S" : "T", i);
-                }
-            }
-        }
-    }
-    if (cc.opt_fog) {
-        append_line(vs_buf, &vs_len, "    vFog = vec4(uFogRgb.rgb, fogGpu * uFogSel.x + uFogP.w * uFogSel.y + aFog.a * uFogSel.z);");
-    }
-    if (cc.opt_grayscale) {
-        append_line(vs_buf, &vs_len, "    vGrayscaleColor = aGrayscaleColor;");
-    }
-    for (int i = 0; i < cc.num_inputs; i++) {
-        /* input kinds (gfx_rendering_api retained_build): 1 prim, 2 env, 3 prim
-         * alpha as rgb, 4 env alpha as rgb, 5 prim lod fraction rgb, 6 prim lod
-         * fraction alpha; the shade slot takes the lighting */
-        vs_len += sprintf(vs_buf + vs_len, "    { vec%d v = aInput%d; int k = uInputKind[%d];\n", iw, i + 1, i);
-        if (cc.opt_alpha) {
-            append_line(vs_buf, &vs_len, "      if (k == 1) v = uPrim; else if (k == 2) v = uEnv;");
-            append_line(vs_buf, &vs_len, "      else if (k == 3) v.rgb = vec3(uPrim.a); else if (k == 4) v.rgb = vec3(uEnv.a);");
-            append_line(vs_buf, &vs_len, "      else if (k == 5) v.rgb = vec3(uLod); else if (k == 6) v.a = uLod;");
-        } else {
-            append_line(vs_buf, &vs_len, "      if (k == 1) v = uPrim.rgb; else if (k == 2) v = uEnv.rgb;");
-            append_line(vs_buf, &vs_len, "      else if (k == 3) v = vec3(uPrim.a); else if (k == 4) v = vec3(uEnv.a);");
-            append_line(vs_buf, &vs_len, "      else if (k == 5) v = vec3(uLod);");
-        }
-        vs_len += sprintf(vs_buf + vs_len, "      if (uShadeSlot == %d) v.rgb = lit;\n      vInput%d = v; }\n", i, i + 1);
-    }
-    if (cc.opt_ge_farclip || cc.opt_ge_pixfog) {
-        append_line(vs_buf, &vs_len, "    vGeZw = clip.zw;");
-    }
-    if (cc.opt_ge_pixfog) {
-        append_line(vs_buf, &vs_len, "    vGeFogP = uFogP.xy * 255.0;"); /* the frame's registers, not the captured pair */
-    }
-    append_line(vs_buf, &vs_len, "    gl_Position = clip;");
-    if (!GLAD_GL_ARB_depth_clamp) {
-        append_line(vs_buf, &vs_len, "    gl_Position.z *= 0.3f;");
-    }
-    append_line(vs_buf, &vs_len, "}");
-    vs_buf[vs_len] = '\0';
+    std::string vs_src;
+    const struct CcGlslTarget glsl_target = gl_glsl_target();
+    gfx_cc_glsl_retained_vs(&cc, &glsl_target, vs_src);
+    const char* vs_buf = vs_src.c_str();
+    const size_t vs_len = vs_src.size();
 
     const GLchar* src = vs_buf;
     const GLint len = (GLint)vs_len;
@@ -2231,7 +1876,7 @@ static GlRetainedProgram* gl_ret_program_get(struct ShaderProgram* prg) {
     if (!success) {
         GLint max_length = 1024;
         char error_log[1024];
-        glGetShaderInfoLog(vertex_shader, max_length, &max_length, &error_log[0]);
+        glGetShaderInfoLog(vertex_shader, (GLsizei)sizeof(error_log), &max_length, &error_log[0]);   /* the buffer's size, not the log's */
         sysLogPrintf(LOG_ERROR, "Failed to compile this retained vertex shader (ID %llx, %x):\n%s\n%s", prg->shader_id0, prg->shader_id1, vs_buf, error_log);
         glDeleteShader(vertex_shader);
         GlRetainedProgram& bad = gl_ret_programs[prg];
@@ -2314,6 +1959,7 @@ static GlRetainedProgram* gl_ret_program_get(struct ShaderProgram* prg) {
     rp.noise_scale_location = glGetUniformLocation(program, "noise_scale");
     rp.three_point_filter_locations[0] = glGetUniformLocation(program, "three_point_filter0");
     rp.three_point_filter_locations[1] = glGetUniformLocation(program, "three_point_filter1");
+    rp.xlu_cut_location = glGetUniformLocation(program, "xlu_cut");
     /* back to the interpreter's program: the caller expects it current */
     if (gl_current_prg != nullptr) {
         glUseProgram(gl_current_prg->opengl_program_id);
@@ -2322,23 +1968,7 @@ static GlRetainedProgram* gl_ret_program_get(struct ShaderProgram* prg) {
 }
 
 static int gfx_opengl_retained_create(uint32_t vertex_count) {
-    if (vertex_count == 0) {
-        return -1;
-    }
-    int id = -1;
-    for (size_t i = 0; i < gl_ret_buffers.size(); i++) {
-        if (!gl_ret_buffers[i].used) { id = (int)i; break; }
-    }
-    if (id < 0) {
-        gl_ret_buffers.emplace_back();
-        id = (int)gl_ret_buffers.size() - 1;
-    }
-    GlRetainedBuffer& b = gl_ret_buffers[id];
-    b = GlRetainedBuffer();
-    b.used = true;
-    b.vertex_count = vertex_count;
-    b.staging.reserve((size_t)vertex_count * 24);
-    return id;
+    return gfx_retained_alloc(gl_ret_buffers, vertex_count);
 }
 
 static void gfx_opengl_retained_destroy(int buffer) {
@@ -2389,16 +2019,8 @@ static int gfx_opengl_retained_build(int buffer, uint32_t first_vertex, struct S
         stride + 4 > GL_RET_MAX_STREAM_FLOATS) {
         return -1;
     }
-    int id = -1;
-    for (size_t i = 0; i < gl_ret_descs.size(); i++) {
-        if (!gl_ret_descs[i].used) { id = (int)i; break; }
-    }
-    if (id < 0) {
-        gl_ret_descs.emplace_back();
-        id = (int)gl_ret_descs.size() - 1;
-    }
+    const int id = gfx_retained_desc_alloc(gl_ret_descs);
     GlRetainedDesc& d = gl_ret_descs[id];
-    d = GlRetainedDesc();
     d.used = true;
     d.buffer = buffer;
     d.byte_offset = b.staging.size() * sizeof(float);
@@ -2408,25 +2030,7 @@ static int gfx_opengl_retained_build(int buffer, uint32_t first_vertex, struct S
     d.prg = prg;
     memcpy(d.input_kind, input_kind, sizeof(d.input_kind));
     d.shade_slot = (int8_t)shade_slot;
-    b.staging.reserve(b.staging.size() + nverts * d.stride_floats);
-    for (size_t v = 0; v < nverts; v++) {
-        const float* src = buf_vbo + v * stride;
-        int slot = (int)model_pos[v * 4 + 3];
-        if (slot < 0) slot = 0; else if (slot > GL_RET_MAX_SLOTS - 1) slot = GL_RET_MAX_SLOTS - 1;
-        b.staging.push_back(model_pos[v * 4 + 0]);
-        b.staging.push_back(model_pos[v * 4 + 1]);
-        b.staging.push_back(model_pos[v * 4 + 2]);
-        b.staging.push_back((float)slot);
-        if (model_nrm != nullptr) {
-            b.staging.push_back(model_nrm[v * 3 + 0]);
-            b.staging.push_back(model_nrm[v * 3 + 1]);
-            b.staging.push_back(model_nrm[v * 3 + 2]);
-        } else {
-            b.staging.push_back(0.0f); b.staging.push_back(0.0f); b.staging.push_back(0.0f);
-        }
-        b.staging.push_back(0.0f);
-        b.staging.insert(b.staging.end(), src + 4, src + stride);
-    }
+    gfx_retained_pack(b.staging, buf_vbo, stride, nverts, model_pos, model_nrm, GL_RET_MAX_SLOTS);
     return id;
 }
 
@@ -2458,11 +2062,9 @@ static void gl_ret_draw(int desc, const uint16_t* idx, uint32_t nidx, const floa
         return;
     }
     if (gl_ret_cull_mode < 0) {
-        const char* e = getenv("GE_ROCGL_CULL");
-        gl_ret_cull_mode = e ? atoi(e) : 2; /* front = COUNTER-clockwise: with CW every
-                                             * room wall was culled */
+        gl_ret_cull_mode = gfx_retained_cull_knob();
         const char* v = getenv("GE_ROCGL_VAO");
-        gl_ret_vaos = (glGenVertexArrays != NULL && glBindVertexArray != NULL) && !(v && v[0] == '0');
+        gl_ret_vaos = (glad_glGenVertexArrays != NULL && glad_glBindVertexArray != NULL) && !(v && v[0] == '0');
     }
     if (!b.uploaded) {
         glGenBuffers(1, &b.vbo);
@@ -2607,6 +2209,11 @@ static void gl_ret_draw(int desc, const uint16_t* idx, uint32_t nidx, const floa
             glUniform1i(rp->three_point_filter_locations[t], current_textures_linear_filter[t]);
         }
     }
+    if (rp->xlu_cut_location >= 0 && (rp->c_cut[0] != gl_xlu_cut[0] || rp->c_cut[1] != gl_xlu_cut[1])) {
+        rp->c_cut[0] = gl_xlu_cut[0];
+        rp->c_cut[1] = gl_xlu_cut[1];
+        glUniform2f(rp->xlu_cut_location, gl_xlu_cut[0], gl_xlu_cut[1]);
+    }
     rp->c_valid = true;
     /* Backface cull on the GPU: front = COUNTER-clockwise in GL's y-up window
      * space, verified against a cull-off reference. The clockwise reading of
@@ -2662,6 +2269,70 @@ static void gfx_opengl_retained_draw_indexed(int desc, const uint16_t* idx, uint
         return;
     }
     gl_ret_draw(desc, idx, n - (n % 3u), mvp, fixup, fogp, fogsel, fog_rgb, cull_mode, lights, prim_env, decal);
+}
+
+/* GE_XLU_CORE_AB (gfx_dxlu.inl, diagnostic): the colour of the bound
+ * framebuffer's viewport rectangle - 0 = keep a copy, 1 = put the copy back,
+ * 2 = write it to `path` as a binary PPM. Raw glad_ calls on purpose: the state
+ * shadow must not learn of bindings this puts back itself. */
+extern "C" void gfx_opengl_dbg_xluab(int op, const char* path) {
+    static GLuint fbo = 0, tex = 0;
+    static GLint vp[4] = { 0, 0, 0, 0 };
+    GLint cur_draw = 0, cur_read = 0;
+    glad_glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &cur_draw);
+    glad_glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &cur_read);
+    const GLboolean scissor = glad_glIsEnabled(GL_SCISSOR_TEST);
+    if (op == 0) {
+        GLint v[4];
+        glad_glGetIntegerv(GL_VIEWPORT, v);
+        if (fbo == 0 || v[2] != vp[2] || v[3] != vp[3]) {
+            GLint cur_tex = 0, cur_unit = 0;
+            glad_glGetIntegerv(GL_ACTIVE_TEXTURE, &cur_unit);
+            glad_glGetIntegerv(GL_TEXTURE_BINDING_2D, &cur_tex);
+            if (tex == 0) glad_glGenTextures(1, &tex);
+            if (fbo == 0) glad_glGenFramebuffers(1, &fbo);
+            glad_glBindTexture(GL_TEXTURE_2D, tex);
+            glad_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, v[2], v[3], 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glad_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glad_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glad_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+            glad_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glad_glBindTexture(GL_TEXTURE_2D, (GLuint)cur_tex);
+        }
+        memcpy(vp, v, sizeof(vp));
+    }
+    if (fbo == 0 || vp[2] <= 0 || vp[3] <= 0) {
+        return;
+    }
+    if (scissor) glad_glDisable(GL_SCISSOR_TEST);
+    if (op == 0) {
+        glad_glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)cur_draw);
+        glad_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glad_glBlitFramebuffer(vp[0], vp[1], vp[0] + vp[2], vp[1] + vp[3], 0, 0, vp[2], vp[3], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    } else if (op == 1) {
+        glad_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glad_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)cur_draw);
+        glad_glBlitFramebuffer(0, 0, vp[2], vp[3], vp[0], vp[1], vp[0] + vp[2], vp[1] + vp[3], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    } else if (op == 2 && path != NULL) {
+        std::vector<uint8_t> px((size_t)vp[2] * (size_t)vp[3] * 3u);
+        GLint pack = 4;
+        glad_glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+        glad_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glad_glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)cur_draw);
+        glad_glReadPixels(vp[0], vp[1], vp[2], vp[3], GL_RGB, GL_UNSIGNED_BYTE, px.data());
+        glad_glPixelStorei(GL_PACK_ALIGNMENT, pack);
+        FILE* f = fopen(path, "wb");
+        if (f != NULL) {
+            fprintf(f, "P6\n%d %d\n255\n", (int)vp[2], (int)vp[3]);
+            for (GLint y = vp[3] - 1; y >= 0; y--) {
+                fwrite(px.data() + (size_t)y * (size_t)vp[2] * 3u, 1, (size_t)vp[2] * 3u, f);
+            }
+            fclose(f);
+        }
+    }
+    glad_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)cur_draw);
+    glad_glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)cur_read);
+    if (scissor) glad_glEnable(GL_SCISSOR_TEST);
 }
 
 /* GE_GFX_STATS-style readout for the port's own stats line (gfx_pc.cpp) */
@@ -2755,7 +2426,7 @@ static GLuint vi_compile(const char* vs, const char* fs) {
 static bool vi_init(void) {
     if (vi_prog[0] != 0) return true;
     if (vi_failed) return false;
-    if (glTexImage2DMultisample == NULL || glGenVertexArrays == NULL) {
+    if (glad_glTexImage2DMultisample == NULL || glad_glGenVertexArrays == NULL) {
         sysLogPrintf(LOG_WARNING, "N64 AA: multisample textures / VAOs unavailable on this GL - plain MSAA resolve instead");
         vi_failed = true;
         return false;
@@ -2769,38 +2440,12 @@ static bool vi_init(void) {
     std::string fs1 = std::string(hdr) +
         "uniform sampler2DMS uSrc;\n"
         "uniform int uSamples;\n"
-        "out vec4 outColor;\n"
-        "void main() {\n"
-        "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
-        "    vec3 c0 = texelFetch(uSrc, p, 0).rgb;\n"
-        "    vec3 sum = c0;\n"
-        "    int same = 1;\n"
-        "    for (int i = 1; i < uSamples; i++) {\n"
-        "        vec3 c = texelFetch(uSrc, p, i).rgb;\n"
-        "        sum += c;\n"
-        "        if (all(lessThan(abs(c - c0), vec3(1.5 / 255.0)))) same++;\n"
-        "    }\n"
-        "    float cov = float(max(same, uSamples - same)) / float(uSamples);\n"
-        "    outColor = vec4(sum / float(uSamples), cov);\n"
-        "}\n";
+        "out vec4 outColor;\n" + gfx_cc_glsl_vi_body(0);
     std::string fs2 = std::string(hdr) +
         "uniform sampler2D uTex;\n"
         "uniform ivec2 uSize;\n"
         "uniform float uStrength;\n"
-        "out vec4 outColor;\n"
-        "void main() {\n"
-        "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
-        "    vec4 c = texelFetch(uTex, p, 0);\n"
-        "    vec3 acc = vec3(0.0);\n"
-        "    for (int dy = -1; dy <= 1; dy++) {\n"
-        "        for (int dx = -1; dx <= 1; dx++) {\n"
-        "            ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), uSize - ivec2(1));\n"
-        "            acc += texelFetch(uTex, q, 0).rgb;\n"
-        "        }\n"
-        "    }\n"
-        "    float w = clamp((1.0 - c.a) * uStrength, 0.0, 1.0);\n"
-        "    outColor = vec4(mix(c.rgb, acc / 9.0, w), 1.0);\n"
-        "}\n";
+        "out vec4 outColor;\n" + gfx_cc_glsl_vi_body(1);
     /* LINE MODE (the cheat): replaces pass 2 with Rare's G_RM_VISCVG blend,
      * white times the pixel's coverage, so covered pixels are white and edges
      * dark. Pass 1's coverage (0.5..1) is stretched back to 0..1, scaled by
@@ -2808,12 +2453,7 @@ static bool vi_init(void) {
     std::string fs3 = std::string(hdr) +
         "uniform sampler2D uTex;\n"
         "uniform float uGain;\n"
-        "out vec4 outColor;\n"
-        "void main() {\n"
-        "    float cov = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).a;\n"
-        "    float v = clamp(1.0 - (1.0 - cov) * 2.0 * uGain, 0.0, 1.0);\n"
-        "    outColor = vec4(v, v, v, 1.0);\n"
-        "}\n";
+        "out vec4 outColor;\n" + gfx_cc_glsl_vi_body(2);
     /* COMPOSITE: encodes the image as an NTSC composite signal at the N64's
  * pixel scale (uScale = N64 pixels per source pixel) and decodes it again.
  * The colour carrier's phase flips every line and frame, as on real NTSC,
@@ -2824,34 +2464,7 @@ static bool vi_init(void) {
         "uniform float uScale;\n"
         "uniform float uFreq;\n"
         "uniform float uFrame;\n"
-        "out vec4 outColor;\n"
-        "const float PI = 3.14159265;\n"
-        "vec3 toYiq(vec3 c) { return vec3(dot(c, vec3(0.299, 0.587, 0.114)), dot(c, vec3(0.596, -0.274, -0.322)), dot(c, vec3(0.211, -0.523, 0.312))); }\n"
-        "vec3 toRgb(vec3 y) { return vec3(y.x + 0.956 * y.y + 0.621 * y.z, y.x - 0.272 * y.y - 0.647 * y.z, y.x - 1.106 * y.y + 1.703 * y.z); }\n"
-        "void main() {\n"
-        "    vec2 p = gl_FragCoord.xy;\n"
-        "    float line = floor(p.y * uScale);\n"
-        "    float x0 = p.x * uScale;\n"
-        "    float half_period = 0.5 / uFreq;\n"
-        "    float ys = 0.0, yw = 0.0, is = 0.0, iw = 0.0, qs = 0.0, qw = 0.0;\n"
-        "    for (int k = -16; k <= 16; k++) {\n"
-        "        float dx = float(k) * 0.25;\n"
-        "        float xs = x0 + dx;\n"
-        "        vec3 yiq = toYiq(texture(uTex, vec2(xs / uScale, p.y) / uSizeF).rgb);\n"
-        "        float ph = 2.0 * PI * uFreq * xs + PI * (line + uFrame);\n"
-        "        float s = yiq.x + yiq.y * cos(ph) + yiq.z * sin(ph);\n"
-        "        float wl = (abs(dx) <= half_period) ? 1.0 : 0.0;\n"
-        "        float wi = exp(-dx * dx / 2.0);\n"
-        "        float wq = exp(-dx * dx / 4.5);\n"
-        "        ys += s * wl; yw += wl;\n"
-        "        is += s * cos(ph) * wi; iw += wi;\n"
-        "        qs += s * sin(ph) * wq; qw += wq;\n"
-        "    }\n"
-        /* chroma x 0.95 (2.0 -> 1.9): saturation down 5% */
-        "    vec3 o = vec3(ys / yw, 1.9 * is / iw, 1.9 * qs / qw);\n"
-        /* x 0.95: brightness down 5% */
-        "    outColor = vec4(clamp(toRgb(o) * 0.95, 0.0, 1.0), 1.0);\n"
-        "}\n";
+        "out vec4 outColor;\n" + gfx_cc_glsl_vi_body(3);
     vi_prog[0] = vi_compile(vs.c_str(), fs1.c_str());
     vi_prog[1] = vi_prog[0] ? vi_compile(vs.c_str(), fs2.c_str()) : 0;
     vi_prog[2] = vi_prog[1] ? vi_compile(vs.c_str(), fs3.c_str()) : 0;
@@ -2887,7 +2500,7 @@ static bool vi_init(void) {
     if (loc < 0) loc = 0;
     glEnableVertexAttribArray(loc);
     glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, 0, (void*)0);
-    glBindVertexArray((gl_core_profile || gl_es) ? opengl_vao : 0);
+    gl_bind_draw_vao();
     glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
     glGenTextures(3, vi_tex);
     glGenFramebuffers(3, vi_fbo);
@@ -2909,16 +2522,6 @@ static void vi_size(uint32_t w, uint32_t h) {
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     vi_w = w; vi_h = h;
-}
-
-static float vi_strength(void) {
-    static float s = -1.0f;
-    if (s < 0.0f) {
-        const char* e = getenv("GE_N64AA_STRENGTH"); /* 1.0 = the VI's full blend by missing coverage */
-        s = e ? (float)atof(e) : 1.0f;
-        if (s < 0.0f) s = 0.0f;
-    }
-    return s;
 }
 
 static void gfx_opengl_resolve_n64_aa(int fb_dst, int fb_src) {
@@ -3010,7 +2613,7 @@ static void gfx_opengl_resolve_n64_aa(int fb_dst, int fb_src) {
         glUseProgram(vi_prog[1]);
         glUniform1i(vi_u_src[1], 0);
         glUniform2i(vi_u_size, (GLint)src.width, (GLint)src.height);
-        glUniform1f(vi_u_strength, gfx_vi_blend ? vi_strength() : 0.0f);
+        glUniform1f(vi_u_strength, gfx_vi_blend ? gfx_vi_strength() : 0.0f);
     }
     glDrawArrays(GL_TRIANGLES, 0, 3);
     /* pass 3 (optional): the NTSC composite signal (fs4 in vi_init) */
@@ -3057,7 +2660,7 @@ static void gfx_opengl_resolve_n64_aa(int fb_dst, int fb_src) {
     }
     /* back to the interpreter's world */
     glBindFramebuffer(GL_FRAMEBUFFER, current_framebuffer < (int)framebuffers.size() ? framebuffers[current_framebuffer].fbo : 0);
-    glBindVertexArray((gl_core_profile || gl_es) ? opengl_vao : 0);
+    gl_bind_draw_vao();
     glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);
     glBindTexture(GL_TEXTURE_2D, current_texture_ids[0]);
     glActiveTexture(GL_TEXTURE0 + last_selected_tile);
@@ -3118,5 +2721,10 @@ struct GfxRenderingAPI gfx_opengl_api = {
     gfx_opengl_retained_draw,
     gfx_opengl_retained_matrices,
     gfx_opengl_retained_draw_indexed,
-    gfx_opengl_resolve_n64_aa
+    gfx_opengl_resolve_n64_aa,
+    gfx_opengl_present_rect,
+    gfx_opengl_set_decal_params,
+    gfx_opengl_set_xlu_pass,
+    gfx_opengl_poll_gl_error,
+    gfx_opengl_retained_stats
 };

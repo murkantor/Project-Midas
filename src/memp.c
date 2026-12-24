@@ -2,6 +2,7 @@
 #include <deb.h>
 #include "memp.h"
 #include "game/language.h"
+#include "port_game.h"
 
 /**
  * EU .data, offset from start of data_seg : 0x3640
@@ -276,13 +277,11 @@ u32 mempAllocPackedBytesInBank(u32 sizeandbank) {
 }
 
 void mempResetBank(u8 bank) {
-#ifndef TARGET_N64
     { /* the frontend's crosshair copy lives here; crosshair_color must forget it */
-        extern void portTexCrosshairForget(const void *lo, const void *hi);
 
         portTexCrosshairForget(g_mempPools[bank].start, g_mempPools[bank].end);
+        portWidenReleaseRange(g_mempPools[bank].start, g_mempPools[bank].end);
     }
-#endif
     g_mempPools[bank].prevpos = 0;
     g_mempPools[bank].pos = g_mempPools[bank].start;
 }

@@ -2,9 +2,12 @@
 #include "file.h"
 #include "file2.h"
 #include "front.h"
-#ifndef TARGET_N64
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bondview.h"
+#include "lv.h"
+#include "player.h"
+#include "port_game.h"
 #include <stdio.h> /* stderr - mission-end diagnostics */
-#endif
 
 f32 get_007_reaction_speed(void)
 {
@@ -38,7 +41,6 @@ f32 get_007_accuracy_mod(void)
     return 1.f;
 }
 
-#ifndef TARGET_N64
 /**
  * Mission-end diagnostics, for tracking down a completed mission that fails to
  * unlock the next one (e.g. Aztec). Each mission end writes two lines to the
@@ -54,42 +56,64 @@ f32 get_007_accuracy_mod(void)
 void portMissionEndLog(s32 stage, s32 allcomplete)
 {
     fprintf(stderr, "ge: mission end: levelid=%d all_objectives_complete=%d\n", stage, allcomplete);
+    {   /* and each objective's verdict - which one let a mission pass or fail */
+        extern s32 get_status_of_objective(s32 objectiveNum);
+        s32 i;
+
+        for (i = 0; i < objectiveGetCount(); i++)
+        {
+            fprintf(stderr, "ge: mission end: objective %d difficulty=%d status=%d (selected difficulty %d)\n",
+                    i, get_difficulty_for_objective(i), get_status_of_objective(i), lvlGetSelectedDifficulty());
+        }
+    }
 }
-#endif
 
 void end_of_mission_briefing(void)
 {
     s16 var1;
 
-#ifndef TARGET_N64
     fprintf(stderr, "ge: debrief: briefingpage=%d stage=%d difficulty=%d cheats_active=%d folder=%d time=%ds\n",
             briefingpage,
             (briefingpage >= 0) ? (s32) mission_folder_setup_entries[briefingpage].mission_num : -1,
             selected_difficulty, g_AppendCheatSinglePlayer, selected_folder_num, getMissiontimer() / 0x3c);
-#endif
+    {   /* LICENSE TO KILL / DLTK: 007 with the preset sliders keeps its own tick
+         * and best time (front.c portDifficultyPreset, port_save.c); solo, and
+         * not with cheats on, as the vanilla write below */
+
+        if ((-1 < briefingpage) && portDifficultyPreset() && g_AppendCheatSinglePlayer == FALSE && !portCoopActive())
+        {
+            portPresetRecord(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num,
+                             portDifficultyPreset(), getMissiontimer());
+        }
+    }
     if ((-1 < briefingpage) && selected_difficulty != DIFFICULTY_007 && g_AppendCheatSinglePlayer == FALSE)
     {
         var1 = solo_target_time_array[mission_folder_setup_entries[briefingpage].mission_num][selected_difficulty];
         fileUnlockStageInFolderAtDifficulty(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num, selected_difficulty, getMissiontimer() / 0x3c);
-#ifndef TARGET_N64
+        {   /* the run's hundredths, kept beside its best time (port_save.c) */
+            portSaveCentisRecord(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num,
+                                 selected_difficulty, getMissiontimer());
+        }
+        {   /* CO-OP: a tick per player on the difficulty select (port_save.c) */
+            if (portCoopActive()
+                && fileIsStageUnlockedAtDifficulty(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num, selected_difficulty) == 3)
+            {
+                portCoopTicksRecord(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num, selected_difficulty, get_selected_num_players());
+            }
+        }
         fprintf(stderr, "ge: debrief: stage %d @ difficulty %d status=%d; aztec agent=%d secret=%d 00=%d (0 locked 1 unlocked 3 completed)\n",
                 mission_folder_setup_entries[briefingpage].mission_num, selected_difficulty,
                 fileIsStageUnlockedAtDifficulty(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num, selected_difficulty),
                 fileIsStageUnlockedAtDifficulty(selected_folder_num, SP_LEVEL_AZTEC, DIFFICULTY_AGENT),
                 fileIsStageUnlockedAtDifficulty(selected_folder_num, SP_LEVEL_AZTEC, DIFFICULTY_SECRET),
                 fileIsStageUnlockedAtDifficulty(selected_folder_num, SP_LEVEL_AZTEC, DIFFICULTY_00));
-#endif
         if ((getMissiontimer() / GAME_TICKRATE) <= var1)
         {
-#ifndef TARGET_N64
             /* the save's own bit: under Unlock All fileGetIsCheatUnlocked reports
              * every cheat owned, so a target time beaten would never be saved */
             extern bool portFileGetIsCheatUnlockedRaw(save_data *save, s32 cheat);
 
             if (!portFileGetIsCheatUnlockedRaw(fileGetSaveForFoldernum(selected_folder_num), mission_folder_setup_entries[briefingpage].mission_num))
-#else
-            if (!fileGetIsCheatUnlocked(fileGetSaveForFoldernum(selected_folder_num), mission_folder_setup_entries[briefingpage].mission_num))
-#endif
             {
                 fileSaveFolderUnlockCheat(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num);
                 g_NewCheatUnlocked = TRUE;
@@ -151,9 +175,6 @@ void set_solo_and_ptr_briefing(LEVELID stage)
 {
     gamemode = GAMEMODE_SOLO;
     selected_stage = stage;
-#ifdef TARGET_N64
-    briefingpage = pull_and_display_text_for_folder_a0(stage);
-#else
     /* PORT: the original lookup matched .mission_num against a LEVELID, so it
      * never matched and later crashed loading a NULL briefing filename; match
      * by stage_id instead. */
@@ -171,7 +192,6 @@ void set_solo_and_ptr_briefing(LEVELID stage)
             }
         }
     }
-#endif
 }
 
 void sub_GAME_7F01D61C(struct save_data *savefile)

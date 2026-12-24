@@ -20,9 +20,11 @@
  * portStanPack's output (pointer words compared as offsets).
  */
 #include <stdio.h>
+#include "port_util.h"
 #include <string.h>
 #include <ultra64.h>
 #include "bondtypes.h"
+#include "port_hostptr.h"
 
 /* port_console.c: same output as the fprintf(stderr, ...) this replaced,
  * plus a silent copy in the tilde console ring (spec section 7). */
@@ -31,15 +33,11 @@ extern void portConLogf(const char *fmt, ...);
 extern u8 list_of_tilesizes[];                                  /* stan.c: bytes per pointCount */
 extern struct StanPrefixRecord *portStanPackForProbe(struct StanPrefixRecord *file); /* stan.c */
 
-static u32 be32(const u8 *p)
-{
-    return ((u32) p[0] << 24) | ((u32) p[1] << 16) | ((u32) p[2] << 8) | (u32) p[3];
-}
-
 static void put32(u8 *p, u32 v)
 {
     memcpy(p, &v, 4);
 }
+
 
 static void swap16(u8 *p)
 {
@@ -65,8 +63,17 @@ s32 romfileStanConvert(u8 *data, u32 size, const char *name, const u8 *compiled)
         portConLogf("ge: romdata: stan %s: %u bytes is no stan file\n", name, size);
         return 0;
     }
-    first = be32(data + 4);
-    for (nrooms = 0; 8 + nrooms * 4 < size && be32(data + 8 + nrooms * 4) != 0; nrooms++) {
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    /* the tile pointers below are stored as 32-bit words: on 64-bit the
+     * buffer must be inside the pinned window (port_hostptr.h) or they would
+     * truncate; a 32-bit pointer always fits */
+    if (!PORT_IS_HOST_ADDR32(data) || !PORT_IS_HOST_ADDR32(data + size)) {
+        portConLogf("ge: romdata: stan %s: buffer %p is outside the 32-bit window - pointers would truncate\n", name, (void *) data);
+        return 0;
+    }
+#endif
+    first = portBe32(data + 4);
+    for (nrooms = 0; 8 + nrooms * 4 < size && portBe32(data + 8 + nrooms * 4) != 0; nrooms++) {
     }
     if (first != 8 + (nrooms + 1) * 4 || first >= size) {
         portConLogf("ge: romdata: stan %s: first tile at 0x%X but the room table ends at 0x%X (%u rooms) - not a stan?\n",
@@ -76,7 +83,7 @@ s32 romfileStanConvert(u8 *data, u32 size, const char *name, const u8 *compiled)
     put32(data, 0);
     put32(data + 4, (u32) (uintptr_t) (data + first));
     for (i = 0; i < nrooms; i++) {
-        u32 off = be32(data + 8 + i * 4);
+        u32 off = portBe32(data + 8 + i * 4);
         if (off < first || off >= size) {
             portConLogf("ge: romdata: stan %s: room %u tile offset 0x%X outside the tiles (0x%X..0x%X)\n", name, i, off, first, size);
             return 0;
@@ -87,7 +94,7 @@ s32 romfileStanConvert(u8 *data, u32 size, const char *name, const u8 *compiled)
 
     o = first;
     while (o + 8 <= size) {
-        u32 w0 = be32(data + o);
+        u32 w0 = portBe32(data + o);
         u32 count, tsize, p;
         if (w0 == 0) {
             break; /* the tile walk's end sentinel (stanBuildRoomData: while (*(u32 *)tile)) */
@@ -151,3 +158,41 @@ s32 romfileStanConvert(u8 *data, u32 size, const char *name, const u8 *compiled)
     }
     return 1;
 }
+
+/* ==== 64-bit: host-layout prefix ======================================= */
+
+#include "port_widen.h"
+#if PORT_WIDEN
+/* stan.c reads the file header as struct StanPrefixRecord { s32; StandTile
+ * *ptr_firstroom; } followed by room pointers, which on 64-bit puts
+ * ptr_firstroom at offset 8 and makes the slots 8 bytes, so the 4-byte-slot
+ * header converted above cannot be overlaid. Hand bg.c a pinned host-layout
+ * prefix instead (the tiles themselves have no pointers and stay in the
+ * image); keyed by the image so a reload reuses it. */
+void *romfileStanHostPrefix(void *image)
+{
+    u8 *data = (u8 *) image;
+    u32 nrooms, i, w;
+    uintptr_t *host;
+    static s32 announced;
+
+    for (nrooms = 0;; nrooms++) {
+        memcpy(&w, data + 8 + nrooms * 4, 4);
+        if (w == 0) {
+            break;
+        }
+    }
+    host = (uintptr_t *) portWidenAlloc(PORT_WIDEN_TAG_STAN, (u32) (uintptr_t) data,
+                                        (u32) ((2 + nrooms + 1) * sizeof(uintptr_t)), "stan prefix");
+    host[0] = 0; /* stanfile */
+    for (i = 0; i < nrooms + 2; i++) {
+        memcpy(&w, data + 4 + i * 4, 4);
+        host[1 + i] = (uintptr_t) w; /* ptr_firstroom, then the rooms and the NULL */
+    }
+    if (!announced) {
+        announced = 1;
+        portConLogf("ge: romdata: 64-bit: stan prefixes are rebuilt in host layout (first: %u rooms)\n", nrooms);
+    }
+    return host;
+}
+#endif

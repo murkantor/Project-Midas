@@ -1,4 +1,5 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <bondconstants.h>
 #include <bondtypes.h>
 #include "objective_status.h"
@@ -7,6 +8,14 @@
 #include "PR/os.h"
 #include "str.h"
 #include "bondview.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bondinv.h"
+#include "chraction.h"
+#include "debugmenu_handler.h"
+#include "loadobjectmodel.h"
+#include "lv.h"
+#include "propobj.h"
+#include "port_game.h"
 
 //Public variables - move to header
 // bss
@@ -153,9 +162,6 @@ s32 get_difficulty_for_objective(s32 objectiveIndex)
 
 
 //horrible hack to get ai matching, but it does correctly refrence this func with 2 params
-#ifdef TARGET_N64
-#pragma weak    objectiveGetStatus_WEAK = get_status_of_objective
-#else
 /* PE/COFF weak aliases don't resolve like ELF's, so use a plain wrapper
  * (the alias was only a matching hack to absorb the AI's extra argument). */
 OBJECTIVESTATUS get_status_of_objective(s32 objectiveNum);
@@ -164,7 +170,6 @@ s32 objectiveGetStatus_WEAK(s32 objectiveNum, s32 unused)
     (void) unused;
     return get_status_of_objective(objectiveNum);
 }
-#endif
 
 /*
  * Return Status of objective.
@@ -172,6 +177,35 @@ s32 objectiveGetStatus_WEAK(s32 objectiveNum, s32 unused)
  * "OBJECTIVESTATUS *objectiveStatuses". 
  * https://decomp.me/scratch/MF31e
  */
+/* CO-OP REPORT (docs/port/coop.md): the mission report is drawn on the title
+ * stage, and get_status_of_objective walks the finished stage's setup through
+ * objective_ptrs - memory the title stage has already reused. Solo gets away
+ * with it because its title load happens to leave those bytes alone; Co-Op's
+ * allocations differ (more players, bigger display list pools) and the report
+ * read garbage: "FAILED" for a mission the debrief had just saved as done.
+ * So the verdicts are taken as the stage unloads (boss.c) and the report
+ * reads those. Solo is left reading as it always has. */
+static OBJECTIVESTATUS s_PortEndStatus[OBJECTIVES_MAX];
+static s32 s_PortEndValid;
+extern s32 bossGetStageNum(void);    /* boss.c */
+
+void portObjectiveSnapshot(void)
+{
+    s32 i;
+
+    for (i = 0; i < OBJECTIVES_MAX; i++)
+    {
+        s_PortEndStatus[i] = get_status_of_objective(i);
+    }
+    s_PortEndValid = 1;
+}
+
+/** objective.c, as a stage's objectives are reset */
+void portObjectiveSnapshotForget(void)
+{
+    s_PortEndValid = 0;
+}
+
 OBJECTIVESTATUS get_status_of_objective(s32 objectiveNum) //#MATCH
 {
     MissionObjectiveRecord *objective;
@@ -359,7 +393,7 @@ void display_objective_status_text_on_status_change(void)
 {
     s32 i;
     s32 availableindex = 0;
-    char buffer[50] = "";
+    char buffer[100] = "";
     enum OBJECTIVESTATUS status;
 
 #ifdef BUGFIX_R1
@@ -369,6 +403,9 @@ void display_objective_status_text_on_status_change(void)
     for (i = 0; i <= objective_count; i++) {
         status = get_status_of_objective(i);
         if (objectiveStatuses[i] != status) {
+            {   /* the status change this machine announces (Co-Op logs: host vs client) */
+                printf("ge: objective %d status %d -> %d\n", i, (int) objectiveStatuses[i], (int) status);
+            }
             objectiveStatuses[i] = status;
             if (get_difficulty_for_objective(i) <= lvlGetSelectedDifficulty()) {
                 if (j_text_trigger != 0)

@@ -89,9 +89,7 @@ void musicTrack2FadeIn(f32 fadeTime, u16 volume);
 
 void musicTrack3Play(s32 track);
 void musicTrack3Stop(void);
-#ifndef TARGET_N64
 void portMusicKillAll(void); /* PC: hard-stop + drain all 3 players (music.c) */
-#endif
 u16 musicTrack3GetVolume(void);
 void musicTrack3ApplySeqpVol(u16 volume);
 void musicTrack3SaveCurrentVolumeAsTrackDefault(void);

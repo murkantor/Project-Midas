@@ -1,10 +1,14 @@
 #include <ultra64.h>
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "model.h"
+#include <stdlib.h> /* getenv - GE_CHRTABDBG */
 #include "initactorpropstuff.h"
 #include "initanitable.h"
 #include "chr.h"
 #include "gun.h"
 #include "math.h"
 #include "math_floor.h"
+#include "port_game.h"
 
 
 /**
@@ -31,6 +35,56 @@ void reset_counter_rand_body_head(void)
     while (random_female_heads[num_female_heads] >= 0)
     {
         num_female_heads++;
+    }
+
+    /* Does this cart's head list actually point at heads? If not, derive a
+     * pool from the records - docs/port/mod-table-indexes.md. */
+    portHeadPoolBuild();
+    portBodyPoolBuild();   /* list_of_bodies, the same check */
+
+    /* GE_CHRTABDBG=1: one-shot census of the character table and the head
+     * pools AS SERVED FROM THIS CART. A mod that rewrote the head picker
+     * leaves these pools pointing at whatever the stock ids now hold, which
+     * is how whole characters end up bolted on as heads - see
+     * docs/port/mod-code-divergence.md. */
+    {
+        static s32 done = 0;
+        const char *e = getenv("GE_CHRTABDBG");
+
+        if (e != NULL && done == 0)
+        {
+            s32 i;
+
+            done = 1;
+            portConLogf("ge: chrtab: %u bodies, %u male heads, %u female heads in the served pools\n",
+                        num_bodies, num_male_heads, num_female_heads);
+
+            for (i = 0; i < 3; i++)
+            {
+                const s32 *pool = (i == 0) ? list_of_bodies
+                                : (i == 1) ? random_male_heads : random_female_heads;
+                const char *name = (i == 0) ? "bodies" : (i == 1) ? "maleheads" : "femaleheads";
+                s32 j;
+
+                for (j = 0; pool[j] >= 0 && j < 64; j++)
+                {
+                    s32 id = pool[j];
+
+                    portConLogf("ge: chrtab: %-11s [%2d] id %3d %-16s isMale %d hasHead %d\n",
+                                name, j, id,
+                                c_item_entries[id].filename ? c_item_entries[id].filename : "(null)",
+                                c_item_entries[id].isMale, c_item_entries[id].hasHead);
+                }
+            }
+
+            for (i = 0; c_item_entries[i].header != NULL; i++)
+            {
+                portConLogf("ge: chrtab: record %3d %-16s isMale %d hasHead %d scale %d\n",
+                            i, c_item_entries[i].filename ? c_item_entries[i].filename : "(null)",
+                            c_item_entries[i].isMale, c_item_entries[i].hasHead,
+                            (s32) c_item_entries[i].scale);
+            }
+        }
     }
 }
 
@@ -244,13 +298,11 @@ void initWeaponAnimGroups(void)
     initResolveAnimGroupTable(D_80030078);
     initResolveAnimGroupTable(D_80030660);
 
-#ifndef TARGET_N64
     /* PORT: on N64 groupA only got resolved by accident when group1 (which had
      * no terminator) overran into it; with the terminator added, resolve groupA
      * explicitly or MP crouch-firing a rifle crashes on a raw offset. PC only:
      * on N64 the overrun already based it, so a second call would double-add. */
     initResolveAnimGroupTable(crouched_rifle_firing_animation_groupA);
-#endif
 
     /* PORT: was stubbed to 0.01f on PC; now that animation data is addressed by
      * segment offset again (port/src/animdata.c), the retail computation works on both targets. */

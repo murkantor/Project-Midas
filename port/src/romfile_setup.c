@@ -36,10 +36,12 @@
  * correct; a modded ROM is expected to report DIFFERS.
  */
 #include <stdio.h>
+#include "port_util.h"
 #include <stdlib.h>
 #include <string.h>
 #include <ultra64.h>
 #include "bondtypes.h"
+#include "port_hostptr.h"
 #include "../generated/setup_kinds.h"
 
 /* port_console.c: prints to stderr like the fprintf it replaced, and also
@@ -50,11 +52,6 @@ extern s32 sizepropdef(PropDefHeaderRecord *pdef); /* loadobjectmodel.c: size in
 
 #define SETUP_HDR_WORDS 10 /* struct stagesetup: 10 offsets */
 enum { H_WP = 0, H_WG, H_INTRO, H_PD, H_PATHS, H_AI, H_PADS, H_BPADS, H_PN, H_BPN };
-
-static u32 be32(const u8 *p)
-{
-    return ((u32) p[0] << 24) | ((u32) p[1] << 16) | ((u32) p[2] << 8) | (u32) p[3];
-}
 
 static void kindApply(u8 *w, int kind)
 {
@@ -116,39 +113,36 @@ static void listConvert(struct conv *c, u32 off, const char *what)
     for (;;) {
         s32 v;
         if (!inb(c, o, 4, what)) return;
-        v = (s32) be32(c->d + o);
+        v = (s32) portBe32(c->d + o);
         kindApply(c->d + o, SETUP_KIND_K32);
         o += 4;
         if (v < 0) return;
     }
 }
 
-static void convertPads(struct conv *c)
+/* a pad list: `size`-byte big-endian records of 32-bit words up to the one
+ * whose plink (+36) is 0; `count` gets the records before that terminator */
+static void convertPadList(struct conv *c, u32 o, u32 size, const char *what, u32 *count)
 {
-    u32 o = c->hdr[H_PADS];
     for (;;) {
         u32 plink;
-        if (!inb(c, o, 44, "pad")) return;
-        plink = be32(c->d + o + 36);
-        k32Run(c->d + o, 11);
-        o += 44;
+        if (!inb(c, o, size, what)) return;
+        plink = portBe32(c->d + o + 36);
+        k32Run(c->d + o, size / 4);
+        o += size;
         if (plink == 0) return;
-        c->npads++;
+        (*count)++;
     }
+}
+
+static void convertPads(struct conv *c)
+{
+    convertPadList(c, c->hdr[H_PADS], 44, "pad", &c->npads);
 }
 
 static void convertBoundPads(struct conv *c)
 {
-    u32 o = c->hdr[H_BPADS];
-    for (;;) {
-        u32 plink;
-        if (!inb(c, o, 68, "boundpad")) return;
-        plink = be32(c->d + o + 36);
-        k32Run(c->d + o, 17);
-        o += 68;
-        if (plink == 0) return;
-        c->nbpads++;
-    }
+    convertPadList(c, c->hdr[H_BPADS], 68, "boundpad", &c->nbpads);
 }
 
 static void convertWaypoints(struct conv *c)
@@ -158,8 +152,8 @@ static void convertWaypoints(struct conv *c)
         s32 padid;
         u32 nb;
         if (!inb(c, o, 16, "waypoint")) return;
-        padid = (s32) be32(c->d + o);
-        nb = be32(c->d + o + 4);
+        padid = (s32) portBe32(c->d + o);
+        nb = portBe32(c->d + o + 4);
         k32Run(c->d + o, 4);
         o += 16;
         if (padid < 0) return;
@@ -174,8 +168,8 @@ static void convertWaygroups(struct conv *c)
     for (;;) {
         u32 nb, wp;
         if (!inb(c, o, 12, "waygroup")) return;
-        nb = be32(c->d + o);
-        wp = be32(c->d + o + 4);
+        nb = portBe32(c->d + o);
+        wp = portBe32(c->d + o + 4);
         k32Run(c->d + o, 3);
         o += 12;
         if (nb == 0) return;
@@ -191,7 +185,7 @@ static void convertPaths(struct conv *c)
     for (;;) {
         u32 wp;
         if (!inb(c, o, 8, "path")) return;
-        wp = be32(c->d + o);
+        wp = portBe32(c->d + o);
         kindApply(c->d + o, SETUP_KIND_K32);
         kindApply(c->d + o + 4, SETUP_KIND_KKS); /* u8 ID, u8 isLoop, u16 len */
         o += 8;
@@ -207,7 +201,7 @@ static void convertAilists(struct conv *c)
     for (;;) {
         u32 al;
         if (!inb(c, o, 8, "ailist")) return;
-        al = be32(c->d + o);
+        al = portBe32(c->d + o);
         k32Run(c->d + o, 2); /* the streams themselves are bytes */
         o += 8;
         if (al == 0) return;
@@ -222,7 +216,7 @@ static void convertNames(struct conv *c, u32 off, const char *what)
     for (;;) {
         u32 p;
         if (!inb(c, o, 4, what)) return;
-        p = be32(c->d + o);
+        p = portBe32(c->d + o);
         kindApply(c->d + o, SETUP_KIND_K32);
         o += 4;
         if (p == 0) return;
@@ -257,6 +251,35 @@ static void convertPropDefs(struct conv *c)
     }
 }
 
+/** A raw (N64 image, inflated) setup file: how many of its PROPDEF_PROP / PROPDEF_MONITOR
+ * records carry object model `model` - read without converting or loading the file
+ * (game_modes.c portModeSupportScan: which arenas carry a mode's objects). */
+s32 romfileSetupRawModelCount(const u8 *d, u32 size, s32 model)
+{
+    u32 o, type, words;
+    s32 n = 0;
+
+    if (d == NULL || size < SETUP_HDR_WORDS * 4) {
+        return 0;
+    }
+    o = ((u32) d[H_PD * 4] << 24) | ((u32) d[H_PD * 4 + 1] << 16) | ((u32) d[H_PD * 4 + 2] << 8) | d[H_PD * 4 + 3];
+    while (o >= SETUP_HDR_WORDS * 4 && o + 8 <= size) {
+        type = d[o + 3];
+        if (type >= SETUP_PROPDEF_TYPES - 1) {   /* PROPDEF_END, or not a record */
+            break;
+        }
+        words = kSetupPropdefKinds[type].words;
+        if (words == 0 || o + words * 4 > size) {
+            break;
+        }
+        if ((type == PROPDEF_PROP || type == PROPDEF_MONITOR) && (s32) (s16) (((u16) d[o + 4] << 8) | d[o + 5]) == model) {
+            n++;
+        }
+        o += words * 4;
+    }
+    return n;
+}
+
 static void convertCredits(struct conv *c, u32 off)
 {
     u32 o = off;
@@ -289,7 +312,7 @@ static void convertIntro(struct conv *c)
         words = kSetupIntroKinds[type].words;
         if (!inb(c, o, words * 4, "intro record")) return;
         if (type == 8) { /* INTROTYPE_CREDITS: word 1 = offset of the CreditsEntry table */
-            u32 tbl = be32(c->d + o + 4);
+            u32 tbl = portBe32(c->d + o + 4);
             u32 ptr;
             convertCredits(c, tbl);
             ptr = (u32) (uintptr_t) (c->d + tbl);
@@ -497,6 +520,12 @@ s32 romfileSetupConvert(u8 *data, u32 size, const char *name, const u8 *compiled
     struct conv c;
     u32 i;
 
+    /* the credits table pointer is stored as a 32-bit word: the buffer must be
+     * inside the pinned window (port_hostptr.h) or it would truncate */
+    if (!PORT_IS_HOST_ADDR32(data) || !PORT_IS_HOST_ADDR32(data + size)) {
+        portConLogf("ge: romdata: setup %s: buffer %p is outside the 32-bit window - pointers would truncate\n", name, (void *) data);
+        return 0;
+    }
     memset(&c, 0, sizeof(c));
     c.d = data;
     c.size = size;
@@ -507,7 +536,7 @@ s32 romfileSetupConvert(u8 *data, u32 size, const char *name, const u8 *compiled
         return 0;
     }
     for (i = 0; i < SETUP_HDR_WORDS; i++) {
-        c.hdr[i] = be32(data + i * 4);
+        c.hdr[i] = portBe32(data + i * 4);
         kindApply(data + i * 4, SETUP_KIND_K32);
         if (c.hdr[i] >= size && !(i >= H_PN && c.hdr[i] == 0)) {
             portConLogf("ge: romdata: setup %s: header offset %u = 0x%X is outside the %u-byte file - not a setup?\n", name, i, c.hdr[i], size);
@@ -535,3 +564,313 @@ s32 romfileSetupConvert(u8 *data, u32 size, const char *name, const u8 *compiled
     }
     return c.bad == 0;
 }
+
+/* ==== 64-bit: host-layout setup ======================================== */
+
+#include "port_widen.h"
+#if PORT_WIDEN
+/* The image converted above is the N64 layout, and on 64-bit the game's
+ * structs no longer overlay it (a stagesetup is 80 bytes, an ObjectRecord 144).
+ * So the setup is rebuilt in a pinned host-layout block: the header and every
+ * table with pointer members (pads, boundpads, waypoints, waygroups, paths,
+ * ailists, name tables, the propdef stream) are copied record by record with
+ * the layout64.h maps, and the offsets they hold become real pointers into the
+ * image, where the -1 lists, names, AI streams and intro records stay. prop.c
+ * then uses the result as it uses a compiled-in setup (SETUP_PROMOTE passes
+ * pointers through). The propdef stream is walked by the N64 word counts
+ * (kSetupPropdefKinds) here and by sizepropdef's host strides afterwards,
+ * which come from the same table (romfileSetupHostWords). */
+
+/* Objective records objective.c links through its own structs: the 'next'
+ * pointer is the last N64 word, at a wider offset on 64-bit. Without these
+ * the link lands on the following record's header (Dam's propdef stream
+ * starts with five objective texts, so nothing after them loaded). */
+static const struct portLayoutSpan kSpans_setup_objective_text[] = {{0, 0, 12}, {12, offsetof(struct setup_objective_text, next), 4}};
+static const struct portLayout kLayout_setup_objective_text = { "setup_objective_text", 16, sizeof(struct setup_objective_text), 2, kSpans_setup_objective_text };
+static const struct portLayoutSpan kSpans_criteria_roomentered[] = {{0, 0, 12}, {12, offsetof(struct criteria_roomentered, next), 4}};
+static const struct portLayout kLayout_criteria_roomentered = { "criteria_roomentered", 16, sizeof(struct criteria_roomentered), 2, kSpans_criteria_roomentered };
+static const struct portLayoutSpan kSpans_criteria_deposit[] = {{0, 0, 16}, {16, offsetof(struct criteria_deposit, next), 4}};
+static const struct portLayout kLayout_criteria_deposit = { "criteria_deposit", 20, sizeof(struct criteria_deposit), 2, kSpans_criteria_deposit };
+
+/* propdef types with pointer members and the struct the game reads them as;
+ * the rest keep the N64 layout (no pointers, walked by their word count) */
+static const struct portLayout *const kSetupHostLayout[SETUP_PROPDEF_TYPES] = {
+    [PROPDEF_WATCH_MENU_OBJECTIVE_TEXT]           = &kLayout_setup_objective_text,
+    [PROPDEF_OBJECTIVE_ENTER_ROOM]                = &kLayout_criteria_roomentered,
+    [PROPDEF_OBJECTIVE_DEPOSIT_OBJECT_IN_ROOM]    = &kLayout_criteria_deposit,
+    [PROPDEF_DOOR]                 = &kLayout_DoorRecord,
+    [PROPDEF_PROP]                 = &kLayout_ObjectRecord,
+    [PROPDEF_KEY]                  = &kLayout_KeyRecord,
+    [PROPDEF_ALARM]                = &kLayout_ObjectRecord,
+    [PROPDEF_CCTV]                 = &kLayout_CCTVRecord,
+    [PROPDEF_MAGAZINE]             = &kLayout_AmmoCrateRecord,
+    [PROPDEF_COLLECTABLE]          = &kLayout_WeaponObjRecord,
+    [PROPDEF_GUARD]                = &kLayout_GuardRecord,
+    [PROPDEF_MONITOR]              = &kLayout_MonitorObjRecord,
+    [PROPDEF_MULTI_MONITOR]        = &kLayout_MultiMonitorObjRecord,
+    [PROPDEF_RACK]                 = &kLayout_ObjectRecord,
+    [PROPDEF_AUTOGUN]              = &kLayout_AutogunRecord,
+    [PROPDEF_LINK]                 = &kLayout_LinkRecord,
+    [PROPDEF_HAT]                  = &kLayout_HatRecord,
+    [PROPDEF_SWITCH]               = &kLayout_LinkRecord,
+    [PROPDEF_AMMO]                 = &kLayout_MultiAmmoCrateRecord,
+    [PROPDEF_ARMOUR]               = &kLayout_BodyArmourRecord,
+    [PROPDEF_TAG]                  = &kLayout_TagObjectRecord,
+    [PROPDEF_OBJECTIVE_START]      = &kLayout_MissionObjectiveRecord,
+    [PROPDEF_OBJECTIVE_PHOTOGRAPH] = &kLayout_PhotographObjectRecord,
+    [PROPDEF_GAS_RELEASING]        = &kLayout_ObjectRecord,
+    [PROPDEF_RENAME]               = &kLayout_RenameObjectRecord,
+    [PROPDEF_LOCK_DOOR]            = &kLayout_LockDoorRecord,
+    [PROPDEF_VEHICHLE]             = &kLayout_VehichleRecord,
+    [PROPDEF_AIRCRAFT]             = &kLayout_AircraftRecord,
+    [PROPDEF_GLASS]                = &kLayout_GlassRecord,
+    [PROPDEF_SAFE]                 = &kLayout_SafeRecord,
+    [PROPDEF_SAFE_ITEM]            = &kLayout_SafeObjectRecord,
+    [PROPDEF_TANK]                 = &kLayout_TankRecord,
+    [PROPDEF_TINTED_GLASS]         = &kLayout_TintedGlassRecord,
+};
+
+/* sizepropdef's 64-bit arm: the host stride of a propdef record, in words */
+s32 romfileSetupHostWords(u32 type)
+{
+    if (type >= SETUP_PROPDEF_TYPES) {
+        return 1; /* the N64 default: sizeof(PropDefHeaderRecord) / 4 */
+    }
+    if (kSetupHostLayout[type] != NULL) {
+        return kSetupHostLayout[type]->size64 / 4;
+    }
+    return kSetupPropdefKinds[type].words;
+}
+
+extern void portSetupFixPropDefWords(u32 type, u32 *pd); /* prop.c */
+
+struct wsect { u32 off; u32 n; u32 bytes; };
+
+
+/* count a section's records up to and including its terminator */
+static u32 wsCount(struct conv *c, u32 off, u32 rec, u32 termOff, int termIsNeg)
+{
+    u32 n = 0;
+    for (;;) {
+        u32 v;
+        if (off + (n + 1) * rec > c->size) {
+            c->bad++;
+            return n;
+        }
+        memcpy(&v, c->d + off + n * rec + termOff, 4);
+        n++;
+        if (termIsNeg ? ((s32) v < 0) : (v == 0)) {
+            return n;
+        }
+    }
+}
+
+static void *wsPtr(struct conv *c, u32 off)
+{
+    if (off == 0) {
+        return NULL;
+    }
+    if (off >= c->size) {
+        c->bad++;
+    }
+    return c->d + off;
+}
+
+#define WS_PTR(field) (field) = wsPtr(c, (u32) (uintptr_t) (field))
+
+void *romfileSetupWiden(u8 *data, u32 size, const char *name, s32 fileidx)
+{
+    struct conv cv, *c = &cv;
+    u32 i, o, total;
+    u32 nwp, nwg, npath, nai, npad, nbpad, npn, nbpn, pdBytes, pdN, inBytes, inN;
+    u8 *block, *cur;
+    stagesetup *hs;
+    static s32 announced;
+
+    memset(c, 0, sizeof(*c));
+    c->d = data;
+    c->size = size;
+    c->name = name;
+    for (i = 0; i < SETUP_HDR_WORDS; i++) {
+        memcpy(&c->hdr[i], data + i * 4, 4);
+    }
+
+    /* measure */
+    nwp = wsCount(c, c->hdr[H_WP], 16, 0, 1);
+    nwg = wsCount(c, c->hdr[H_WG], 12, 0, 0);
+    npath = wsCount(c, c->hdr[H_PATHS], 8, 0, 0);
+    nai = wsCount(c, c->hdr[H_AI], 8, 0, 0);
+    npad = wsCount(c, c->hdr[H_PADS], 44, 36, 0);
+    nbpad = wsCount(c, c->hdr[H_BPADS], 68, 36, 0);
+    npn = c->hdr[H_PN] ? wsCount(c, c->hdr[H_PN], 4, 0, 0) : 0;
+    nbpn = c->hdr[H_BPN] ? wsCount(c, c->hdr[H_BPN], 4, 0, 0) : 0;
+    /* intro records: only INTROTYPE_CAMERA has pointer members (its lang
+     * slots and prev link); the rest keep the N64 layout, which is what
+     * bondview_r.c's sizeof steps expect for them */
+    inBytes = 0;
+    inN = 0;
+    for (o = c->hdr[H_INTRO];;) {
+        u32 type, words;
+        if (o + 4 > c->size) {
+            c->bad++;
+            break;
+        }
+        type = data[o + 3];
+        if (type >= SETUP_INTRO_TYPES) {
+            c->bad++;
+            break;
+        }
+        words = kSetupIntroKinds[type].words;
+        inBytes += (type == INTROTYPE_CAMERA) ? kLayout_SetupIntroCamera.size64 : words * 4;
+        inN++;
+        o += words * 4;
+        if (type == SETUP_INTRO_TYPES - 1) {
+            break;
+        }
+    }
+    pdBytes = 0;
+    pdN = 0;
+    for (o = c->hdr[H_PD];;) {
+        u32 type, words;
+        if (o + 4 > c->size) {
+            c->bad++;
+            break;
+        }
+        type = data[o + 3];
+        if (type >= SETUP_PROPDEF_TYPES) {
+            c->bad++;
+            break;
+        }
+        words = kSetupPropdefKinds[type].words;
+        pdBytes += (u32) romfileSetupHostWords(type) * 4;
+        pdN++;
+        o += words * 4;
+        if (type == SETUP_PROPDEF_TYPES - 1) {
+            break;
+        }
+    }
+    if (c->bad) {
+        portConLogf("ge: romdata: setup %s: %d bounds problems measuring the host layout - cannot run\n", name, c->bad);
+        exit(1);
+    }
+
+    total = sizeof(stagesetup) + 8
+          + nwp * sizeof(waypoint) + 8 + nwg * sizeof(waygroup) + 8
+          + npath * sizeof(PathRecord) + 8 + nai * sizeof(AIListRecord) + 8
+          + npad * sizeof(PadRecord) + 8 + nbpad * sizeof(BoundPadRecord) + 8
+          + npn * sizeof(pname) + 8 + nbpn * sizeof(pname) + 8 + pdBytes + 8 + inBytes + 8;
+    block = (u8 *) portWidenAlloc(PORT_WIDEN_TAG_SETUP, (u32) fileidx, total, "setup");
+    hs = (stagesetup *) block;
+    cur = block + sizeof(stagesetup);
+
+    cur = portAlign8(cur);
+    hs->pathwaypoints = (waypoint *) cur;
+    for (i = 0; i < nwp; i++, cur += sizeof(waypoint)) {
+        waypoint *w = (waypoint *) cur;
+        portWidenCopy(w, data + c->hdr[H_WP] + i * 16, &kLayout_waypoint, 16);
+        WS_PTR(w->neighbours);
+    }
+    cur = portAlign8(cur);
+    hs->waypointgroups = (waygroup *) cur;
+    for (i = 0; i < nwg; i++, cur += sizeof(waygroup)) {
+        waygroup *g = (waygroup *) cur;
+        portWidenCopy(g, data + c->hdr[H_WG] + i * 12, &kLayout_waygroup, 12);
+        WS_PTR(g->neighbours);
+        WS_PTR(g->waypoints);
+    }
+    cur = portAlign8(cur);
+    hs->intro = (s32 *) cur;
+    for (o = c->hdr[H_INTRO], i = 0; i < inN; i++) {
+        u32 type = data[o + 3];
+        u32 words = kSetupIntroKinds[type].words;
+        if (type == INTROTYPE_CAMERA) {
+            portWidenCopy(cur, data + o, &kLayout_SetupIntroCamera, words * 4);
+            cur += kLayout_SetupIntroCamera.size64;
+        } else {
+            memcpy(cur, data + o, words * 4);
+            cur += words * 4;
+        }
+        o += words * 4;
+    }
+
+    cur = portAlign8(cur);
+    hs->propDefs = (PropDefHeaderRecord *) cur;
+    for (o = c->hdr[H_PD], i = 0; i < pdN; i++) {
+        u32 type = data[o + 3];
+        u32 words = kSetupPropdefKinds[type].words;
+        const struct portLayout *L = kSetupHostLayout[type];
+        /* the compiled-setup word quirks prop.c corrects on load, applied to
+         * the N64 layout here because its word indices are N64 ones */
+        portSetupFixPropDefWords(type, (u32 *) (data + o));
+        if (L != NULL) {
+            portWidenCopy(cur, data + o, L, words * 4);
+            cur += L->size64;
+        } else {
+            memcpy(cur, data + o, words * 4);
+            cur += words * 4;
+        }
+        o += words * 4;
+    }
+
+    cur = portAlign8(cur);
+    hs->patrolpaths = (PathRecord *) cur;
+    for (i = 0; i < npath; i++, cur += sizeof(PathRecord)) {
+        PathRecord *p = (PathRecord *) cur;
+        portWidenCopy(p, data + c->hdr[H_PATHS] + i * 8, &kLayout_PathRecord, 8);
+        WS_PTR(p->waypoints);
+    }
+    cur = portAlign8(cur);
+    hs->ailists = (AIListRecord *) cur;
+    for (i = 0; i < nai; i++, cur += sizeof(AIListRecord)) {
+        AIListRecord *a = (AIListRecord *) cur;
+        portWidenCopy(a, data + c->hdr[H_AI] + i * 8, &kLayout_AIListRecord, 8);
+        WS_PTR(a->ailist);
+    }
+    cur = portAlign8(cur);
+    hs->pads = (PadRecord *) cur;
+    for (i = 0; i < npad; i++, cur += sizeof(PadRecord)) {
+        PadRecord *p = (PadRecord *) cur;
+        portWidenCopy(p, data + c->hdr[H_PADS] + i * 44, &kLayout_PadRecord, 44);
+        WS_PTR(p->plink);
+        p->stan = NULL;
+    }
+    cur = portAlign8(cur);
+    hs->boundpads = (BoundPadRecord *) cur;
+    for (i = 0; i < nbpad; i++, cur += sizeof(BoundPadRecord)) {
+        BoundPadRecord *p = (BoundPadRecord *) cur;
+        portWidenCopy(p, data + c->hdr[H_BPADS] + i * 68, &kLayout_BoundPadRecord, 68);
+        WS_PTR(p->plink);
+        p->stan = NULL;
+    }
+    cur = portAlign8(cur);
+    hs->padnames = npn ? (pname *) cur : NULL;
+    for (i = 0; i < npn; i++, cur += sizeof(pname)) {
+        pname *p = (pname *) cur;
+        portWidenCopy(p, data + c->hdr[H_PN] + i * 4, &kLayout_pname, 4);
+        WS_PTR(p->p);
+    }
+    cur = portAlign8(cur);
+    hs->boundpadnames = nbpn ? (pname *) cur : NULL;
+    for (i = 0; i < nbpn; i++, cur += sizeof(pname)) {
+        pname *p = (pname *) cur;
+        portWidenCopy(p, data + c->hdr[H_BPN] + i * 4, &kLayout_pname, 4);
+        WS_PTR(p->p);
+    }
+    if ((u32) (cur - block) > total) {
+        portConLogf("ge: romdata: setup %s: host layout overran its block (%u > %u) - cannot run\n",
+                name, (u32) (cur - block), total);
+        exit(1);
+    }
+    if (!announced) {
+        announced = 1;
+        portConLogf("ge: romdata: 64-bit: setup files are rebuilt in host layout (first: %s, %u propdefs, %u intro records, %u pads, %u bytes)\n",
+                name, pdN, inN, npad, total);
+    }
+    if (c->bad) {
+        portConLogf("ge: romdata: setup %s: %d offsets outside the file in the host-layout rebuild\n", name, c->bad);
+    }
+    return hs;
+}
+
+#else
+#endif

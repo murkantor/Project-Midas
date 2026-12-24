@@ -51,6 +51,17 @@ struct GfxWindowManagerAPI {
     void (*set_window_title)(const char *);
     int (*get_swap_interval)(void);
     bool (*set_swap_interval)(int);
+    /* GE per-player windows (gfx_api.h), the render thread's present loop.
+     * player_present_begin: 0 = no secondary windows; else locks the window
+     * list and returns the slot count (iterate 1..n-1, then end).
+     * player_present_window: makes secondary `idx` current on the shared GL
+     * context with vsync off and gives its drawable size; 0 = none/hidden.
+     * player_present_swap: GE_SHOT dump + swap of that window.
+     * player_present_end: main window current again, vsync restored, unlock. */
+    int (*player_present_begin)(void);
+    int (*player_present_window)(int idx, uint32_t *width, uint32_t *height);
+    void (*player_present_swap)(int idx);
+    void (*player_present_end)(void);
 };
 
 #endif

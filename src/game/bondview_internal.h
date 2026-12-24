@@ -40,7 +40,7 @@ extern f32 watch_time_0;
 #else
 extern s32 watch_time_0;
 #endif
-extern char stringbuffer_lowerleft[5][BONDVIEW_HUD_MSG_BOTTOM_BUFFER_LENGTH];
+extern char stringbuffer_lowerleft[(MAX_PLAYER_COUNT > 5) ? MAX_PLAYER_COUNT : 5][BONDVIEW_HUD_MSG_BOTTOM_BUFFER_LENGTH];
 #if defined(BUGFIX_R1)
 extern s32 dword_CODE_bss_jp80079Cd8[5];
 extern s32 dword_CODE_bss_jp80079CEC[5];

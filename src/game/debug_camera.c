@@ -8,11 +8,7 @@
 #include "fr.h"
 
 #ifndef DEBUG
-    #ifdef TARGET_N64
-        #define osSyncPrintf()
-    #else
         #define osSyncPrintf(...) /* PC: gcc requires variadic for arg'd calls */
-    #endif
 #endif
 
 // bss

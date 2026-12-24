@@ -5,6 +5,8 @@
 #include "bondtypes.h"
 #include "othermodemicrocode.h"
 #include "gbi_extension.h"
+#include "port_game.h"
+#include <stdio.h>
 
 s32 is_less_than_certain_power_of_2(int number)
 {
@@ -359,41 +361,30 @@ void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg
         width = tconfig->width;
         height = tconfig->height;
         
-        if ((u32) tconfig->index < NUM_TEXTURES)
         {
-            texLoad((s32 *)tconfig, NULL);
+            /* PORT: the cart's own texture count - a mod's new texture numbers
+             * (Tournament Edition: up to 3417) are numbers to load too, not
+             * pointers; a host pointer is never this small */
+            u32 ntex = romdataTextureCount();
+
+            if ((u32) tconfig->index < (ntex > NUM_TEXTURES ? ntex : NUM_TEXTURES))
+            {
+                texLoad((s32 *)tconfig, NULL);
+            }
         }
 
         aa = PHYS_TO_K0(tconfig->index);
         tex = texFindInPool((aa)[-4], NULL);
 
-#ifndef TARGET_N64
         /* PORT: compiled-in model files load their textures into
          * portModelTexPool, not the global stage pool, so a miss here leaves
          * tex NULL. That makes the code below use stale format fields (wrong
          * tile format, no TLUT for CI images), so fall back to the model pool. */
         if (tex == NULL)
         {
-            extern struct texpool *portModelTexPool(void);
-
             tex = texFindInPool((aa)[-4], portModelTexPool());
 
-            { /* diagnostic (GE_DUMP_BOND): count the fallback landing */
-                extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-                static s32 logged;
-
-                if (logged < 8)
-                {
-                    f32 v[2];
-
-                    logged++;
-                    v[0] = (f32) (aa)[-4];
-                    v[1] = (f32) (tex != NULL);
-                    ge_dbg_vec("texsel modelpool num/hit", v, 2);
-                }
-            }
         }
-#endif
 
         if (tconfig->level == 0)
         {
@@ -451,6 +442,7 @@ void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg
             }
     
             gDPSetTextureLOD(gdl++, G_TL_TILE);
+            gDPSetTextureDetail(gdl++, G_TD_CLAMP);   /* PORT: see the LOD branch */
 
             switch (format)
             {
@@ -492,6 +484,24 @@ void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg
             
             gDPPipeSync(gdl++);
 
+            /* PORT: a CI texture whose pool lookup above missed (tex NULL) read
+             * tex->unk0a at 0x12 - a client crash drawing the overhead names'
+             * dead icon (Murk's tester, Temple 2026-11-04). Skip the TLUT for
+             * that draw instead of crashing; log which texture it was. */
+            if (tex == NULL && format == G_IM_FMT_CI)
+            {
+                static s32 warned;
+                if (warned < 8)
+                {
+                    warned++;
+                    fprintf(stderr, "ge: texSelect: CI texture index %08x level %d not in a pool - no TLUT\n",
+                            (u32) tconfig->index, (s32) tconfig->level);
+                    {   /* which stage textures were written over, and with what */
+                        portTexAuditRun(1, "texSelect miss");
+                    }
+                }
+                format = G_IM_FMT_I;
+            }
             if (format == G_IM_FMT_CI)
             {
                 u32 a3 = lrs + 1;
@@ -587,6 +597,10 @@ void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg
             }
 
             gDPSetTextureLOD(gdl++, G_TL_LOD);
+            /* PORT: a room or body draw before this can leave G_TD_DETAIL on,
+             * and the renderer then samples this chain from its second level
+             * (Co-Op tracers drew as a wide corrupted smear) */
+            gDPSetTextureDetail(gdl++, G_TD_CLAMP);
 
             // line 417
             switch (format)
@@ -629,6 +643,24 @@ void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg
 
             gDPPipeSync(gdl++);
 
+            /* PORT: a CI texture whose pool lookup above missed (tex NULL) read
+             * tex->unk0a at 0x12 - a client crash drawing the overhead names'
+             * dead icon (Murk's tester, Temple 2026-11-04). Skip the TLUT for
+             * that draw instead of crashing; log which texture it was. */
+            if (tex == NULL && format == G_IM_FMT_CI)
+            {
+                static s32 warned;
+                if (warned < 8)
+                {
+                    warned++;
+                    fprintf(stderr, "ge: texSelect: CI texture index %08x level %d not in a pool - no TLUT\n",
+                            (u32) tconfig->index, (s32) tconfig->level);
+                    {   /* which stage textures were written over, and with what */
+                        portTexAuditRun(1, "texSelect miss");
+                    }
+                }
+                format = G_IM_FMT_I;
+            }
             if (format == 2)
             {
                 u32 a2 = lrs + 1;

@@ -38,4 +38,11 @@ bool check_aztec_completed_any_folder_secret_00(void);
 bool fileIsEgyptCompletedOn00AnyFolder(void);
 LEVEL_SOLO_SEQUENCE fileGetHighestStageUnlockedAnyFolder(void);
 
+/* PORT: prototypes for file2.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+save_data *fileGetSaveForFoldernum(u32 folder);
+bool fileIsCradleCompletedForFolder(s32 folder);
+bool fileIsAztecCompletedOnSecretOr00ForFolder(s32 folder);
+bool fileIsEgyptCompletedOn00ForFolder(int foldernum);
+bool fileIsCradleCompletedAnyFolder(void);
+
 #endif

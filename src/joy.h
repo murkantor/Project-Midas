@@ -9,8 +9,10 @@
  */
 #define CONTSAMPLE_LEN   20
 
+#define JOY_SEATS MAXCONTROLLERS
+
 struct contsample {
-	OSContPad pads[MAXCONTROLLERS];
+	OSContPad pads[JOY_SEATS];
 };
 
 typedef s32 (*contplaybackfunc)(struct contsample*, s32);
@@ -24,15 +26,14 @@ void joySetPlaybackFunc(contplaybackfunc func, s32 controllercount);
 void joySetRecordFunc(contrecordfunc func);
 void joyConsumeSamplesWrapper(void);
 void joyPoll(void);
+extern s32 g_PortJoySubPoll;
 s8 joyGetStickX(s8 contpadnum);
 s8 joy7000C174(s8 contpadnum);
 s8 joyGetStickY(s8 contpadnum);
 s8 joy7000C284(s8 contpadnum);
 u16 joyGetButtons(s8 contpadnum, u16 mask);
 u16 joyGetButtonsPressedThisFrame(s8 contpadnum, u16 mask);
-#ifndef TARGET_N64
 void portJoyInjectPressed(s8 contpadnum, u16 mask);
-#endif
 s32 joyGetStickXInRange(s8 contpadnum, s32 rangemin, s32 rangemax);
 s32 joyGetStickYInRange(s8 contpadnum, s32 rangemin, s32 rangemax);
 s32 joyGamePakProbe(void);

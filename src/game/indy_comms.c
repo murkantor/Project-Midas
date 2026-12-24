@@ -1,6 +1,8 @@
 #include <ultra64.h>
 #include "indy_commands.h"
 #include "indy_comms.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "rmon.h"
 
 s32 indycommInit(void) {
     if (indy_ready != 1)

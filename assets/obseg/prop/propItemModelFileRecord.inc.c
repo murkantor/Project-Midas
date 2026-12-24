@@ -1,4 +1,4 @@
-ItemModelFileRecord PitemZ_entries[] = {
+ItemModelFileRecord PitemZ_entries[PORT_PROP_RECORDS_CAP] = {
     #include <assets/obseg/prop/alarm1/propFileRecord.inc.c>
     #include <assets/obseg/prop/alarm2/propFileRecord.inc.c>
     #include <assets/obseg/prop/explosionbit/propFileRecord.inc.c>

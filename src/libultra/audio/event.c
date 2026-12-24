@@ -21,9 +21,7 @@
 #include <libaudio.h>
 #include <os.h>
 #include <ultraerror.h>
-#ifndef TARGET_N64
 #include <stdio.h> /* drop diagnostic */
-#endif
 
 
 void alEvtqNew(ALEventQueue *evtq, ALEventListItem *items, s32 itemCount)
@@ -90,7 +88,6 @@ void alEvtqPostEvent(ALEventQueue *evtq, ALEvent *evt, ALMicroTime delta)
 #ifdef _DEBUG
         __osError(ERR_ALEVENTNOFREE, 0);
 #endif
-#ifndef TARGET_N64
         { /* PORT: a post into a full queue is silently lost, and a lost
            * DEACTIVATE leaves a sound that never stops. So log it,
            * rate-limited, with the event type. */
@@ -101,7 +98,6 @@ void alEvtqPostEvent(ALEventQueue *evtq, ALEvent *evt, ALMicroTime delta)
             }
             dropped++;
         }
-#endif
         return;
     }
     

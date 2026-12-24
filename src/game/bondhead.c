@@ -11,9 +11,8 @@
 #include "player.h"
 #include "bondhead.h"
 #include "model.h"
-#ifndef TARGET_N64
+#include "port_game.h"
 #include "frametiming.h"   /* portAnimTicks / portLagStep: sub-field smoothing */
-#endif
 
 
 /**
@@ -88,7 +87,6 @@ void bheadUpdatePos(coord3d *vel)
         g_CurrentPlayer->resetheadpos = FALSE;
     }
 
-#ifndef TARGET_N64
     if (portSmoothOn())
     {
         /* Advance the head-position lag by the true frame delta so the walk
@@ -98,7 +96,6 @@ void bheadUpdatePos(coord3d *vel)
         portLagStep(&g_CurrentPlayer->headpossum.f[2], CURRENTPLAYERUPDATEHEADPOS_SCALE, vel->f[2], g_GlobalTimerDelta);
     }
     else
-#endif
     for (i = 0; i < g_ClockTimer; i++)
     {
         g_CurrentPlayer->headpossum.f[0] = ((CURRENTPLAYERUPDATEHEADPOS_SCALE * g_CurrentPlayer->headpossum.f[0]) + vel->f[0]);
@@ -129,7 +126,6 @@ void bheadUpdateRot(coord3d *lookvel, coord3d *upvel)
 		g_CurrentPlayer->resetheadrot = FALSE;
 	}
 
-#ifndef TARGET_N64
     if (portSmoothOn())
     {
         f32 d = g_CurrentPlayer->headdamp;
@@ -142,7 +138,6 @@ void bheadUpdateRot(coord3d *lookvel, coord3d *upvel)
         portLagStep(&g_CurrentPlayer->headupsum.f[2], d, upvel->f[2], g_GlobalTimerDelta);
     }
     else
-#endif
 	for (i = 0; i < g_ClockTimer; i++)
     {
 		g_CurrentPlayer->headlooksum.f[0] = g_CurrentPlayer->headdamp * g_CurrentPlayer->headlooksum.f[0] + lookvel->f[0];
@@ -280,15 +275,11 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
     g_CurrentPlayer->resetheadtick = FALSE;
 
     modelSetAnimMergingEnabled(0);
-#ifndef TARGET_N64
     /* Bond's head/walk animation advances by the true fractional delta
      * (portAnimTicks), so the bob and root motion below update every tick
      * rather than only on 60Hz field ticks; the divisor below follows the same
      * quantity. */
     modelTickAnimF(&g_CurrentPlayer->model, portAnimTicks(), 1);
-#else
-    modelTickAnim(&g_CurrentPlayer->model, g_ClockTimer, 1);
-#endif
     modelSetAnimMergingEnabled((s32) isMergable);
 
     subcalcpos(&g_CurrentPlayer->model);
@@ -312,7 +303,6 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
 
     if (abs_anim_speed > 0.0f)
     {
-#ifndef TARGET_N64
         /* Forward root motion (m[3][2]) must be divided by the anim ticks that
          * produced it, while speedsideways already includes g_GlobalTimerDelta
          * and needs its own scaling, otherwise strafing runs at half speed at
@@ -336,16 +326,6 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
         {
             g_CurrentPlayer->bondheadmatrices[0].m[3][0] += speedsideways / g_GlobalTimerDelta;
         }
-#else
-        g_CurrentPlayer->bondheadmatrices[0].m[3][0] += speedsideways;
-        g_CurrentPlayer->bondheadmatrices[0].m[3][2] *= percent_speed;
-
-        if (g_ClockTimer > 0)
-        {
-            g_CurrentPlayer->bondheadmatrices[0].m[3][0] /= g_GlobalTimerDelta;
-            g_CurrentPlayer->bondheadmatrices[0].m[3][2] /= g_GlobalTimerDelta;
-        }
-#endif
 
         headpos.f[0] =   g_CurrentPlayer->bondheadmatrices[0].m[3][0] * g_CurrentPlayer->headamplitude;
         headpos.f[1] = ((g_CurrentPlayer->bondheadmatrices[0].m[3][1] - g_CurrentPlayer->standheight) * g_CurrentPlayer->headamplitude) + g_CurrentPlayer->standheight;
@@ -412,15 +392,12 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
 #else
         bheadSetdamp(0.99f);
 #endif
-#ifndef TARGET_N64
         /* This idle branch is the running-fatigue head sway (random look/up
          * wobble that grows with bondbreathing); with midas.ini [display]
          * no_head_roll the idle head holds steady at its neutral values, still
          * eased through the damped filter so stopping doesn't snap. */
-        extern s32 portNoHeadRoll(void); /* video.c: midas.ini [display] no_head_roll; weak 0 headless */
 
         if (!portNoHeadRoll())
-#endif
         {
         g_CurrentPlayer->standfrac += (0.008333334f + (0.025000002f * bondviewGetBondBreathing())) * g_GlobalTimerDelta;
 

@@ -434,7 +434,7 @@ s32 __scTaskComplete(OSSched *sc, OSScTask *t)
 
 void __scAppendList(OSSched *sc, OSScTask *t) 
 {
-    long type = t->list.t.type;
+    s32 type = t->list.t.type;
     
     if (type == M_AUDTASK) {
         if (sc->audioListTail)

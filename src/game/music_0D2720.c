@@ -1,6 +1,7 @@
 #include <ultra64.h>
 #include "bondconstants.h"
 #include "random.h"
+#include "port_game.h"
 
 struct music_setup
 {
@@ -10,9 +11,21 @@ struct music_setup
   s16 xtrack;
 };
 
+/* PORT: a cart's own music tables and rules (romdata_tables.c
+ * cdataMusicTables). Tournament Edition moves both tables (0x8002B310: 28
+ * levels; 0x8002B3F8: a 79-track pool) and adds three cheat rules to
+ * getmusictrack_or_randomtrack, detected by their instruction words: a
+ * cheat that silences the level music, one that always picks at random, and
+ * one without which the random pick leaves out the pool's last 36 tracks
+ * (its new music). -1 = rule not on this cart. */
+s32 port_music_cheat_silence = -1;   /* g_CheatActivated byte: set -> track 0 */
+s32 port_music_cheat_random = -1;    /* set -> skip the level's own track */
+s32 port_music_cheat_fullpool = -1;  /* NOT set -> pool count - port_music_pool_cut */
+s32 port_music_pool_cut = 0;
+
 // data
 //D:8004EB10
-struct music_setup music_setup_entries[] = {
+struct music_setup music_setup_entries[128] = {
     { LEVELID_BUNKER1,   M_BUNKER1,      0xFFFF,   M_BUNKER1X },
     { LEVELID_SILO,      M_SILO,         0xFFFF,   M_SILOX },
     { LEVELID_STATUE,    M_STATUE,       0xFFFF,   M_STATUEPART },
@@ -160,7 +173,7 @@ s32 musicGetXTrackForStage(s32 stageID)
     s32 i;
     for (i=0; music_setup_entries[i].stage_id!=0; i++)
     {
-        if (stageID == music_setup_entries[i].stage_id) 
+        if (stageID == music_setup_entries[i].stage_id)
         {
             return music_setup_entries[i].xtrack;
         }
@@ -168,3 +181,4 @@ s32 musicGetXTrackForStage(s32 stageID)
 
     return -1;
 }
+

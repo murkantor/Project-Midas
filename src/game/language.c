@@ -3,9 +3,8 @@
 #include <memp.h>
 #include "language.h"
 #include "ob.h"
-#ifndef TARGET_N64
+#include "port_game.h"
 #include <string.h> /* memcpy: langCopyGlyph */
-#endif
 
 // bss
 //CODE.bss:8008C640
@@ -129,10 +128,21 @@ void *LnameX_lookuptable[45][2] = {
 #endif
 
 // cannonically gettextloadnum
+/* PORT: the cart's own level -> text bank map (romdata_tables.c
+ * cdataLangBanks replays the cart's version of this function: Tournament
+ * Edition sends all 107 of its level ids to one shared bank, where this
+ * switch hung on every level it does not list). -1 = not mapped by the cart:
+ * the switch below decides, as on N64. */
+s8 port_lang_bank_of_level[128] = { [0 ... 127] = -1 };
+
 LEVELID langGetLangBankIndexFromStagenum(LEVELID level)
 {
     LEVELID return_id;
 
+    if ((u32) level < 128 && port_lang_bank_of_level[level] >= 0)
+    {
+        return port_lang_bank_of_level[level];
+    }
     switch(level)
     {
         case LEVELID_DAM:
@@ -280,7 +290,6 @@ extern u8 _efontchardataSegmentRomStart;
 extern u8 _jfontchardataSegmentRomStart;
 void romCopy(void *target, void *source, u32 size);
 
-#ifndef TARGET_N64
 /* PC: the glyph segments are host arrays that segments.c fills from the ROM
  * (sizes as declared there). A code past them, from a garbled two-byte string,
  * copies a blank glyph instead of reading past the array. */
@@ -294,7 +303,6 @@ static void langCopyGlyph(void *dst, const u8 *seg, u32 segsize, u32 off, u32 si
         memset(dst, 0, size);
     }
 }
-#endif
 
 struct jpncharpixels *langGetJpnCharPixels(s32 codepoint)
 {
@@ -303,14 +311,12 @@ struct jpncharpixels *langGetJpnCharPixels(s32 codepoint)
 	s32 freeindexmulti = -1;
 	s32 multibyte = 0;
 
-#ifndef TARGET_N64
     /* In English the two-byte path (textrelated.c) can still reach here from a
      * high-bit byte in a string, but langInit allocates the glyph cache only
      * for Japanese: return the cache base as before (a blank glyph). */
     if (g_JpnCacheCacheItems == NULL) {
         return &g_JpnCharCachePixels[0];
     }
-#endif
 
 
 	if (codepoint & 0x2000) {
@@ -359,12 +365,8 @@ struct jpncharpixels *langGetJpnCharPixels(s32 codepoint)
 		g_JpnCacheCacheItems[freeindexsingle].ttl = 2;
 		g_JpnCacheCacheItems[freeindexsingle].codepoint = codepoint >> 1;
 
-#ifndef TARGET_N64
 		langCopyGlyph(&g_JpnCharCachePixels[freeindexsingle * 8], &_jfontchardataSegmentRomStart, LANG_JFONT_SIZE,
 		              (u32) (codepoint >> SHIFTAMOUNT) * 0x60, 0x60);
-#else
-		romCopy(&g_JpnCharCachePixels[freeindexsingle * 8], (romptr_t) &_jfontchardataSegmentRomStart + (codepoint >> SHIFTAMOUNT) * 0x60, 0x60);
-#endif
 
 		return &g_JpnCharCachePixels[freeindexsingle * 8];
 	}
@@ -375,12 +377,8 @@ struct jpncharpixels *langGetJpnCharPixels(s32 codepoint)
 		g_JpnCacheCacheItems[freeindexmulti + 0].codepoint = codepoint >> 1;
 		g_JpnCacheCacheItems[freeindexmulti + 1].codepoint = codepoint >> 1;
 
-#ifndef TARGET_N64
 		langCopyGlyph(&g_JpnCharCachePixels[freeindexmulti * 8], &_efontchardataSegmentRomStart, LANG_EFONT_SIZE,
 		              (u32) ((codepoint & 0x1fff) >> SHIFTAMOUNT) * 0x80, 0x80);
-#else
-		romCopy(&g_JpnCharCachePixels[freeindexmulti * 8], (romptr_t) &_efontchardataSegmentRomStart + ((codepoint & 0x1fff) >> SHIFTAMOUNT) * 0x80, 0x80);
-#endif
 
 		return &g_JpnCharCachePixels[freeindexmulti * 8];
 	}
@@ -389,20 +387,28 @@ struct jpncharpixels *langGetJpnCharPixels(s32 codepoint)
 }
 
 
+/* langGet's slot count per bank, measured on first use of a bank image; a
+ * (re)load or clear forgets it - a new bank can land at the same address */
+static u32 *s_LangCountBank[45];
+static u32 s_LangCount[45];
+
 void langLoadToAddr(u32 id)
 {
     g_LangBanks[id] = _fileNameLoadToBank(LnameX_lookuptable[id][j_text_trigger],1,0x100,MEMPOOL_STAGE);
+    s_LangCountBank[id] = NULL;
 }
 
 
 void langLoadToBank(int id,u8 *target,int size)
 {
     g_LangBanks[id] = _fileNameLoadToAddr(LnameX_lookuptable[id][j_text_trigger],1,target,size);
+    s_LangCountBank[id] = NULL;
 }
 
 
 void langClearBank(s32 textBank) {
     g_LangBanks[textBank] = 0;
+    s_LangCountBank[textBank] = NULL;
 }
 
 /**
@@ -417,16 +423,13 @@ u8 * langGet(s32 slotID)
     u32 textslot_offset;
     u32 output_slot;
 
-#ifndef TARGET_N64
     if (bank_id >= 45)
     {
         return (u8 *)"Error: Bank index out of range";
     }
-#endif
 
     textbank_ptr = g_LangBanks[bank_id]; /* get the text file bank ID index the text ptr table */
 
-#ifndef TARGET_N64
     /* PORT: an unloaded text bank is NULL here; return an empty string rather
      * than NULL because the measure and render paths dereference the result
      * unconditionally. */
@@ -434,17 +437,70 @@ u8 * langGet(s32 slotID)
     {
         return (u8 *)"Error: Bank not loaded";
     }
-#endif
+    {
+        /* PORT: a stock text id the compiled code passes, which this cart's
+         * code replaced by another (romdata_tables.c cdataTextIdRemap) - used
+         * only when the stock slot is past the end of the cart's bank, where
+         * it cannot be one of the cart's own ids (Tournament Edition: "kill
+         * count" LGUN 218 -> 35; 218 read past its 41-slot bank) */
+        s32 r;
+
+        for (r = 0; r < port_text_remap_count; r++)
+        {
+            if (port_text_remap_from[r] == (u16) slotID)
+            {
+                /* the bank's slot count: entries before its first string */
+                u32 first = 0xFFFFFFFFu, n;
+                for (n = 0; n < 1024 && (u32) &textbank_ptr[n] < first; n++)
+                {
+                    if (textbank_ptr[n] != 0 && textbank_ptr[n] < first)
+                    {
+                        first = textbank_ptr[n];
+                    }
+                }
+                if ((u32) (slotID & 0x03FF) >= n)
+                {
+                    slotID = port_text_remap_to[r];
+                }
+                break;
+            }
+        }
+    }
+    {
+        /* PORT: a slot past the end of the bank's table reads string BYTES
+         * as the pointer (Nigeria Forest: an objective's text id past its
+         * cart's 22-slot LjunE - "aske" taken as an address, AV in the
+         * setup lint on the stage load). Every caller dereferences the
+         * result, so a slot the bank does not have gets the not-loaded
+         * string, whatever the cart. Slot count = entries before the bank's
+         * first string (a compiled bank whose strings live below its table
+         * is not bounded). */
+        if (s_LangCountBank[bank_id] != textbank_ptr)
+        {
+            u32 first = 0xFFFFFFFFu, n;
+
+            for (n = 0; n < 1024 && (u32) (uintptr_t) &textbank_ptr[n] < first; n++)
+            {
+                if (textbank_ptr[n] != 0 && textbank_ptr[n] < first)
+                {
+                    first = textbank_ptr[n];
+                }
+            }
+            s_LangCount[bank_id] = (first < (u32) (uintptr_t) textbank_ptr) ? 1024u : n;
+            s_LangCountBank[bank_id] = textbank_ptr;
+        }
+        if ((u32) (slotID & 0x03FF) >= s_LangCount[bank_id])
+        {
+            return (u8 *) "Sorry, string not loaded.";
+        }
+    }
     textslot_offset = textbank_ptr[slotID & 0x03FF]; /* load the textbank ptr table then get the slot's offset */
 
     output_slot = textslot_offset; /* add the text slot offset to the base ptr to get the ptr to text file's slot */
-#ifdef TARGET_N64
-    output_slot += (u32)textbank_ptr;
-#endif
     /* PORT: compiled-in text banks (char *LxE[] = {...}) store absolute
      * pointers, not bank-relative offsets, so don't add the base. */
-    #if defined(DEBUG) || !defined(TARGET_N64)
     return (textslot_offset != 0) ? (u8 *)output_slot : "Sorry, string not loaded.";
-    #endif
     return (textslot_offset != 0) ? (u8*)output_slot : NULL;
 }
+
+

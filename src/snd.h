@@ -115,13 +115,11 @@ typedef struct ALSoundState_s {
     */
     u8 playingState;
 
-#ifndef TARGET_N64
     /* Where this sound was last placed, so portSndPanTick can keep re-panning
      * one-shot sounds as the listener turns. It is a copy, not a pointer,
      * because the source prop can be freed while the sound still plays. */
     f32 portPanPos[3];
     s32 portPanTracked;
-#endif
 
 } ALSoundState;
 
@@ -166,7 +164,11 @@ struct ALInstrumentAlt_s
 {
     s32 unk0;
     s32 unk4;
+#if UINTPTR_MAX <= 0xFFFFFFFFu
     s32 unk8;
+#endif
+    /* this view reads ALInstrument.soundArray one slot early (1-based sfx
+     * ids); with 8-byte pointers that is +8, so the third word goes */
     ALSound *soundArray[1];
 };
 
@@ -188,7 +190,6 @@ void sndDeactivate(ALSoundState *state);
 void sndDeactivateAllSfxByFlag_1(void);
 void sndCreatePostEvent(ALSoundState *state, s16 eventType, s32 arg2);
 ALSoundState *sndPlaySfx(struct ALBankAlt_s *soundBank, s16 soundIndex, ALSoundState *pendingState);
-#ifndef TARGET_N64
 /* Head of the ALLOCATED (live) sound state list - what propobj.c
  * portSndPanTick walks each field to re-pan tracked emitters. Follow it
  * with link.next; it is NULL-terminated. */
@@ -198,12 +199,12 @@ s32 portSndKillAllSfx(s32 *voices);
 /* GE_SNDEVTQ=0 restores the vanilla SFX event queue (no coalescing, eviction or
  * extra headroom) for comparison. Read from the environment once. */
 s32 portSndEvtqPolicy(void);
-#endif
 u16 sndGetSfxSlotFirstNaturalVolume(void);
 void sndApplyVolumeAllSfxSlot(u16 arg0);
 void sndSetScalerApplyVolumeAllSfxSlot(f32 arg0);
 
 extern s8 g_sndBootswitchSound;
+extern s32 g_PortSndPreemptNow;   /* PORT: the next sound started preempts at once (gunfire.c) */
 
 
 #endif

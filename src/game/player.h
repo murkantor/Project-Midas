@@ -73,20 +73,20 @@ struct player_data {
     int killed_civilians;
 };
 
-extern struct player *g_playerPointers[4];
+extern struct player *g_playerPointers[MAX_PLAYER_COUNT];
 
 // extern struct player_data player1_player_data;
 // extern struct player_data player2_player_data;
 // extern struct player_data player3_player_data;
 // extern struct player_data player4_player_data;
 
-extern struct player_data g_playerPlayerData[4];
+extern struct player_data g_playerPlayerData[MAX_PLAYER_COUNT];
 
 extern struct player *g_CurrentPlayer;
 extern struct player_data *g_playerPerm;
 extern s32 player_num;
 extern s32 random_byte;
-extern PLAYER_ID array_PLAYER_IDs[4];
+extern PLAYER_ID array_PLAYER_IDs[MAX_PLAYER_COUNT];
 
 
 void reset_play_data_ptrs(void);
@@ -95,6 +95,24 @@ void shuffle_player_ids(void);
 s32 get_nth_player_from_shuffled(PLAYER_ID id);
 void set_cur_player(s32 playernum);
 s32 getPlayerCount(void);
+s32 portRegimeCount(void);  /* player.c: getPlayerCount for Rare's solo-vs-MP tests (a 1-seat online DM reads 2) */
+s32 portCoopActive(void);   /* front.c: the Co-Op scenario is in play (docs/port/coop.md) */
+s32 portSoloRegime(void);   /* player.c: getPlayerCount() == 1 that means a solo mission (not a 1-seat online Co-Op) */
+s32 portMultiRegime(void);  /* player.c: !portSoloRegime() - Rare's getPlayerCount() >= 2 */
+s32 portStageIsCredits(void);   /* player.c: LEVELID_CUBA as the ending, not a Multiplayer cart's arena on its number */
+s32 portSeatTotal(void);    /* player.c: the seats the stage was loaded with - the bound for kill_counts sums (online the shown count can fall below it) */
+s32 portModernWatchActive(void);   /* mpmenu.c: Co-Op's watch is the menu (Co-Op, or online MP's Modern Watch rule) */
+s32 portViewPlayerCount(void);        /* player.c: getPlayerCount for the layout, 1 in Co-Op (full views) */
+s32 portViewSlotCount(void);         /* game_viewlayout.c: getPlayerCount, or team Split's cell count */
+s32 portViewSlot(void);              /* game_viewlayout.c: the pass's cell in the layout (team Split: its rank) */
+s32 portPassPlayerCount(void);        /* player.c: player passes per frame, 1 in a Co-Op cutscene */
+s32 portCoopFullViews(void);          /* player.c: Co-Op draws each player as a whole 1P frame */
+s32 portCoopCutsceneActive(void);     /* bondview2.c: a Co-Op cutscene owns the screen */
+s32 portCoopOwnerCutscene(void);      /* bondview2.c: ...one with a single owner (an exit cinematic, not the intro) */
+void portCoopCutsceneOwnerFirst(void);
+s32 portCoopPlayerChar(s32 player);   /* front.c: Co-Op player's profile character, -1 = the mission's Bond */
+void portCoopCharModel(s32 c, s32 *body, s32 *head);   /* front.c: mp_chr_setup[c]'s body and head */
+f32 portCoopPlayerPov(s32 player);    /* front.c: that player's eye height */
 void set_cur_player_screen_size(u32 width, u32 height);
 void set_cur_player_viewport_size(u32 ulx, u32 uly);
 

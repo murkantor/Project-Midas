@@ -2,6 +2,8 @@
 #include "ejectedcartridges.h"
 #include "bondtypes.h"
 #include "gun.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "objecthandler.h"
 
 // Copied from another file. Might need code reorganization to prevent the use of extra externs.
 extern ALSoundState* g_CasingSfxState;

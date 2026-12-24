@@ -1,8 +1,7 @@
 #include <ultra64.h>
-#ifndef TARGET_N64
 #include <stdio.h>  /* get_ptr_item_statistics out-of-range report */
 #include <string.h> /* memset - full-Model stack instances */
-#endif
+#include <stdlib.h> /* getenv - GE_GUNSTATDBG */
 #include <gbi_extension.h>
 #include "include/limits.h"
 #include <bondconstants.h>
@@ -13,6 +12,7 @@
 #include "bondview.h"
 #include "bondinv.h"
 #include "gun.h"
+#include "front.h"
 #include "chrobjdata.h"
 #include "game/propobj.h"
 #include "game/objective_status.h"
@@ -42,6 +42,9 @@
 #include "stan.h"
 #include "gbi_extension.h"
 #include "frametiming.h" /* speedgraphframes */
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bg.h"
+#include "dyn.h"
 
 
 // bss
@@ -129,6 +132,7 @@ CartridgeModelFileRecord ejected_cartridge[] = {
 
 //D:80033924
 #include <assets/obseg/gun/gunModelFileRecord.inc.c>
+#include "port_game.h"
 
 //D:80034C9C
 u32 cartridges_eject = 0;
@@ -520,25 +524,11 @@ extern struct ModelSkeleton skeleton_gun_kf7;
 // D:80036060 canonically freedist
 struct ModelHitEntry *g_ModelHitFreeList = NULL;
 
-#ifdef TARGET_N64
-typedef struct ModelHeader {
-            s16                unk00;
-            s16                Type;
-            struct ChrRecord  *chr;
-            ModelFileHeader   *obj;
-            RenderPosView     *render_pos;
-            union ModelRwData **datas;
-            f32               scale;
-            struct Model     *attachedto;
-            ModelNode        *attachedto_objinst;
-} ModelHeader;
-#else
 /* PORT: this truncated 0x20-byte Model is stack-allocated and cast to a full
  * Model*, so on GCC the fields past it read stack garbage (the watch menu's 3D
  * gun didn't draw). On PC the name is simply the full Model (a macro, so
  * `struct ModelHeader` resolves too) and both stack sites zero it before use. */
 #define ModelHeader Model
-#endif
 
 
 // forward declarations
@@ -725,7 +715,6 @@ s32 gunSample1PTransform(Weapon1PTransformKeyframe *keyframes, f32 time, Mtxf *m
 
 WeaponStats *get_ptr_item_statistics(ITEM_IDS item)
 {
-#ifndef TARGET_N64
     /* Every weapon accessor comes through here unchecked, so an out-of-range
      * item id (seen from a guard's kneel attack in Cradle) read wild memory.
      * Log each bad id once and return defaults so the game keeps running. */
@@ -742,16 +731,13 @@ WeaponStats *get_ptr_item_statistics(ITEM_IDS item)
 
         return &default_weaponstats;
     }
-#endif
 
     if (gitem_structs[item].has_no_model == 0)
     { /* weapon has model, return stats struct */
-#ifndef TARGET_N64
         if (gitem_structs[item].item_weapon_stats == NULL)
         {
             return &default_weaponstats;
         }
-#endif
         return gitem_structs[item].item_weapon_stats;
     }
     return &default_weaponstats; /* no model, return defaults */
@@ -930,6 +916,8 @@ int getCurrentWeaponOrItem(void)
 }
 
 
+void gunPortNoteHandLoad(GUNHAND hand, s32 item);
+
 void used_to_load_1st_person_model_on_demand(GUNHAND hand)
 {
     u32              size_buffer_weapon;
@@ -952,6 +940,13 @@ void used_to_load_1st_person_model_on_demand(GUNHAND hand)
                 size_buffer_weapon = getSizeBufferWeaponInHand(hand);
 
                 g_CurrentPlayer->copy_of_body_obj_header[hand] = *ptr_weapon_model;
+                {
+                    /* ROM loading (romdata.md 12e): the copy is what fileLoad
+                     * sees; let it find the compiled header the ROM's was
+                     * served over (else a mod gun that falls back mixes the
+                     * mod's counts with the compiled blob and faults) */
+                    romdataCdataAliasPristine(&g_CurrentPlayer->copy_of_body_obj_header[hand], ptr_weapon_model);
+                }
 
                 if (item == ITEM_SUIT_LF_HAND)
                 {
@@ -973,6 +968,7 @@ void used_to_load_1st_person_model_on_demand(GUNHAND hand)
             g_CurrentPlayer->hand_invisible[hand] = 1;
             g_CurrentPlayer->hand_item[hand]      = item;
             g_CurrentPlayer->field_2A44[hand]     = -1;
+            gunPortNoteHandLoad(hand, item);
         }
         else
         {
@@ -982,19 +978,70 @@ void used_to_load_1st_person_model_on_demand(GUNHAND hand)
 }
 
 
-#ifndef TARGET_N64
+/* What each player's hand weapon buffer really holds. The buffer (and the
+ * 64-bit host-layout node tree romfile_model.c builds for it, keyed by the
+ * buffer's address) lives OUTSIDE struct player, while copy_of_body_obj_header
+ * and hand_item live inside it: anything that rewinds struct player (netplay's
+ * re-prediction restore, net.c netPredictReplay) after a load leaves a header
+ * pointing at another model's tree. gunUpdateAndFire checks before it builds
+ * the hand model (gunPortHandModelStale) instead of reading garbage nodes. */
+static s32 s_GunLoadedItem[MAX_PLAYER_COUNT][2];
+static struct ModelNode **s_GunLoadedSwitches[MAX_PLAYER_COUNT][2];
+
+void gunPortNoteHandLoad(GUNHAND hand, s32 item)
+{
+    const s32 pn = get_cur_playernum() & MAX_PLAYER_MASK;
+    static s32 dbg = -1;
+
+    s_GunLoadedItem[pn][hand & 1] = item;
+    s_GunLoadedSwitches[pn][hand & 1] = g_CurrentPlayer->copy_of_body_obj_header[hand].Switches;
+    if (dbg < 0)
+    {
+        dbg = getenv("GE_GUNLOADDBG") != NULL;
+    }
+    if (dbg)
+    {
+        s32 repred = 0;
+        fprintf(stderr, "ge: gunload p%d h%d item %d buf %p sw %p repred %d\n", pn, (s32) hand, item,
+                (void *) g_CurrentPlayer->ptr_hand_weapon_buffer[hand],
+                (void *) g_CurrentPlayer->copy_of_body_obj_header[hand].Switches, repred);
+    }
+}
+
+/* nonzero = the hand's header no longer describes what its buffer holds; the
+ * hand is reloaded on the next gun tick (used_to_load_1st_person_model_on_demand) */
+s32 gunPortHandModelStale(GUNHAND hand)
+{
+    const s32 pn = get_cur_playernum() & MAX_PLAYER_MASK;
+    static s32 logged;
+
+    if (g_CurrentPlayer->hand_item[hand] == s_GunLoadedItem[pn][hand & 1]
+        && g_CurrentPlayer->copy_of_body_obj_header[hand].Switches == s_GunLoadedSwitches[pn][hand & 1])
+    {
+        return 0;
+    }
+    if (logged < 20)
+    {
+        logged++;
+        fprintf(stderr, "ge: gun: STALE hand model p%d h%d: hand_item %d sw %p, buffer holds item %d sw %p - reloading\n",
+                pn, (s32) hand, g_CurrentPlayer->hand_item[hand], (void *) g_CurrentPlayer->copy_of_body_obj_header[hand].Switches,
+                s_GunLoadedItem[pn][hand & 1], (void *) s_GunLoadedSwitches[pn][hand & 1]);
+    }
+    if (g_CurrentPlayer->hand_invisible[hand] >= 0 && g_CurrentPlayer->lock_hand_model[hand] == 0)
+    {
+        g_CurrentPlayer->field_2A44[hand] = g_CurrentPlayer->hand_item[hand];
+        g_CurrentPlayer->hand_invisible[hand] = -3; /* < -2: loads on the next tick */
+    }
+    return 1;
+}
+
+
 /* Diagnostic (GE_GUN_AUDIT, run once by pcsched): force-load a few weapon
  * models through the normal hands/watch path and report each texture-table
  * entry's state. Names textures that fail to load without needing gameplay;
  * combine with GE_DUMP_BOND for per-display-list detail. */
 void portGunTexAudit(void)
 {
-    extern ModelFileHeader ak47_header;
-    extern ModelFileHeader laser_header;
-    extern ModelFileHeader grenadelaunch_header;
-    extern ModelFileHeader wppk_header;
-    extern ModelFileHeader m16_header;
-    extern ModelFileHeader fnp90_header;
     static ModelFileHeader *heads[6];
     static char *names[] = { "Gak47Z", "GlaserZ", "GgrenadelaunchZ", "GwppkZ", "Gm16Z", "Gfnp90Z" };
     s32 f;
@@ -1011,6 +1058,7 @@ void portGunTexAudit(void)
     {
         ModelFileHeader h = *heads[f];
 
+        romdataCdataAliasPristine(&h, heads[f]); /* the copy, as in used_to_load_1st_person_model_on_demand */
         fprintf(stderr, "gunaudit: ==== %s numtextures=%d ====\n", names[f], h.numtextures);
         fflush(stderr);
 
@@ -1023,7 +1071,6 @@ void portGunTexAudit(void)
              * data (texLoad's left-side header), so it is recoverable. */
             u32 id = h.Textures[t].TextureID;
             s32 texnum = (id >= (u32)MAX_TEXTURES) ? *(s16 *)((u8 *)id - 8) : (s32)id;
-            extern struct texpool *portModelTexPool(void);
             struct tex *rec = texFindInPool(texnum, portModelTexPool());
 
             fprintf(stderr, "gunaudit:   tex[%02d] id=%4d %ux%u tiles=%u depth=%u -> %08x%s",
@@ -1060,7 +1107,6 @@ void portGunTexAudit(void)
         {
             /* dump every converted node display list so the streams can be
              * diffed offline (used to track down the green muzzle flash) */
-            extern void ge_dbg_gfxdump(const char *tag, void *gdl, int count);
             ModelNode *node = NULL;
             Gfx *gdl = NULL;
             s32 n = 0;
@@ -1085,7 +1131,101 @@ void portGunTexAudit(void)
         fflush(stderr);
     }
 }
-#endif
+
+/* diagnostic (GE_GUNSCAN, fired once by pcsched at a fixed frame): load every
+ * gun record's first-person model through the same copy-then-load path the
+ * hands use, naming each one BEFORE it loads. A mod model that faults inside
+ * the promote (Murk's Goldfinger crash: READ of a raw segment-5 address in
+ * modelPromoteNodeOffsetsToPointers, 14 minutes into a mission) therefore
+ * names itself as the last line of the log. */
+void portGunModelScan(void)
+{
+    u32 n = (u32) (sizeof(gitem_structs) / sizeof(gitem_structs[0]));
+    u32 i;
+
+    fprintf(stderr, "gunscan: %u gun records\n", n);
+    fflush(stderr);
+
+    for (i = 0; i < n; i++)
+    {
+        ModelFileHeader h;
+
+        if (gitem_structs[i].item_header == NULL || gitem_structs[i].item_file_name == NULL
+            || gitem_structs[i].has_no_model != 0)
+        {
+            continue;
+        }
+
+        fprintf(stderr, "gunscan: item %3u %-18s numtextures=%d ...\n",
+                i, gitem_structs[i].item_file_name, gitem_structs[i].item_header->numtextures);
+        fflush(stderr);
+
+        h = *gitem_structs[i].item_header;
+        romdataCdataAliasPristine(&h, gitem_structs[i].item_header);
+        load_object_fill_header(&h, (u8 *) gitem_structs[i].item_file_name, NULL, 0, NULL);
+
+        fprintf(stderr, "gunscan: item %3u %-18s ok (root %p)\n",
+                i, gitem_structs[i].item_file_name, (void *) h.RootNode);
+        fflush(stderr);
+    }
+
+    fprintf(stderr, "gunscan: done\n");
+    fflush(stderr);
+}
+
+/* TEMPORARY probe (GE_FINDTABLE=1): find a compiled table's N64 address by
+ * searching the cart's inflated data segment for its big-endian image. Run
+ * against the STOCK cart to learn an address for the serve lists. */
+void portFindIntroTable(void)
+{
+    extern struct intro_char intro_char_table[];
+    u32 csize = 0;
+    const u8 *cdata = romdataCdata(&csize);
+    u32 vbase = romdataCdataVaddr();
+    u8 pat[40];
+    u32 i, j, n = 0;
+
+    if (cdata == NULL) {
+        fprintf(stderr, "findtable: no cdata\n");
+        return;
+    }
+
+    /* the first two entries, host -> big endian */
+    for (i = 0; i < 2; i++) {
+        s32 b = (s32) intro_char_table[i].body;
+        s32 h = (s32) intro_char_table[i].head;
+        s16 t[4];
+        s32 f = intro_char_table[i].flag;
+
+        t[0] = intro_char_table[i].text1;
+        t[1] = intro_char_table[i].text2;
+        t[2] = intro_char_table[i].text3;
+        t[3] = intro_char_table[i].RESERVED;
+
+        pat[n++] = (u8) (b >> 24); pat[n++] = (u8) (b >> 16); pat[n++] = (u8) (b >> 8); pat[n++] = (u8) b;
+        pat[n++] = (u8) (h >> 24); pat[n++] = (u8) (h >> 16); pat[n++] = (u8) (h >> 8); pat[n++] = (u8) h;
+        for (j = 0; j < 4; j++) {
+            pat[n++] = (u8) (t[j] >> 8); pat[n++] = (u8) t[j];
+        }
+        pat[n++] = (u8) (f >> 24); pat[n++] = (u8) (f >> 16); pat[n++] = (u8) (f >> 8); pat[n++] = (u8) f;
+    }
+
+    fprintf(stderr, "findtable: pattern %u bytes, cdata %u bytes at %08X\n", n, csize, vbase);
+
+    for (i = 0; i + n <= csize; i++) {
+        for (j = 0; j < n; j++) {
+            if (cdata[i + j] != pat[j]) {
+                break;
+            }
+        }
+        if (j == n) {
+            fprintf(stderr, "findtable: intro_char_table at %08X (cdata offset 0x%X)\n", vbase + i, i);
+        }
+    }
+
+    fprintf(stderr, "findtable: done\n");
+    fflush(stderr);
+}
 
 
 // Called by unused functions.
@@ -1403,7 +1543,6 @@ f32 get_item_in_hand_zoom(void) {
     return get_ptr_item_statistics(get_item_in_hand_or_watch_menu(GUNRIGHT))->Zoom;
 }
 
-#ifndef TARGET_N64
 /* GE_TICKHZ: the zoom step multiplies once per tick, so for sub-field ticks
  * (delta < 1) use factor^delta to keep the per-second zoom rate independent of
  * tickhz. delta >= 1 must keep the single vanilla multiply or demo playback
@@ -1411,7 +1550,6 @@ f32 get_item_in_hand_zoom(void) {
  * functions under GCC. */
 static f32 gunZoomStepFactor(f32 zoom)
 {
-    extern float powf(float, float);
     f32 factor = 1.0f + (zoom * 0.1f);
 
     if (g_GlobalTimerDelta >= 1.0f)
@@ -1420,9 +1558,6 @@ static f32 gunZoomStepFactor(f32 zoom)
     }
     return powf(factor, g_GlobalTimerDelta);
 }
-#else
-#define gunZoomStepFactor(zoom) (1.0f + ((zoom) * 0.1f))
-#endif
 
 void camera_sniper_zoom_out(f32 zoom)
 {
@@ -1473,25 +1608,124 @@ f32 bondwalkItemGetForceOfImpact(ITEM_IDS item)
 	return get_ptr_item_statistics(item)->ForceOfImpact;
 }
 
+/* THE FIRE CYCLE'S CADENCE - see docs/port/fire-rate-cadence.md.
+ *
+ * The shot cycle's thresholds are counted in FIELDS (field_890 accumulates
+ * g_ClockTimer), but the cycle is STEPPED once per call, and gunTickHandState
+ * runs once per field at any tick rate. The console stepped it once per SIM
+ * TICK, measured at 2.7-3.7 fields (mean ~3.1) across the shipped demos - the
+ * same ground truth GUARD_AIM_CADENCE and PLAYER_LAUNCH_CADENCE are pinned to.
+ * So every weapon whose authored timing bytes are ~0 - the cycle is then all
+ * state hops and no authored time - fires about three times too fast here.
+ * That was Murk's "watch laser hold fire fires far too quickly" (2026-08-21,
+ * fixed for those two item ids only) and his "some weapons fire far too
+ * quickly, especially custom ones in mods" (2026-09-20): mods author those
+ * bytes at 0 far more often than Rare did.
+ *
+ * 3.0 is the same figure Murk picked for guard aim. LIVE play pins it; a
+ * ramrom RECORDING or REPLAY keeps vanilla arithmetic so demo bit-sync is
+ * untouched. GE_GUNCADENCE=n overrides the tick length (2 = the port's old
+ * 30fps-console model), GE_GUNFLOOR=n the floor (0 = vanilla, no floor). */
+s32 portGunFireCadence(void)
+{
+    static s32 cad = -1;
+
+    if (cad < 0) {
+        const char *e = getenv("GE_GUNCADENCE");
+        cad = (e != NULL && *e != '\0') ? atoi(e) : GUN_FIRE_CADENCE;
+        if (cad < 1) {
+            cad = 1;
+        }
+    }
+
+    return cad;
+}
+
+/**
+ * Minimum shot-cycle length in FIELDS. 0 while a demo is recording or
+ * replaying, so those runs keep vanilla timing exactly.
+ */
+s32 portGunCycleFloor(void)
+{
+    static s32 floorfields = -1;
+
+    if (portDemoCadenceActive(0)) {
+        return 0;
+    }
+
+    if (floorfields < 0) {
+        const char *e = getenv("GE_GUNFLOOR");
+        floorfields = (e != NULL && *e != '\0') ? atoi(e) : GUN_FIRE_MIN_CYCLE;
+        if (floorfields < 0) {
+            floorfields = 0;
+        }
+    }
+
+    return floorfields;
+}
+
 /**
  * Address 0x7F05DFCC
  */
 s8 bondwalkItemGetAutomaticFiringRate(ITEM_IDS item) {
-#ifndef TARGET_N64
-    /* GE_TICKHZ: pick the rate from portTickCadence (the last whole-field
-     * delta), not speedgraphframes, which alternates 1,0 under sub-field ticks.
-     * Otherwise the 0-ticks return the un-doubled rate and gunTickHandState
-     * fires full-auto weapons at double speed; identical at GE_TICKHZ=60. */
-    if (portTickCadence == 1)
-#else
-    if (speedgraphframes == 1)
-#endif
+    /* The authored rate counts TICKS between shots and the gate that reads it
+     * (`field_88C % rate == 0`) advances once per field, so the wall-clock
+     * period is rate x portTickCadence fields. Vanilla only compensated for a
+     * console running flat out (speedgraphframes == 1 -> x2 = a 30fps tick);
+     * live play here targets the measured console tick instead, so the period
+     * is rate x portGunFireCadence() fields at ANY tick rate. The multiplier
+     * is an integer, so the pin is exact at cadence 1 (every GE_TICKHZ >= 60)
+     * and rounded below that, as vanilla's own x2 step was.
+     *
+     * A rate of 0 is not authored by Rare (-1 = semi only) but mods write it -
+     * GE_shotgunfunrun item 35 - and BOTH readers take `rate % ` with only a
+     * `< 0` guard, which is an integer divide by zero on x86 (harmless on
+     * MIPS). Clamp it to the fastest legal rate and say so once. */
     {
-        return get_ptr_item_statistics(item)->AutomaticFiringRate * 2;
-    }
+        /* the field is u8 but its sentinel is signed - vanilla reads 0xFF back
+         * through the s8 return as -1, "semi-automatic only". Take the sign
+         * here or that sentinel becomes a rate of 255. */
+        s32 rate = (s8) get_ptr_item_statistics(item)->AutomaticFiringRate;
+        s32 cad, mult;
 
-    return get_ptr_item_statistics(item)->AutomaticFiringRate;
+        if (rate == 0) {
+            static s32 lastbad = -1; /* one line per offending item, as above */
+
+            if ((s32) item != lastbad) {
+                lastbad = (s32) item;
+                fprintf(stderr, "ge: gun: item %d authors an automatic firing rate of 0 "
+                                "(divide by zero on this CPU) - clamped to 1\n", (s32) item);
+                fflush(stderr);
+            }
+
+            rate = 1;
+        }
+
+        if (rate < 0) {
+            return (s8) rate; /* semi-automatic only - vanilla meaning */
+        }
+
+        if (portDemoCadenceActive(0)) {
+            return (s8) ((portTickCadence == 1) ? rate * 2 : rate);
+        }
+
+        cad = portTickCadence < 1 ? 1 : portTickCadence;
+        mult = (portGunFireCadence() + cad / 2) / cad;
+
+        if (mult < 1) {
+            mult = 1;
+        }
+
+        rate *= mult;
+
+        if (rate > 127) {
+            rate = 127; /* the return is s8 - a slow mod rate must not wrap negative */
+        }
+
+        return (s8) rate;
+    }
 }
+
 
 
 u8 bondwalkItemGetSoundTriggerRate(ITEM_IDS item) {
@@ -1857,6 +2091,7 @@ void gunInitProjectileFromPlayer(ObjectRecord *obj, coord3d *targetpos, Mtxf *ar
     f32 ylo;
     s32 usedfallback;
     f32 stanheight;
+
     /* [8], not [2]: bgFindRoomsAlongSegment (bg.c) always reads its
      * fromRooms arg as 8 bytes (see propobj.c's "u8 roomSet[8]" at its
      * other call sites; unkCC[8] is documented "array of rooms"). The
@@ -1988,7 +2223,6 @@ void generate_player_thrown_grenade(s32 hand)
     spE0.f[0] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][0];
     spE0.f[1] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][1];
     spE0.f[2] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][2];
-#ifndef TARGET_N64
     {   /* Weapon FOV: thrown from the hand as drawn, toward the same aim */
         coord3d aimdir = base_speed_vec;
 
@@ -1999,7 +2233,6 @@ void generate_player_thrown_grenade(s32 hand)
             throw_speed_vec.f[2] += (aimdir.f[2] - base_speed_vec.f[2]) * base_velocity;
         }
     }
-#endif
 
     matrix_4x4_set_identity(&spA0_a);
     matrix_4x4_copy(&g_CurrentPlayer->hands[hand].throw_item_pos_related, &sp40_f);
@@ -2019,8 +2252,7 @@ void generate_player_thrown_grenade(s32 hand)
             wor->timer = 0;
         }
 
-        wor->runtime_bitflags &= ~(RUNTIMEBITFLAG_OWNER);
-        wor->runtime_bitflags |= get_cur_playernum() << RUNTIMEBITSHIFT_OWNER;
+        RUNTIMEBITS_OWNER_SET(wor->runtime_bitflags, get_cur_playernum());
 
         gunInitProjectileFromPlayer(wor, &spE0, &spA0_a, &throw_speed_vec, &spFC);
 
@@ -2088,7 +2320,6 @@ void generate_player_thrown_knife(s32 hand)
     spE0.f[0] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][0];
     spE0.f[1] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][1];
     spE0.f[2] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][2];
-#ifndef TARGET_N64
     {   /* Weapon FOV: thrown from the hand as drawn, toward the same aim */
         coord3d aimdir = base_speed_vec;
 
@@ -2099,7 +2330,6 @@ void generate_player_thrown_knife(s32 hand)
             throw_speed_vec.f[2] += (aimdir.f[2] - base_speed_vec.f[2]) * base_velocity;
         }
     }
-#endif
 
     matrix_4x4_set_rotation_around_z(4.712389f, &spA0_a);
     matrix_4x4_set_rotation_around_x(M_PI_F, &sp40_f);
@@ -2113,12 +2343,22 @@ void generate_player_thrown_knife(s32 hand)
 
     guRotateF(&spFC, 360.0f / ((randomGetNext() * (0.5f / (f32)INT_MAX)) + 12.1f), spA0_a.m[1][0], spA0_a.m[1][1], spA0_a.m[1][2]);
 
-    wor = create_new_item_instance_of_model(PROP_CHRKNIFE, ITEM_THROWKNIFE);
+    {
+        /* PORT: the prop this cart's code throws - its `li a0` at 7F05F298
+         * (stock PROP_CHRKNIFE; Wreck's NextStep throws 0xD1), read off the
+         * cart (romdata.c romdataCodeLi), only a record the cart has */
+        s32 knife = romdataCodeLi(0x7F05F298u, 4 /* a0 */, 0, PORT_PROP_RECORDS_CAP - 2, PROP_CHRKNIFE);
+
+        if (PitemZ_entries[knife].filename == NULL)
+        {
+            knife = PROP_CHRKNIFE;
+        }
+        wor = create_new_item_instance_of_model(knife, ITEM_THROWKNIFE);
+    }
 
     if (wor != NULL)
     {
-        wor->runtime_bitflags &= ~(RUNTIMEBITFLAG_OWNER);
-        wor->runtime_bitflags |= get_cur_playernum() << RUNTIMEBITSHIFT_OWNER;
+        RUNTIMEBITS_OWNER_SET(wor->runtime_bitflags, get_cur_playernum());
 
         gunInitProjectileFromPlayer(wor, &spE0, &spA0_a, &throw_speed_vec, &spFC);
 
@@ -2325,8 +2565,7 @@ void generate_player_thrown_object(s32 hand)
             break;
         }
 
-        wor->runtime_bitflags &= ~(RUNTIMEBITFLAG_OWNER);
-        wor->runtime_bitflags |= get_cur_playernum() << RUNTIMEBITSHIFT_OWNER;
+        RUNTIMEBITS_OWNER_SET(wor->runtime_bitflags, get_cur_playernum());
 
         gunInitProjectileFromPlayer(wor, &spE0, &spA0_a, &throw_speed_vec, &unk_mtxf);
 
@@ -2365,9 +2604,7 @@ void gunSpawnGLGrenade(s32 handnum)
     coord3d aimdir;
     PropRecord *playerprop;
     coord3d *prevplayerpos;
-#ifndef TARGET_N64
     coord3d launchpos;
-#endif
 
     hand = &g_CurrentPlayer->hands[handnum];
 
@@ -2377,10 +2614,8 @@ void gunSpawnGLGrenade(s32 handnum)
     matrix_4x4_set_identity(&identitymtx);
     bullet_path_from_screen_center(&aimpos, &aimdir, handnum);
     mtx4RotateVecInPlace(currentPlayerGetViewToWorldMtxf(), &aimdir);
-#ifndef TARGET_N64
     launchpos = hand->field_B58;
     gunWeaponFovLaunch(handnum, &launchpos, &aimdir);   /* Weapon FOV: from the drawn launcher, toward the same aim */
-#endif
 
     launchvel.x = aimdir.x * 33.333332f;
     launchvel.y = aimdir.y * 33.333332f;
@@ -2404,14 +2639,9 @@ void gunSpawnGLGrenade(s32 handnum)
     if (grenadeobj != NULL)
     {
         grenadeobj->timer = GLGRENADE_TIMER;
-        grenadeobj->runtime_bitflags &= ~RUNTIMEBITFLAG_OWNER;
-        grenadeobj->runtime_bitflags |= get_cur_playernum() << RUNTIMEBITSHIFT_OWNER;
+        RUNTIMEBITS_OWNER_SET(grenadeobj->runtime_bitflags, get_cur_playernum());
 
-#ifdef TARGET_N64
-        gunInitProjectileFromPlayer(grenadeobj, &hand->field_B58, &launchmtx, &launchvel, (s32 *)&identitymtx);
-#else
         gunInitProjectileFromPlayer(grenadeobj, &launchpos, &launchmtx, &launchvel, (s32 *)&identitymtx);
-#endif
 
         if (grenadeobj->runtime_bitflags & RUNTIMEBITFLAG_00000080)
         {
@@ -2608,9 +2838,7 @@ void gunFireTankShell(s32 handnum)
         spawnpos.x = hand->field_B58.x;
         spawnpos.y = hand->field_B58.y;
         spawnpos.z = hand->field_B58.z;
-#ifndef TARGET_N64
         gunWeaponFovLaunch(handnum, &spawnpos, &aimdir);   /* from the drawn launcher, toward the same aim */
-#endif
 
         if (1);
 
@@ -2652,8 +2880,7 @@ void gunFireTankShell(s32 handnum)
     }
 
     obj->timer = -1;
-    obj->runtime_bitflags &= ~RUNTIMEBITFLAG_OWNER;
-    obj->runtime_bitflags |= get_cur_playernum() << RUNTIMEBITSHIFT_OWNER;
+    RUNTIMEBITS_OWNER_SET(obj->runtime_bitflags, get_cur_playernum());
 
     gunInitProjectileFromPlayer(obj, &spawnpos, &shellmtx, &velocity, (s32 *) &identitymtx);
 
@@ -2688,4 +2915,186 @@ const char g_GunHudIntegerFormat[] = "%d\n";
 const char aSD[] = "%s: %d\n";
 const char g_GunDeathCountFormat[] = "%s %d %s\n";
 const char aSD_0[] = "%s: %d\n";
+
+/**
+ * ROM loading (docs/port/romdata.md §12e): the weapon tables are compiled
+ * data the cart carries in cdata at fixed addresses - a mod's edited
+ * weapon stats, ammo limits and gun records never imported before. Serve
+ * this ROM's copies over the compiled ones, field by field (pointers keep
+ * their compiled host values). Called from romdataInit, after the ROM's
+ * data segment is inflated.
+ *
+ * Addresses are the stock (U) data-segment symbols (the //D: comments):
+ * gitem_structs 0x80033924 .. cartridges_eject 0x80034C9C, the 45
+ * WeaponStats 0x80032494 .. 0x80033924 (reached through each record's
+ * item_weapon_stats pointer, so a mod that re-points a gun still lands on
+ * the right table), ammo_related 0x80035EF0.
+ *
+ * Each map is {N64 offset, width, host offset}: the cart side is the N64
+ * layout (sizes below), the host side offsetof() the PC struct - on x64
+ * the pointers are 8 bytes and move every field after them (WeaponStats
+ * 0x78, GunModelFileRecord 0x48), so the cart is read at N64 offsets and
+ * stride and the exe written at its own (romdata.md §12e "x64").
+ */
+#include <stddef.h>
+#include "romdata_cdata.h"
+
+#define PORT_CDATA_GITEM_STRUCTS   0x80033924u
+#define PORT_CDATA_GITEM_END       0x80034C9Cu /* cartridges_eject: the next symbol */
+#define PORT_CDATA_AMMO_RELATED    0x80035EF0u
+#define PORT_N64_WEAPONSTATS_SIZE  0x70u       /* the cart's struct sizes */
+#define PORT_N64_GUNRECORD_SIZE    0x38u
+#define PORT_N64_AMMOSTATS_SIZE    0xCu
+#define PORT_GF(n64, w, type, member) { (n64), (w), (u16) offsetof(type, member) }
+
+void portGunServeFromRom(void)
+{
+    /* WeaponStats (0x70 B): every scalar; +0x28 ptr_cartridge_struct is a
+     * host pointer and stays. +0x44 RecoilSpeed is the raw s32 word the
+     * GUNSTAT_B44 alias reads by BE byte position - served as the word. */
+    static const struct cdataField mapStats[] = {
+        PORT_GF(0x00, 4, WeaponStats, MuzzleFlashExtension),
+        PORT_GF(0x04, 4, WeaponStats, PosX), PORT_GF(0x08, 4, WeaponStats, PosY), PORT_GF(0x0C, 4, WeaponStats, PosZ),
+        PORT_GF(0x10, 4, WeaponStats, PlayX), PORT_GF(0x14, 4, WeaponStats, PlayY), PORT_GF(0x18, 4, WeaponStats, PlayZ),
+        PORT_GF(0x1C, 4, WeaponStats, AmmoType),
+        PORT_GF(0x20, 2, WeaponStats, MagSize),
+        PORT_GF(0x22, 1, WeaponStats, AutomaticFiringRate), PORT_GF(0x23, 1, WeaponStats, SingleFiringRate),
+        PORT_GF(0x24, 1, WeaponStats, ObjectsShootThrough), PORT_GF(0x25, 1, WeaponStats, SoundTriggerRate),
+        PORT_GF(0x26, 2, WeaponStats, Sound),
+        /* +0x28 ptr_cartridge_struct: host pointer, stays */
+        PORT_GF(0x2C, 4, WeaponStats, DestructionAmount), PORT_GF(0x30, 4, WeaponStats, Inaccuracy),
+        PORT_GF(0x34, 4, WeaponStats, Zoom), PORT_GF(0x38, 4, WeaponStats, CrosshairSpeed),
+        PORT_GF(0x3C, 4, WeaponStats, AimLockSpeed), PORT_GF(0x40, 4, WeaponStats, Sway),
+        PORT_GF(0x44, 4, WeaponStats, RecoilSpeed),   /* the word GUNSTAT_B44 reads */
+        PORT_GF(0x48, 4, WeaponStats, RecoilBack), PORT_GF(0x4C, 4, WeaponStats, RecoilUp),
+        PORT_GF(0x50, 4, WeaponStats, BoltRecoilBack), PORT_GF(0x54, 4, WeaponStats, LoudnessMin),
+        PORT_GF(0x58, 4, WeaponStats, LoudnessMax), PORT_GF(0x5C, 4, WeaponStats, NoiseIncreasePerShot),
+        PORT_GF(0x60, 4, WeaponStats, NoiseDecayLinearTime), PORT_GF(0x64, 4, WeaponStats, NoiseDecayScaledTime),
+        PORT_GF(0x68, 4, WeaponStats, ForceOfImpact),
+        PORT_GF(0x6C, 4, WeaponStats, BitFlags),
+    };
+    /* GunModelFileRecord (0x38 B): item_header / item_file_name /
+     * item_weapon_stats are host pointers and stay */
+    static const struct cdataField mapRec[] = {
+        PORT_GF(0x08, 4, GunModelFileRecord, has_no_model),
+        PORT_GF(0x10, 2, GunModelFileRecord, upper_watch_text), PORT_GF(0x12, 2, GunModelFileRecord, lower_watch_text),
+        PORT_GF(0x14, 4, GunModelFileRecord, watch_pos_x), PORT_GF(0x18, 4, GunModelFileRecord, watch_pos_y),
+        PORT_GF(0x1C, 4, GunModelFileRecord, watch_pos_z),
+        PORT_GF(0x20, 4, GunModelFileRecord, x_rotation), PORT_GF(0x24, 4, GunModelFileRecord, y_rotation),
+        PORT_GF(0x28, 2, GunModelFileRecord, weapon_of_choice_text), PORT_GF(0x2A, 2, GunModelFileRecord, watch_equipment_text),
+        PORT_GF(0x2C, 4, GunModelFileRecord, equip_watch_x), PORT_GF(0x30, 4, GunModelFileRecord, equip_watch_y),
+        PORT_GF(0x34, 4, GunModelFileRecord, equip_watch_z),
+    };
+    /* AmmoStats (0xC B): MaxAmmo, IconImage (a segment address, not a
+     * host pointer), IconYOffset */
+    static const struct cdataField mapAmmo[] = {
+        PORT_GF(0x0, 4, AmmoStats, MaxAmmo), PORT_GF(0x4, 4, AmmoStats, IconImage), PORT_GF(0x8, 4, AmmoStats, IconYOffset),
+    };
+
+    const WeaponStats *served[64];
+    u32 nrec, nserved = 0, i, j;
+    s32 statsDiffer = 0, statsTables = 0, d;
+
+    if (!romdataCdataEnabled()) {
+        return;
+    }
+    /* the structs as the maps above know them: a member added or retyped
+     * moves the N64 layout too, so the maps would be stale */
+    if (sizeof(WeaponStats) != CDATA_HOST(0x70, 0x78) || sizeof(GunModelFileRecord) != CDATA_HOST(0x38, 0x48) ||
+        sizeof(AmmoStats) != 0xC) {
+        portConLogf("ge: romdata: cdata: weapon struct sizes changed (%u/%u/%u) - weapon tables NOT served\n",
+                    (u32) sizeof(WeaponStats), (u32) sizeof(GunModelFileRecord), (u32) sizeof(AmmoStats));
+        return;
+    }
+
+    /* the gun records: the compiled array vs the cart's span (89 stock) */
+    nrec = (u32) (sizeof(gitem_structs) / sizeof(gitem_structs[0]));
+    if (nrec > (PORT_CDATA_GITEM_END - PORT_CDATA_GITEM_STRUCTS) / PORT_N64_GUNRECORD_SIZE) {
+        nrec = (PORT_CDATA_GITEM_END - PORT_CDATA_GITEM_STRUCTS) / PORT_N64_GUNRECORD_SIZE;
+    }
+
+    /* the weapon stats each record points at (one table may be shared) */
+    for (i = 0; i < nrec; i++) {
+        u32 nvaddr = romdataCdataReadU32(PORT_CDATA_GITEM_STRUCTS + i * PORT_N64_GUNRECORD_SIZE + 0xC);
+        WeaponStats *host = gitem_structs[i].item_weapon_stats;
+        if (nvaddr == 0 || host == NULL) {
+            continue;
+        }
+        for (j = 0; j < nserved; j++) {
+            if (served[j] == host) {
+                break;
+            }
+        }
+        if (j < nserved) {
+            continue;
+        }
+        if (nserved < sizeof(served) / sizeof(served[0])) {
+            served[nserved++] = host;
+        }
+        d = romdataCdataServe(NULL, nvaddr, host, PORT_N64_WEAPONSTATS_SIZE, sizeof(WeaponStats), 1,
+                              mapStats, (u32) (sizeof(mapStats) / sizeof(mapStats[0])));
+        if (d >= 0) {
+            statsTables++;
+            statsDiffer += d;
+        }
+    }
+    portConLogf("ge: romdata: cdata: weapon stats: %d tables served (of %u gun records), %s the compiled tables%s\n",
+                statsTables, nrec, statsDiffer ? "DIFFER from" : "identical to",
+                statsDiffer ? " (mod values imported)" : "");
+    if (statsDiffer) {
+        portConLogf("ge: romdata: cdata:   %d field(s) changed\n", statsDiffer);
+    }
+
+    /* GE_GUNSTATDBG=1: the per-weapon firing cadence this cart authored, as
+     * served, with the cart address it came from (check that first if the
+     * values look wrong). What paces the fire cycle: the auto rate (ticks
+     * between shots, -1 = semi only), the single rate (ticks added to the
+     * held refire wait) and b44[0]+b44[1] (the tap-refire threshold, in
+     * fields). A mod that leaves them at/near 0 gets a cycle
+     * dominated by per-CALL state hops instead of authored time, which is
+     * the weapon that "fires far too quickly" on PC (docs/port/fire-rate-cadence.md). */
+    if (PORT_ENV_SET("GE_GUNSTATDBG")) {
+        for (i = 0; i < nrec; i++) {
+            const WeaponStats *s = gitem_structs[i].item_weapon_stats;
+            u32 sv;
+            if (s == NULL || gitem_structs[i].has_no_model != 0) {
+                continue;
+            }
+            sv = romdataCdataReadU32(PORT_CDATA_GITEM_STRUCTS + i * PORT_N64_GUNRECORD_SIZE + 0xC);
+            portConLogf("ge: gunstat: item %3u at %08X auto %4d single %4d sound %3u b44 %4d %4d %4d %4d mag %d\n",
+                        i, sv, (s32) (s8) s->AutomaticFiringRate, (s32) s->SingleFiringRate,
+                        (u32) s->SoundTriggerRate,
+                        (s32) GUNSTAT_B44(s, 0), (s32) GUNSTAT_B44(s, 1),
+                        (s32) GUNSTAT_B44(s, 2), (s32) GUNSTAT_B44(s, 3),
+                        (s32) s->MagSize);
+        }
+    }
+
+    romdataCdataServe("gun records (gitem_structs)", PORT_CDATA_GITEM_STRUCTS, gitem_structs,
+                      PORT_N64_GUNRECORD_SIZE, sizeof(GunModelFileRecord), nrec, mapRec, (u32) (sizeof(mapRec) / sizeof(mapRec[0])));
+    {
+        /* the model FILENAMES too (gunGetFilename): a cart that renamed its gun
+         * files (Tournament Edition: G01Z..) would otherwise load each weapon
+         * by a stock name that now points at other data. Each host name is
+         * pointed at the cart's own string, as the record tables' names are */
+        u32 renamed = 0;
+        for (i = 0; i < nrec; i++)
+        {
+            u32 np = romdataCdataReadU32(PORT_CDATA_GITEM_STRUCTS + i * PORT_N64_GUNRECORD_SIZE + 4);
+            const char *cs = np != 0 ? romdataCdataString(np) : NULL;
+            if (cs != NULL && cs[0] != '\0' && (gitem_structs[i].item_file_name == NULL || strcmp(gitem_structs[i].item_file_name, cs) != 0))
+            {
+                gitem_structs[i].item_file_name = (char *) cs;
+                renamed++;
+            }
+        }
+        if (renamed)
+        {
+            portConLogf("ge: romdata: cdata: gun records: %u model filename(s) taken from this cart\n", renamed);
+        }
+    }
+    romdataCdataServe("ammo limits (ammo_related)", PORT_CDATA_AMMO_RELATED, ammo_related,
+                      PORT_N64_AMMOSTATS_SIZE, sizeof(AmmoStats), AMMO_RELATED_MAX, mapAmmo, (u32) (sizeof(mapAmmo) / sizeof(mapAmmo[0])));
+}
+
 

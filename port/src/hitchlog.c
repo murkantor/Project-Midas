@@ -97,7 +97,7 @@ void portHitchSetMs(int ms)
 }
 
 /**
- * Render thread, once per presented frame (gfx_sdl2.cpp, after the swap).
+ * Render thread, once per presented frame (gfx_sdl3.cpp, after the swap).
  * interval = since the previous present; run/swap/lim = this frame's gfx_run
  * so far and its two waits; draws = this frame's draw batches.
  */
@@ -151,10 +151,17 @@ void portHitchFrame(unsigned long long interval_us, unsigned long long run_us,
                                     sHitchName[i], n[i], us[i] / 1000, (us[i] % 1000) / 100);
                 }
             }
-            printf("ge: hitch: %llu.%llu ms frame (stage %d, tick%d, render thread %s) | render: gl %llu.%llu swap %llu.%llu lim %llu.%llu idle %llu.%llu"
+            /* the "gl" column is gfx_run minus its waits, whichever backend ran it */
+#ifndef GE_XBOX
+            extern struct SDL_GPUDevice *gfx_sdl_gpu_device(void); /* gfx_sdl3.cpp: NULL = GL */
+            const char *rname = gfx_sdl_gpu_device() != NULL ? "gpu" : "gl";
+#else
+            const char *rname = "gl";
+#endif
+            printf("ge: hitch: %llu.%llu ms frame (stage %d, tick%d, render thread %s) | render: %s %llu.%llu swap %llu.%llu lim %llu.%llu idle %llu.%llu"
                    " | sim: longest %llu.%llu ms, pacer %llu.%llu ms, %d tick(s)%s | draws %u |%s%s\n",
                    interval_us / 1000, (interval_us % 1000) / 100, g_StageNum, portTickHz(),
-                   portRenderAsyncActive() ? "on" : "off",
+                   portRenderAsyncActive() ? "on" : "off", rname,
                    gl / 1000, (gl % 1000) / 100, swap_us / 1000, (swap_us % 1000) / 100,
                    lim_us / 1000, (lim_us % 1000) / 100, idle / 1000, (idle % 1000) / 100,
                    simmax / 1000, (simmax % 1000) / 100,

@@ -4,6 +4,8 @@
 #include "game/language.h"
 #include "rmon.h" /*<PR/rmon.h>*/
 #include "str.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include <string.h>
 
 /**
  * EU .data, offset from start of data_seg : 0x36b0

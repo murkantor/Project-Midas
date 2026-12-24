@@ -1,4 +1,5 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <bondaicommands.h>
 #include <bondgame.h>
 #include <bondconstants.h>
@@ -30,18 +31,17 @@
 #include "player.h"
 #include "propobj.h"
 #include "stan.h"
+#include "stanintersection.h" /* calculateSegmentIntersectionFraction - portChrLineBlocked */
 #include "frametiming.h" /* portTickCadence - see the guard accuracy note in chrlvUpdateShotbondsum */
-#ifndef TARGET_N64
+#include "port_game.h"
+#include "cartconst.h" /* CART_K: the corpse fade length this cart's code holds */
 #include "cheat.h" /* cheatIsActive(CHEAT_PORT_ENEMY_FF) - chrlvFireWeaponRelated */
-#endif
 
-#ifndef TARGET_N64
 /* Guard aim cadence for live play, in vsyncs per scoring event; vanilla used
  * the tick's own span, which tied accuracy to frame rate. 3.0 matches the N64's
  * roughly 20 fps tick (measured ~3.1 from the demo recordings), where 60Hz PC
  * play would be 1.0. */
 #define GUARD_AIM_CADENCE 3.0f
-#endif
 
 
 point2d D_800309F0 = {0, 0};
@@ -180,6 +180,14 @@ Model * retrieve_header_for_body_and_head(s32 body, s32 head, u32 bitflags)
     ModelFileHeader *head_header;
     s32 sunglasses;
 
+    /* every setup guard and spawn comes through here: the cart named these
+     * ids (BodyID/HeadID, an AI spawn command) - refuse only what would read
+     * off the table or attach a body as a head (docs/port/mod-table-indexes.md) */
+    body = portChrIdCheck(body, PORT_CHRID_BODY | PORT_CHRID_NAMED, -1, "guard body");
+    if (head >= 0)
+    {
+        head = portChrIdCheck(head, PORT_CHRID_HEAD | PORT_CHRID_NAMED, body, "guard head");
+    }
     body_header = c_item_entries[body].header;
     head_header = NULL;
 
@@ -199,13 +207,14 @@ Model * retrieve_header_for_body_and_head(s32 body, s32 head, u32 bitflags)
         head_header = c_item_entries[head].header;
     }
 
+    g_PortChrShadesNext = sunglasses;   /* the chr this model goes to keeps the choice (online Co-Op) */
     return setup_chr_instance(body, head, body_header, head_header, sunglasses);
 }
 
 
 s32 get_current_random_body(void)
 {
-  return list_of_bodies[current_random_body];
+  return portBodyPoolEntry(current_random_body);   /* the checked list (chr.c) */
 }
 
 
@@ -215,13 +224,54 @@ s32 get_current_random_body(void)
  * @param id: Integer Index of body
  * @return an integer ID of a head to use
  */
+/* One draw from the level's random-head window: retail's `rand & 3`, or `% span`
+ * when More Guard Heads widens it (video.c). One RNG draw either way. */
+static s32 portRandomHeadDraw(void)
+{
+    const s32 span = portRandomHeadSpan();
+    const s32 mask = 3;
+    const u32 r = randomGetNext();
+
+    return span == mask + 1 ? (s32) (r & (u32) mask) : (s32) (r % (u32) span);
+}
+
 s32 bodyChooseHead(s32 id)
 {
     s32 ret;
 
+    /* PORT: this cart's head list does not point at heads (a renumbered
+     * character table) - pick from the pool derived from the records
+     * instead, keeping vanilla's cursor-plus-random shape.
+     * docs/port/mod-table-indexes.md */
+    if (portHeadPoolIsActive())
+    {
+        u32 count = 0;
+        const s32 *pool = portHeadPool(c_item_entries[id].isMale, &count);
+
+        if (count > 0)
+        {
+
+            if (c_item_entries[id].isMale)
+            {
+                ret = portRandomHeadDraw();
+                ret = ((s32) current_random_male_head + ret) % (s32) count;
+            }
+            else
+            {
+                ret = (s32) (current_random_female_head % count);
+            }
+
+            return pool[ret];
+        }
+    }
+
     if (c_item_entries[id].isMale)
     {
-        ret = randomGetNext() & 3;
+        {
+            /* % span: bit-identical to & 3 / & 7 for 4 / 8 (one draw either
+             * way); the Random Guard Heads Tweak widens it (video.c) */
+            ret = portRandomHeadDraw();
+        }
         ret = ((s32)current_random_male_head + ret) % (s32)num_male_heads;
         ret = random_male_heads[ret];
     }
@@ -234,6 +284,14 @@ s32 bodyChooseHead(s32 id)
 }
 
 
+/* bodyChooseHead at its two call sites */
+static s32 portBodyChooseHead(s32 bodyid, s32 headfield)
+{
+    (void) headfield;
+    return bodyChooseHead(bodyid);
+}
+
+
 /**
  * Get a Random head for body ID
  * @param id: Integer Index of body
@@ -241,6 +299,17 @@ s32 bodyChooseHead(s32 id)
 */
 s32 get_random_head(s32 id)
 {
+    if (portHeadPoolIsActive())
+    {
+        u32 count = 0;
+        const s32 *pool = portHeadPool(c_item_entries[id].isMale, &count);
+
+        if (count > 0)
+        {
+            return pool[randomGetNext() % count];
+        }
+    }
+
     return (c_item_entries[id].isMale ? random_male_heads[randomGetNext() % num_male_heads] : random_female_heads[randomGetNext() % num_female_heads]);
 }
 
@@ -265,17 +334,20 @@ void expand_09_characters(s32 stageid, GuardRecord *arg1, s32 arg2)
 
     if (getposstan(&pad->pos, pad->stan, 20.0f, &sp48, &sp54) != 0)
     {
+        s32 port_headfield; /* PORT: the record's HeadID */
+
         headid = -1;
         bodyid = (arg1->BodyID == 0xFFFF)
             ? get_current_random_body()
             : arg1->BodyID;
+        port_headfield = arg1->HeadID;
 
         cmfr = &c_item_entries[bodyid];
         if (cmfr->hasHead == 0)
         {
-            headid = (arg1->HeadID >= 0)
-                ? arg1->HeadID
-                : bodyChooseHead(bodyid);
+            headid = (port_headfield >= 0)
+                ? port_headfield
+                : portBodyChooseHead(bodyid, arg1->HeadID);
         }
 
         sp38 = retrieve_header_for_body_and_head(bodyid, headid, (u32) arg1->bitflags);
@@ -334,9 +406,11 @@ u32 weaponIsOneHanded(PropRecord *arg0)
 {
     if (arg0 != NULL)
     {
-        ChrRecord *v = (ChrRecord*)arg0->voidp;
-
-        return bondwalkItemCheckBitflags(v->act_bytes.padding[84], WEAPONSTATBITFLAG_ONLY_1_HANDED);
+        /* PORT: byte 84 of a chr's action union is chr offset 0x80, which on
+         * N64 happens to be the weapon record's weaponnum; both structs hold
+         * pointers, so on 64-bit it read another byte (guards held every gun
+         * one-handed and picked the wrong run/walk animation) */
+        return bondwalkItemCheckBitflags(arg0->weapon->weaponnum, WEAPONSTATBITFLAG_ONLY_1_HANDED);
     }
 
     return 0U;
@@ -2689,6 +2763,8 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
 
 
 
+
+
 /**
  * Address 0x7F027804.
 */
@@ -2707,6 +2783,7 @@ s32 chrlvExplosionDamage(ChrRecord *self, coord3d *arg1, f32 damage, s32 arg3)
 
     self_model = self->model;
     self_prop = self->prop;
+
 
     if ((self->actiontype == ACT_DEAD) || (self->actiontype == ACT_DIE))
     {
@@ -3387,28 +3464,19 @@ bool chrlvIsPosClearOfObjectBounds(coord3d *pos, StandTile *stan)
  * contrast with @see chrlvTravelTick
  * Address 0x7F028600.
 */
-#ifndef TARGET_N64
 /* GE_TICKHZ: chrlvActionTick runs once per 60Hz field, so motion it integrates
  * must scale by the whole fields covered (g_ClockTimer), not the sub-field
  * g_GlobalTimerDelta. Otherwise offscreen patrol travel, run distances and
  * attack turning slow down at higher tick rates; the two are equal at tickhz
  * 60, so vanilla and demos are unchanged. */
 #define CHRLV_FIELD_DELTA ((f32) g_ClockTimer)
-#else
-#define CHRLV_FIELD_DELTA g_GlobalTimerDelta
-#endif
 
-#ifndef TARGET_N64
 /* Arrival-segment anchor: the chr's position at its PREVIOUS action tick, not
  * chr->prevpos (only one sim tick old at raised tick rates). See the note at
  * its definition below. */
 coord3d *portChrArriveFrom(ChrRecord *self);
 #define CHRLV_ARRIVE_FROM(self) portChrArriveFrom(self)
-#else
-#define CHRLV_ARRIVE_FROM(self) (&(self)->prevpos)
-#endif
 
-#ifndef TARGET_N64
 /* GE_AIDBG=1: guard path-following diagnostics. Logs one line per node
  * arrival (patrol step, gopos waypoint or target) with the lateral distance the
  * chr actually arrived at, and one per course replot (the lastmoveok timeout
@@ -3420,7 +3488,6 @@ static s32 portAiDbgLevel(void)
 {
     if (sPortAiDbgLevel < 0)
     {
-        extern char *getenv(const char *);
         const char *e = getenv("GE_AIDBG");
         sPortAiDbgLevel = (e != NULL && e[0] != '0') ? (e[0] == '2' ? 2 : 1) : 0;
     }
@@ -3428,7 +3495,6 @@ static s32 portAiDbgLevel(void)
 }
 static void portAiDbgArrive(ChrRecord *self, const char *what, coord3d *tgt)
 {
-    extern int printf(const char *, ...);
     f32 dx, dz;
     if (portAiDbgLevel() < 1)
     {
@@ -3442,7 +3508,6 @@ static void portAiDbgArrive(ChrRecord *self, const char *what, coord3d *tgt)
 }
 static void portAiDbgReplot(ChrRecord *self)
 {
-    extern int printf(const char *, ...);
     if (portAiDbgLevel() < 1)
     {
         return;
@@ -3452,8 +3517,6 @@ static void portAiDbgReplot(ChrRecord *self)
 }
 static void portAiDbgCrumb(ChrRecord *self, coord3d *tgt, const char *mode)
 {
-    extern int printf(const char *, ...);
-    extern f32 getsubroty(Model *model);
     f32 dx, dz, yaw, bearing;
     if (portAiDbgLevel() < 2 || (g_GlobalTimer & 15) != 0)
     {
@@ -3468,7 +3531,6 @@ static void portAiDbgCrumb(ChrRecord *self, coord3d *tgt, const char *mode)
            yaw, bearing,
            (self->actiontype == ACT_PATROL) ? self->act_patrol.speed : -1.0f);
 }
-#endif
 
 void chrlvTravelTickMagic(ChrRecord *self, struct waydata *arg1, f32 arg2, coord3d *arg3, StandTile *arg4)
 {
@@ -3578,6 +3640,7 @@ void chrlvGetPatrolPercentOrPosition(ChrRecord *self, coord3d *arg1)
     f32 percent;
     coord3d sp2C; // 44
     StandTile *stan;
+
 
     if ((self->actiontype == ACT_PATROL) && (self->act_patrol.waydata.mode == WAYMODE_MAGIC))
     {
@@ -3728,7 +3791,10 @@ void get_sound_at_range(ChrRecord *self, s32 arg1, s32 arg2)
 */
 void play_hit_soundeffect_and_proper_volume( ChrRecord *self)
 {
-    get_sound_at_range(self, self->act_ubytes.padding[45], c_item_entries[self->bodynum].isMale);
+    /* PORT: padding[45] is act_gopos.unk59 (the SPEED) on N64 only; act_gopos
+     * holds pointers, so on 64-bit the byte was another field and alerted
+     * guards walked instead of running */
+    get_sound_at_range(self, self->act_gopos.unk59, c_item_entries[self->bodynum].isMale);
 }
 
 
@@ -3879,27 +3945,6 @@ void set_actor_on_path(ChrRecord *self, struct patrol_path *path)
             new_var = &g_CurrentSetup.pads[pta->padID];
             pad = new_var;
 
-#ifndef TARGET_N64
-            { /* bring-up (GE_DUMP_BOND): log each step resolving the patrol path,
-               * to find which pointer is garbage when the pads lookup crashes */
-                extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-                static s32 once;
-                if (once < 6 && ((u32) *dataptr > 4096 || (u32) pta->padID > 4096))
-                {
-                    f32 v[7];
-                    once++;
-                    v[0] = (f32) (u32) path;
-                    v[1] = (f32) (u32) path->data;
-                    v[2] = (f32) *dataptr;
-                    v[3] = (f32) count;
-                    v[4] = (f32) (u32) pta;
-                    v[5] = (f32) pta->padID;
-                    v[6] = (f32) (u32) g_CurrentSetup.pads;
-                    ge_dbg_vec("pathbad path/data/wpidx/count/wp/padid/pads", v, 7);
-                }
-            }
-#endif
-
             if ((pad->stan != NULL) && (pad->stan == prop->stan))
             {
                 dx = pad->pos.f[0] - prop->pos.f[0];
@@ -3935,7 +3980,7 @@ void set_actor_on_path(ChrRecord *self, struct patrol_path *path)
     self->act_patrol.forward = 1;
     self->act_patrol.waydata.age = randomGetNext() % 0x64U;
     self->act_patrol.waydata.unk03 = 0;
-    self->act_init.padding[0x13] = -1;
+    self->act_patrol.lastvisible60 = -1; /* PORT: word 0x13 on N64; path is pointer-wide on 64-bit */
     self->act_patrol.speed = 0.0f;
 
     chrlvSetNextActPatrolStepPadPos(self);
@@ -4054,13 +4099,6 @@ bool chrCanSeeBond(ChrRecord *self)
 
         mystan = myprop->stan;
 
-#ifdef TARGET_N64
-        if (stanTestLineUnobstructed(&mystan, myprop->pos.x, myprop->pos.z, bondprop->pos.x, bondprop->pos.z, CDTYPE_OBJS | CDTYPE_DOORS | CDTYPE_CHRS | CDTYPE_PATHBLOCKER | CDTYPE_AIOPAQUE, myheight, myheight, 0.0f, 1.0f) && (mystan == bondprop->stan))
-        {
-            setSeenBondTimeToNow(self);
-            pass = TRUE;
-        }
-#else
         /* PORT: split the line-of-sight test into its two failure causes (the
          * line hit something, or it ended on a different tile than Bond's) so
          * GE_LOSDBG=1 can log which one changed. */
@@ -4069,8 +4107,6 @@ bool chrCanSeeBond(ChrRecord *self)
             s32 samestan = (mystan == bondprop->stan);
 
             {
-                extern char *getenv(const char *);
-                extern int printf(const char *, ...);
                 static s32 losdbg = -1;
                 static u8 seen[256];   /* per-chr last state + 1, 0 = never */
                 static s32 lasttick;
@@ -4101,7 +4137,6 @@ bool chrCanSeeBond(ChrRecord *self)
                 pass = TRUE;
             }
         }
-#endif
 
         chrSetMoving(self, TRUE);
         bondviewUpdateGuardTankFlagsRelated(g_CurrentPlayer->prop, 1);
@@ -4471,7 +4506,6 @@ bool chrCheckTargetInSight(ChrRecord *self)
         }
     }
 
-#ifndef TARGET_N64
     { /* GE_LOSDBG: the sight ray (chrCanSeeBond) is only the last of several
        * checks, so a chr can act as if Bond is invisible while the ray works.
        * Log which check failed:
@@ -4483,8 +4517,6 @@ bool chrCheckTargetInSight(ChrRecord *self)
        *   roll  - the random detection roll ((rand %% distance) == 0)
        *   ray   - all checks passed but chrCanSeeBond said no
        * Logged per chr when the outcome changes, plus a 5s heartbeat. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
         static s32 dbg = -1;
         static u8 seen[256];
         static s32 lasttick;
@@ -4513,7 +4545,6 @@ bool chrCheckTargetInSight(ChrRecord *self)
                    sqrtf(fog2), conedeg, incone, chrSawTargetRecently(self));
         }
     }
-#endif
 
     if (pass)
     {
@@ -5005,16 +5036,11 @@ bool actor_fire_or_aim_at_target_update(ChrRecord *self, s32 newtargettype, s32 
             // Hack borrowed from the 1964 emulator: it clears TARGET_AIM_ONLY
             // (and likely other flags), which may stop guards firing forever
             // and also fixed crate guards freezing.
-#ifndef TARGET_N64
             /* PORT diagnostic: GE_NO1964HACK=1 disables the hack, to compare
              * guard fire/accuracy feel. Unset keeps the hack active. */
             static int portNo1964Hack = -1;
-            if (portNo1964Hack < 0) {
-                extern char *getenv(const char *);
-                portNo1964Hack = getenv("GE_NO1964HACK") != NULL;
-            }
+            portEnvSet("GE_NO1964HACK", &portNo1964Hack);
             if (!portNo1964Hack)
-#endif
             if (self->model->framea == self->model->frameb)
             {
                 // Danger. Could cause out of bound reads if this keeps
@@ -5443,13 +5469,16 @@ void chrlvTickDead(ChrRecord *self)
     {
         self->act_init.padding[0] += g_ClockTimer;
 
-        if (self->act_init.padding[0] >= CHRLV_TICK_DEAD_CHECK)
+        /* this cart's fade length (cartconst.c; stock CHRLV_TICK_DEAD_CHECK) */
+        const s32 deadcheck = CART_K(CK_CORPSE_FRAMES_A, CHRLV_TICK_DEAD_CHECK);
+
+        if (self->act_init.padding[0] >= deadcheck)
         {
             self->hidden |= CHRHIDDEN_REMOVE;
         }
         else
         {
-            self->fadealpha = (u8) ((s32) ((CHRLV_TICK_DEAD_CHECK - self->act_init.padding[0]) * 0xFF) / CHRLV_TICK_DEAD_CHECK);
+            self->fadealpha = (u8) ((s32) ((deadcheck - self->act_init.padding[0]) * 0xFF) / deadcheck);
         }
 
         return;
@@ -5781,21 +5810,6 @@ void sub_GAME_7F02BFE4(ChrRecord *self, s32 arg1, s32 arg2)
     sp33 = bondwalkItemGetSoundTriggerRate((s32) temp_v1->act_attack.attack_item);
     sp30 = bondwalkItemGetSound((s32) temp_v1->act_attack.attack_item);
 
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): log the item id read from the weapon prop and the
-       * sound it maps to; a wrong but valid item with Sound=0 fires silently. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
-        static int dump = -1;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && arg2 != 0)
-        {
-            printf("gunsnd: chr=%d hand=%d item=%d snd=0x%x rate=%d\n",
-                    self->chrnum, arg1, temp_v1->act_attack.attack_item, (u16) sp30, sp33);
-        }
-    }
-#endif
-
     if (arg2 != 0)
     {
         if (sp33 > 0)
@@ -5972,6 +5986,7 @@ s32 chrlvSetSubroty(ChrRecord *self, s32 arg1, f32 arg2, f32 arg3, f32 arg4)
         {
             dist = dist + M_TAU_F;
         }
+
 
         if ((dist < temp_f14) || ((M_TAU_F - temp_f14) < dist))
         {
@@ -6199,7 +6214,12 @@ s32 chrlvUpdateAimendsideback(ChrRecord *self, struct weapon_firing_animation_ta
             }
 
             // This if block is a slight modification of @see sub_GAME_7F02D630.
-            if ((weapon_prop != NULL) && (weapon_prop->flags & 2) && (dxdydz_square < 1000000.0f))
+            if ((weapon_prop != NULL) && (weapon_prop->flags & 2) && (dxdydz_square < 1000000.0f)
+                /* PORT: a viewport whose camera has not had a previous frame
+                 * yet (Co-Op, first second of a stage) has no matrix: aim
+                 * without the barrel correction this frame */
+                && (currentPlayerGetMatrix10EC() != NULL)
+                )
             {
                 obj = weapon_prop->obj;
                 weapon_prop_model = obj->model;
@@ -6354,6 +6374,9 @@ s32 chrlvUpdateAimendsideback(ChrRecord *self, struct weapon_firing_animation_ta
  *
  * Address 0x7F02D048.
 */
+/* PORT: arg1 is a weapon_firing_animation_table, whose anim union is pointer-
+ * wide, so the N64 word indices land one field early on 64-bit */
+#define AIMTBL(i, f) (((struct weapon_firing_animation_table *) arg1)->f)
 void chrlvUpdateAimendbackShoulders(ChrRecord *self, void *arg1, s32 same, s32 swap, f32 next)
 {
     f32 next_lshoulder;
@@ -6366,25 +6389,25 @@ void chrlvUpdateAimendbackShoulders(ChrRecord *self, void *arg1, s32 same, s32 s
 
     if (arg1 != NULL)
     {
-        if (((f32*)arg1)[12] < next)
+        if (AIMTBL(12, max_up) < next)
         {
-            next_aimendback = next - ((f32*)arg1)[12];
-            next_lshoulder = ((f32*)arg1)[12];
+            next_aimendback = next - AIMTBL(12, max_up);
+            next_lshoulder = AIMTBL(12, max_up);
         }
 
-        else if (next < ((f32*)arg1)[13])
+        else if (next < AIMTBL(13, max_down))
         {
-            next_aimendback = next - ((f32*)arg1)[13];
-            next_lshoulder = ((f32*)arg1)[13];
+            next_aimendback = next - AIMTBL(13, max_down);
+            next_lshoulder = AIMTBL(13, max_down);
         }
 
         if (next_lshoulder > 0.0f)
         {
-            next_rshoulder = ((f32*)arg1)[16] * next_lshoulder;
+            next_rshoulder = AIMTBL(16, free_arm_frac_up) * next_lshoulder;
         }
         else
         {
-            next_rshoulder = ((f32*)arg1)[17] * next_lshoulder;
+            next_rshoulder = AIMTBL(17, free_arm_frac_down) * next_lshoulder;
         }
     }
 
@@ -6409,6 +6432,7 @@ void chrlvUpdateAimendbackShoulders(ChrRecord *self, void *arg1, s32 same, s32 s
 
     self->aimendback = next_aimendback;
 }
+#undef AIMTBL
 
 
 
@@ -6550,6 +6574,250 @@ f32 chrlvGetAimLimitAngle(f32 sqdist)
  *
  * Address 0x7F02D2E4.
 */
+/* PORT: the Guard Shoot-Through Fix ([display] fix_guard_shootthrough, the
+ * Fixes page). A guard's line of fire is stanTestLineUnobstructed, a 2D walk
+ * over floor tiles with no heights, so a guard at the top of a ramp (Bunker 1)
+ * hits Bond through the floor slab. With the Fix on, a shot that would land is
+ * also tested muzzle -> Bond against the rooms' own geometry, and a wall,
+ * floor or ceiling in between makes it a miss. Line of sight (and so the AI)
+ * is left alone. Never in demos (video.c).
+ *
+ * The gun is held lower than the eyes, so a guard behind waist-high cover
+ * has a muzzle line that clips the top of it while he plainly sees over it
+ * (Murk 2026-11-01: guards could not shoot over crates). So a shot is only
+ * blocked when the line from his eyes (Rare's own sight height, chrheight
+ * - 20 above his floor) is blocked too. */
+static s32 portLineBgBlocked(u8 *seedrooms, coord3d *from, coord3d *to, coord3d *hitpos);
+static s32 portLineBgBlockedIn(const s32 *rooms, s32 n, coord3d *from, coord3d *to, coord3d *hitpos);
+
+static s32 portGuardLineBlocked(ChrRecord *self, coord3d *from, coord3d *to, coord3d *hitpos)
+{
+    return portLineBgBlocked(self->prop->rooms, from, to, hitpos);
+}
+
+/* the segment from -> to against the rooms' geometry (the bullet's own test,
+ * bgTestBulletHitBackground, in every room the segment crosses from
+ * `seedrooms`): nonzero = something in between, *hitpos the nearest to `from` */
+static s32 portLineBgBlocked(u8 *seedrooms, coord3d *from, coord3d *to, coord3d *hitpos)
+{
+    u8 finalrooms[8];
+    s32 rooms[20];
+    s32 n = 0;
+
+    bgFindRoomsAlongSegment(from, to, seedrooms, finalrooms, rooms, &n, 20);
+    return portLineBgBlockedIn(rooms, n, from, to, hitpos);
+}
+
+/* ...in the rooms given */
+static s32 portLineBgBlockedIn(const s32 *rooms, s32 n, coord3d *from, coord3d *to, coord3d *hitpos)
+{
+    struct HitThing hit;
+    s32 i;
+    s32 found = 0;
+    f32 best = 0.0f;
+    /* bgTestBulletHitBackground answers in the room geometry's scaled space
+     * (room_data_float1): back to world units as chrprop.c's callers do, and
+     * it tests a ray, so a hit at or past the target (the wall behind Bond)
+     * does not count (Murk 2026-11-01: shots stopped and tracers flew off to
+     * a fixed point across the level) */
+    const f32 unscale = get_room_data_float2();
+    const f32 sx = to->x - from->x;
+    const f32 sy = to->y - from->y;
+    const f32 sz = to->z - from->z;
+    const f32 seglen2 = sx * sx + sy * sy + sz * sz;
+
+    for (i = 0; i < n; i++)
+    {
+        if (rooms[i] >= 0 && bgTestBulletHitBackground(from, to, rooms[i], &hit))
+        {   /* the nearest hit to the muzzle: where the tracer and the impact go */
+            f32 dx, dy, dz, d;
+
+            hit.hitpos.x *= unscale;
+            hit.hitpos.y *= unscale;
+            hit.hitpos.z *= unscale;
+            dx = hit.hitpos.x - from->x;
+            dy = hit.hitpos.y - from->y;
+            dz = hit.hitpos.z - from->z;
+            d = dx * dx + dy * dy + dz * dz;
+
+            if (dx * sx + dy * sy + dz * sz <= 0.0f || d >= seglen2)
+            {
+                continue;   /* behind the muzzle, or at / past the target */
+            }
+            if (!found || d < best)
+            {
+                found = 1;
+                best = d;
+                *hitpos = hit.hitpos;
+            }
+        }
+    }
+    return found;
+}
+
+/* ONLINE (netent.c netentHitClaimJudge, the hit claim's line of sight): the
+ * level's geometry between a player's shot origin and a point, as a bullet
+ * meets it (bgTestBulletHitBackground), WITHOUT loading anything: a load
+ * allocates, relights and changes what the host's later bullets meet, and the
+ * judge must leave the sim as it found it.
+ *
+ * Which rooms: every room whose own box the SEGMENT passes through (a slab
+ * test against g_BgRoomInfo's bounds, all rooms, no cap), plus the rooms the
+ * engine's portal walk finds from the shooter's. The walk alone was not
+ * enough: its sets hold 15 rooms, and on a level without portals (Cradle) it
+ * is the box of the whole segment against every room's box - a diagonal
+ * across the level filled the 15 with rooms the line never enters, and the
+ * answer was "cannot tell" (the claim refused) for no reason.
+ *
+ * A room that is not in memory cannot be tested, and the level's walls sit at
+ * the edges of the room boxes: when the segment touches the box of one (at
+ * its start, its end or anywhere between, however briefly) the answer is
+ * "cannot tell", unless a room that IS in memory already blocks the line. A
+ * room comes into memory when the renderer first draws it, after that
+ * frame's shots and one room in ten a frame (bg.c): a wall can be in view,
+ * its room not yet loaded, the target behind it on screen - and the host's
+ * own ray is blind to the same wall. Measured against the same lines with
+ * every room loaded: netplay-coop.md "Hit registration" 4.
+ * 0 = clear, 1 = geometry (*hitpos), 3 = cannot tell. */
+s32 g_PortLosUnloaded;      /* the last answer: rooms the segment passes through that are not in memory */
+f32 g_PortLosUnloadedLen;   /* ... and the longest stretch of the segment inside one's box (units) */
+s32 portBulletLineBlocked(PropRecord *shooter, coord3d *from, coord3d *to, coord3d *hitpos)
+{
+    u8 finalrooms[8];
+    u8 seen[256];
+    s32 rooms[256];
+    s32 walk[20];
+    s32 n = 0;
+    s32 nw = 0;
+    s32 i;
+    s32 a;
+    const f32 sc = get_room_data_float1();
+    const s32 maxroom = (g_MaxNumRooms < 256) ? g_MaxNumRooms : 256;
+    const f32 seglen = sqrtf((to->x - from->x) * (to->x - from->x) + (to->y - from->y) * (to->y - from->y)
+                             + (to->z - from->z) * (to->z - from->z));
+    f32 unlfirst = 2.0f;   /* where the segment first enters a room that is not in memory (0..1; 2 = none) */
+
+    g_PortLosUnloaded = 0;
+    g_PortLosUnloadedLen = 0.0f;
+    if (shooter == NULL)
+    {
+        return 3;
+    }
+    for (i = 0; i < 256; i++)
+    {
+        seen[i] = 0;
+    }
+    for (i = 1; i < maxroom; i++)
+    {
+        const s_room_info *ri = &g_BgRoomInfo[i];
+        f32 t0 = 0.0f;
+        f32 t1 = 1.0f;
+
+        for (a = 0; a < 3 && t0 <= t1; a++)
+        {   /* the segment against the box's three slabs (8 units of slack) */
+            const f32 p = from->f[a] * sc;
+            const f32 d = (to->f[a] - from->f[a]) * sc;
+            const f32 lo = ri->minbounds.f[a] - 8.0f;
+            const f32 hi = ri->maxbounds.f[a] + 8.0f;
+
+            if (d > -0.0001f && d < 0.0001f)
+            {
+                if (p < lo || p > hi)
+                {
+                    t1 = -1.0f;
+                }
+            }
+            else
+            {
+                f32 ta = (lo - p) / d;
+                f32 tb = (hi - p) / d;
+
+                if (ta > tb)
+                {
+                    const f32 tmp = ta;
+                    ta = tb;
+                    tb = tmp;
+                }
+                t0 = (ta > t0) ? ta : t0;
+                t1 = (tb < t1) ? tb : t1;
+            }
+        }
+        if (t0 <= t1 && ri->model_bin_loaded == 0)
+        {
+            g_PortLosUnloaded++;
+            unlfirst = (t0 < unlfirst) ? t0 : unlfirst;
+            if ((t1 - t0) * seglen > g_PortLosUnloadedLen)
+            {
+                g_PortLosUnloadedLen = (t1 - t0) * seglen;
+            }
+        }
+        else if (t0 <= t1)
+        {
+            seen[i] = 1;
+            rooms[n++] = i;
+        }
+    }
+    bgFindRoomsAlongSegment(from, to, shooter->rooms, finalrooms, walk, &nw, 20);
+    for (i = 0; i < nw; i++)
+    {
+        if (walk[i] > 0 && walk[i] < maxroom && !seen[walk[i]] && g_BgRoomInfo[walk[i]].model_bin_loaded != 0)
+        {
+            seen[walk[i]] = 1;
+            rooms[n++] = walk[i];
+        }
+    }
+    if (portLineBgBlockedIn(rooms, n, from, to, hitpos))
+    {
+        /* blocked for certain - but where it is first blocked is only known
+         * when no room that is not in memory comes before that hit: a hit
+         * right at the end (the floor under a point at the target's feet)
+         * read as "the point itself", and hid an unloaded wall in between */
+        const f32 th = (seglen > 0.0f)
+            ? (((hitpos->x - from->x) * (to->x - from->x)) + ((hitpos->y - from->y) * (to->y - from->y))
+               + ((hitpos->z - from->z) * (to->z - from->z))) / (seglen * seglen)
+            : 0.0f;
+
+        return (unlfirst < th) ? 3 : 1;
+    }
+    return (g_PortLosUnloaded != 0) ? 3 : 0;
+}
+
+/* GE_GUARDSHOTLOG=1 (dev): what portGuardShotBlocked found for the last shot,
+ * -1 = not tested, 0 = clear, 1 = blocked */
+static s32 g_PortShotMuzzleBlocked = -1;
+static s32 g_PortShotEyeBlocked = -1;
+
+static s32 portGuardShotBlocked(ChrRecord *self, coord3d *muzzle, PropRecord *target, coord3d *hitpos)
+{
+    coord3d to;
+    coord3d eye;
+    coord3d eyehit;
+
+    if (!portFixGuardShootThrough() || self == NULL || self->prop == NULL || target == NULL)
+    {
+        return 0;
+    }
+    to = target->pos;
+    g_PortShotMuzzleBlocked = portGuardLineBlocked(self, muzzle, &to, hitpos);
+    g_PortShotEyeBlocked = -1;
+    if (!g_PortShotMuzzleBlocked)
+    {
+        return 0;
+    }
+    eye.x = self->prop->pos.x;
+    eye.y = self->ground + self->chrheight - 20.0f;
+    eye.z = self->prop->pos.z;
+    if (eye.y > muzzle->y)
+    {
+        g_PortShotEyeBlocked = portGuardLineBlocked(self, &eye, &to, &eyehit);
+        if (!g_PortShotEyeBlocked)
+        {
+            return 0;   /* he sees over it: the shot goes over too */
+        }
+    }
+    return 1;
+}
+
 void chrlvUpdateShotbondsum(ChrRecord *self, s32 *arg1, s32 *arg2, ITEM_IDS item)
 {
     f32 limit_angle;
@@ -6601,7 +6869,6 @@ void chrlvUpdateShotbondsum(ChrRecord *self, s32 *arg1, s32 *arg2, ITEM_IDS item
     {
         temp_f0_3 = sqrtf(dxdydz_square);
 
-#ifndef TARGET_N64
         /* PORT: this is added once per fire event, which happens once per field
          * at any tick rate, so scaling by the sub-field g_GlobalTimerDelta made
          * guards less accurate at higher frame rates. Scale by a whole-field
@@ -6613,19 +6880,10 @@ void chrlvUpdateShotbondsum(ChrRecord *self, s32 *arg1, s32 *arg2, ITEM_IDS item
              * less deadly than on N64. Demo replay keeps the recorded cadence
              * so playback stays in sync; damage per hit and accuracy modifiers
              * are unchanged. */
-            extern s32 is_ramrom_flag;
-            extern s32 g_ramromPlayBackFlag;
-            f32 cad = (is_ramrom_flag != 0 || g_ramromPlayBackFlag != 0)
-                        ? (f32) portTickCadence
-                        : GUARD_AIM_CADENCE;
+            f32 cad = portConsoleCadence(GUARD_AIM_CADENCE);
 
             phi_f2_4 = 0.16f * cad;
         }
-#elif defined(VERSION_JP)
-        phi_f2_4 = 0.16f * g_JP_GlobalTimerDelta;
-#else
-        phi_f2_4 = 0.16f * g_GlobalTimerDelta;
-#endif
 
         if (temp_f0_3 > 300.0f)
         {
@@ -6753,6 +7011,11 @@ s32 sub_GAME_7F02D630(ChrRecord *self, GUNHAND hand, coord3d *arg2)
 
 
 
+/* chrlvFireWeaponRelated notes what a guard's shot showed (tracer, the
+ * spark's room, the kind of hit) for online Co-Op's clients. The notes are
+ * port locals: on N64 the setter is nothing. */
+#define PORT_FX_SET(var, v) ((var) = (v))
+
 /**
  * Address 0x7F02D734.
 */
@@ -6798,6 +7061,10 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
     s32 sp44;
     s32 unused;
     f32 sp4C;
+    /* online Co-Op: what this shot showed, for the clients (net netCoopGuardShot) */
+    s32 portFxTracer = 0;
+    s32 portFxRoom = -1;
+    s32 portFxHit = 0;
 
     self_prop = self->prop;
     weapon_prop = chrGetEquippedWeaponProp(self, hand);
@@ -6855,7 +7122,23 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                 self_stan = self_prop->stan;
                 sp27C = 1;
 
-                if (sub_GAME_7F02D630(self, hand, (coord3d *) &sp240) == 0)
+                /* Co-Op: the gun's matrices came from this viewport's pass, so
+                 * its camera places the muzzle, not the target player's */
+                s32 portMuzzle;
+
+                if (g_PortCoopRenderPlayer >= 0 && g_PortCoopRenderPlayer != get_cur_playernum())
+                {
+                    const s32 portTarget = get_cur_playernum();
+
+                    set_cur_player(g_PortCoopRenderPlayer);
+                    portMuzzle = sub_GAME_7F02D630(self, hand, (coord3d *) &sp240);
+                    set_cur_player(portTarget);
+                }
+                else
+                {
+                    portMuzzle = sub_GAME_7F02D630(self, hand, (coord3d *) &sp240);
+                }
+                if (portMuzzle == 0)
                 {
                     sp240.f[0] = self_prop->pos.f[0];
                     sp240.f[1] = self_prop->pos.f[1] + 30.0f;
@@ -6936,7 +7219,6 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                                 sp1AC.f[1] = sp220.f[1] * 1.111111f;
                                 sp1AC.f[2] = sp220.f[2] * 1.111111f;
 
-#ifndef TARGET_N64
                                 { /* GE_TICKHZ: launch velocity is direction
                                    * times the firing tick's delta, which was ~3
                                    * vsyncs on N64, so use the same pinned
@@ -6944,20 +7226,11 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                                    * Replay keeps the recorded cadence for demo
                                    * sync; only the first few frames differ
                                    * since rockets accelerate afterwards. */
-                                    extern s32 is_ramrom_flag;
-                                    extern s32 g_ramromPlayBackFlag;
-                                    f32 cad = (is_ramrom_flag != 0 || g_ramromPlayBackFlag != 0)
-                                                ? (f32) portTickCadence
-                                                : GUARD_AIM_CADENCE;
+                                    f32 cad = portConsoleCadence(GUARD_AIM_CADENCE);
                                     sp1BC.f[0] = sp1AC.f[0] * cad;
                                     sp1BC.f[1] = sp1AC.f[1] * cad;
                                     sp1BC.f[2] = sp1AC.f[2] * cad;
                                 }
-#else
-                                sp1BC.f[0] = sp1AC.f[0] * g_GlobalTimerDelta;
-                                sp1BC.f[1] = sp1AC.f[1] * g_GlobalTimerDelta;
-                                sp1BC.f[2] = sp1AC.f[2] * g_GlobalTimerDelta;
-#endif
 
                                 gunInitProjectileObject((ObjectRecord *)sp208, &sp240, sp238, &sp16C, &sp1BC, &sp1C8, self_prop);
 
@@ -7035,7 +7308,12 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                             dy = (player_prop->pos.f[1] - sp240.f[1]) - (sp220.f[1] * 15.0f);
                             dz = (player_prop->pos.f[2] - sp240.f[2]) - (sp220.f[2] * 15.0f);
 
-                            if (((dx * dx) + (dy * dy) + (dz * dz)) <= sp20C)
+                            coord3d portbhit;
+                            s32 portblocked = 0;
+
+                            if (((dx * dx) + (dy * dy) + (dz * dz)) <= sp20C
+                                && !(portblocked = portGuardShotBlocked(self, &sp240, player_prop, &portbhit))   /* the Fixes page */
+                                )
                             {
                                 chrlvUpdateShotbondsum(self, &sp234, &sp230, prop_selfchr->act_attack.attack_item);
                                 sp22C = sp230 == 0;
@@ -7044,6 +7322,14 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                                 {
                                     self->act_attack.attack_time = g_GlobalTimer;
                                 }
+                            }
+                            if (portblocked)
+                            {   /* the Fix stopped the shot at a wall / floor / ceiling: the
+                                 * tracer and the impact end there, not past Bond, backed off
+                                 * the surface as vanilla's wall hit is */
+                                sp258.f[0] = portbhit.f[0] - 2.0f * sp220.f[0];
+                                sp258.f[1] = portbhit.f[1] - 2.0f * sp220.f[1];
+                                sp258.f[2] = portbhit.f[2] - 2.0f * sp220.f[2];
                             }
                         }
                         else
@@ -7061,6 +7347,7 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                             sp258.f[2] = player_prop->pos.f[2];
                             sp254 = player_prop->stan;
                             recall_joy2_hits_edit_detail_edit_flag(prop_selfchr->act_attack.attack_item, &player_prop->type, -1);
+                            PORT_FX_SET(portFxHit, 2);
                         }
                         else
                         {
@@ -7079,11 +7366,14 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                             if (sp254 != 0)
                             {
                                 bullet_spark_create(&sp258, 1, 26.0f, (s16) sp254->room);
+                                PORT_FX_SET(portFxRoom, sp254->room);
                             }
 
                             if (stanSavedColl_posData != NULL)
                             {
                                 recall_joy2_hits_edit_detail_edit_flag(prop_selfchr->act_attack.attack_item, &stanSavedColl_posData->type, -1);
+                                /* 3 = an object's small ricochet online (netent.c SHOTFX_HIT_PROP) */
+                                PORT_FX_SET(portFxHit, ((stanSavedColl_posData->type == PROP_TYPE_CHR) || (stanSavedColl_posData->type == PROP_TYPE_VIEWER)) ? 1 : 3);
 
                                 if (stanSavedColl_posData->type == PROP_TYPE_CHR)
                                 {
@@ -7093,39 +7383,27 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                                      * The AI still only targets Bond, so this
                                      * stray-shot case is the whole cheat. */
                                     if ((self->chrflags & CHRFLAG_CAN_SHOOT_CHRS) != 0
-#ifndef TARGET_N64
-                                        || cheatIsActive(CHEAT_PORT_ENEMY_FF)
-#endif
-                                        )
+                                        || cheatIsActive(CHEAT_PORT_ENEMY_FF))
                                     {
-#ifndef TARGET_N64
                                         /* Rare's flagged guards hit HIT_CHEST (0xF) every time; the
                                          * cheat finds the real part (chr.c portChrStrayHitPart) */
-                                        extern s32 portChrStrayHitPart(PropRecord *prop, coord3d *from, coord3d *dir);
                                         static s32 fflog = -1;
                                         const s32 ffpart = cheatIsActive(CHEAT_PORT_ENEMY_FF)
                                                          ? portChrStrayHitPart(stanSavedColl_posData, &sp240, &sp220) : 0xF;
 
                                         if (fflog < 0)
                                         {
-                                            extern char *getenv(const char *);
                                             const char *e = getenv("GE_ENEMYFF_LOG");
 
                                             fflog = (e != NULL && e[0] == '1');
                                         }
                                         if (fflog)
                                         {
-                                            extern int printf(const char *, ...);
-                                            extern s32 g_PortStrayHitByModel;
-
                                             printf("ge: enemyff: chr %d's shot hit chr %d (item %d, part %d by %s)\n", (int) self->chrnum,
                                                    (int) stanSavedColl_posData->chr->chrnum, (int) prop_selfchr->act_attack.attack_item, (int) ffpart,
                                                    g_PortStrayHitByModel ? "model" : "height");
                                         }
                                         handles_shot_actors(stanSavedColl_posData->chr, ffpart, &sp220, prop_selfchr->act_attack.attack_item, 0);
-#else
-                                        handles_shot_actors(stanSavedColl_posData->chr, 0xF, &sp220, prop_selfchr->act_attack.attack_item, 0);
-#endif
                                     }
                                 }
                                 else if ((stanSavedColl_posData->type == PROP_TYPE_OBJ) || (stanSavedColl_posData->type == PROP_TYPE_WEAPON))
@@ -7141,12 +7419,51 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                             else
                             {
                                 recall_joy2_hits_edit_flag(prop_selfchr->act_attack.attack_item, &sp258, -1);
+                                PORT_FX_SET(portFxHit, 1);
                             }
                         }
 
+                        {   /* GE_GUARDSHOTLOG=1 (dev): one line per guard bullet. off =
+                             * degrees between the guard's aim (sp220) and the line to
+                             * Bond; end = where the tracer goes; obj = what the
+                             * 2D stan walk hit first (chr/obj/none) */
+                            static s32 shotlog = -1;
+
+                            portEnvIs1("GE_GUARDSHOTLOG", &shotlog);
+                            if (shotlog)
+                            {
+                                const f32 bx = player_prop->pos.f[0] - sp240.f[0];
+                                const f32 by = player_prop->pos.f[1] - sp240.f[1];
+                                const f32 bz = player_prop->pos.f[2] - sp240.f[2];
+                                const f32 bl = sqrtf(bx * bx + by * by + bz * bz);
+                                const f32 dot = (bl > 0.0f) ? (bx * sp220.f[0] + by * sp220.f[1] + bz * sp220.f[2]) / bl : 1.0f;
+                                const f32 off = acosf(dot > 1.0f ? 1.0f : (dot < -1.0f ? -1.0f : dot)) * 57.29578f;
+
+                                printf("ge: guardshot: chr %d body %d player %d atk %d atbond %d ent %d enttype %d hand %d act %d item %d | muzzle %.0f %.0f %.0f eye %.0f | bond %.0f %.0f %.0f dist %.0f"
+                                       " | off %.1f deg (yaw %.1f aimside %.1f pitch %.1f) | reach %.0f within %d | mblk %d eblk %d | hit %d spark %d"
+                                       " | end %.0f %.0f %.0f | obj %s\n",
+                                       (int) self->chrnum, (int) self->bodynum, (int) get_cur_playernum(), (int) phi_v1, (int) sp44,
+                                       (int) (self->actiontype == ACT_ATTACK ? self->act_attack.entityid : -1),
+                                       (int) ((self->actiontype == ACT_ATTACK && (phi_v1 & 4) && chrFindById(self, self->act_attack.entityid) != NULL
+                                               && chrFindById(self, self->act_attack.entityid)->prop != NULL)
+                                              ? chrFindById(self, self->act_attack.entityid)->prop->type : -1),
+                                       (int) hand, (int) self->actiontype, (int) prop_selfchr->act_attack.attack_item,
+                                       sp240.f[0], sp240.f[1], sp240.f[2], self->ground + self->chrheight - 20.0f,
+                                       player_prop->pos.f[0], player_prop->pos.f[1], player_prop->pos.f[2], bl,
+                                       off, subroty * 57.29578f, self->aimsideback * 57.29578f, sp24C * 57.29578f,
+                                       sqrtf(sp20C), (int) (sp21C != 0), (int) g_PortShotMuzzleBlocked, (int) g_PortShotEyeBlocked,
+                                       (int) sp230, (int) sp22C, sp258.f[0], sp258.f[1], sp258.f[2],
+                                       stanSavedColl_posData == NULL ? "none"
+                                           : (stanSavedColl_posData->type == PROP_TYPE_CHR ? "chr"
+                                              : (stanSavedColl_posData->type == PROP_TYPE_VIEWER ? "bond" : "obj")));
+                                g_PortShotMuzzleBlocked = -1;
+                                g_PortShotEyeBlocked = -1;
+                            }
+                        }
                         if (sp264 != 0)
                         {
-                            switch (prop_selfchr->act_attack.attack_item)
+                            /* PORT: the item -> tracer table as THIS cart's code holds it (cartconst.c) */
+                            switch (CART_ITEMSW(CKSW_GUARD_TRACER, prop_selfchr->act_attack.attack_item))
                             {
                                 case ITEM_WPPK:
                                 case ITEM_WPPKSIL:
@@ -7176,6 +7493,7 @@ void chrlvFireWeaponRelated(ChrRecord *self, s32 hand)
                         if (sp264 != 0)
                         {
                             CapBeamLengthAndDecideIfRendered(&self->beams[hand], prop_selfchr->act_attack.attack_item, &sp240, &sp258);
+                            PORT_FX_SET(portFxTracer, 1);
                         }
                     }
                 }
@@ -8062,13 +8380,10 @@ s32 chrlvApplySpeed(ChrRecord *self, coord3d *arg1, s32 arg2, f32 *speedPtr)
     maxSpeed *= self_model->playspeed;
     accel *= self_model->playspeed;
 
-#ifndef TARGET_N64
     {   /* field-paced caller: integrate whole fields, not this tick's
          * sub-field delta (see g_portApplySpeedFieldPaced, propobj.c) */
-        extern s32 g_portApplySpeedFieldPaced;
         g_portApplySpeedFieldPaced = 1;
     }
-#endif
     // void chrobjCallsApplySpeed(f32 *openPosition, f32 maxFrac, f32 *speedPtr, f32 accel, f32 decel, f32 maxSpeed)
     chrobjCallsApplySpeed(
         &openPosition,
@@ -8077,12 +8392,9 @@ s32 chrlvApplySpeed(ChrRecord *self, coord3d *arg1, s32 arg2, f32 *speedPtr)
         accel,
         accel * 2.0f,
         maxSpeed);
-#ifndef TARGET_N64
     {
-        extern s32 g_portApplySpeedFieldPaced;
         g_portApplySpeedFieldPaced = 0;
     }
-#endif
 
     if (openPosition == maxFrac)
     {
@@ -9327,7 +9639,8 @@ void chrlvTravelTick(ChrRecord *self, coord3d *arg1, StandTile *arg2, struct way
         arg3->pos_copy.f[2] = arg3->pos.f[2];
     }
 
-    if (((s32) arg3->age % 10) == 0)
+    if ((((s32) arg3->age % 10) == 0)
+        )
     {
         phi_s3 = sub_GAME_7F0B1410(self_prop->stan, self_prop->pos.f[0], self_prop->pos.f[2], arg3->pos_copy.f[0], arg3->pos_copy.f[2], 0x5000);
 
@@ -9450,9 +9763,7 @@ void chrlvTickGoPos(ChrRecord *self)
 
     if (self->lastmoveok60 < (g_GlobalTimer - CHRLV_LASTMOVEOK60_CHECK))
     {
-#ifndef TARGET_N64
         portAiDbgReplot(self);
-#endif
         plot_course_for_actor(self, &self->act_gopos.targetpos, self->act_gopos.target, (s32) self->act_gopos.unk59);
     }
 
@@ -9503,22 +9814,16 @@ void chrlvTickGoPos(ChrRecord *self)
     {
         if (chrlvIsArrivingLaterallyAtPos(CHRLV_ARRIVE_FROM(self), &self_prop->pos, &g_CurrentSetup.pads[wp->padID].pos, 30.0f) != 0)
         {
-#ifndef TARGET_N64
             portAiDbgArrive(self, "gopos-wp", &g_CurrentSetup.pads[wp->padID].pos);
-#endif
             phi_v1 = 1;
         }
-#ifndef TARGET_N64
         portAiDbgCrumb(self, &g_CurrentSetup.pads[wp->padID].pos, "gopos");
-#endif
     }
     else
     {
         if (chrlvIsArrivingLaterallyAtPos(CHRLV_ARRIVE_FROM(self), &self_prop->pos, &self->act_gopos.targetpos, 30.0f) != 0)
         {
-#ifndef TARGET_N64
             portAiDbgArrive(self, "gopos-tgt", &self->act_gopos.targetpos);
-#endif
             chrlvKneelingAnimationRelated7F023E48(self);
 
             return;
@@ -9656,22 +9961,17 @@ void chrlvTickPatrol(ChrRecord *self)
 
         if (chrlvIsArrivingLaterallyAtPos(CHRLV_ARRIVE_FROM(self), &self_prop->pos, &temp_v0->pos, 30.0f))
         {
-#ifndef TARGET_N64
             portAiDbgArrive(self, "patrol", &temp_v0->pos);
-#endif
             chrlvAdvancePatrolStep(self);
             temp_v0 = (PadRecord *)chrlvGetNextPatrolStepPad(self);
         }
 
-#ifndef TARGET_N64
         portAiDbgCrumb(self, &temp_v0->pos, "walk");
-#endif
         chrlvTravelTick(self, &temp_v0->pos, temp_v0->stan, &self->act_patrol.waydata);
     }
 }
 
 
-#ifndef TARGET_N64
 /* PORT: AI cadence governor.
  *
  * The PC ticks the sim every frame (~60/s) while the N64 ticked every 2+ vsyncs
@@ -9688,13 +9988,65 @@ void chrlvTickPatrol(ChrRecord *self)
 static u8 portAiGovAcc[PORT_AIGOV_SLOTS];
 static s32 portAiGovOff = -1;
 
+/* The ticks a governed ai() pass stands for: the units that built up since
+ * the list last ran (2+), where the console's pass saw them in g_ClockTimer.
+ * A script that scales a step by the clock - Footsteps' 2B.FE `T` suffix:
+ * Tournament Edition's Grid lift adds 3 * clock to its tile heights - reads
+ * this, or it moves at half speed (the lift got half way up in its 132 units,
+ * then snapped). 0 outside a governed pass: the caller uses g_ClockTimer. */
+static s32 portAiGovTicks;
+
+s32 portAiGovernedTicks(void)
+{
+    return portAiGovTicks;
+}
+
+/* The side tables' slot for a chr, or -1. Real guards live in g_ChrSlots
+ * (initguards.c, ticked by chrTick); g_ActiveChrs is only the background
+ * AI-list array. Both tables used to index g_ActiveChrs alone, so no guard ever
+ * got a slot: the governor never paced guard scripts and the arrival anchor
+ * never stored (bug-sweep M4). Guards take slots 0..383, background lists
+ * 384..511. Exact byte-offset checks, so a pointer that is not an element of
+ * either array never gets a slot. */
+#define PORT_CHR_SIDE_GUARDS 384
+static s32 portChrSideSlot(ChrRecord *self, s32 tableSlots)
+{
+    u32 d;
+    s32 i;
+
+    if (g_ChrSlots != NULL && (u8 *) self >= (u8 *) g_ChrSlots)
+    {
+        d = (u32) ((u8 *) self - (u8 *) g_ChrSlots);
+        if (d % sizeof(ChrRecord) == 0)
+        {
+            i = (s32) (d / sizeof(ChrRecord));
+            if (i < g_NumChrSlots)
+            {
+                return (i < PORT_CHR_SIDE_GUARDS) ? i : -1;
+            }
+        }
+    }
+    if (g_ActiveChrs != NULL && (u8 *) self >= (u8 *) g_ActiveChrs)
+    {
+        d = (u32) ((u8 *) self - (u8 *) g_ActiveChrs);
+        if (d % sizeof(ChrRecord) == 0)
+        {
+            i = (s32) (d / sizeof(ChrRecord));
+            if (i < g_ActiveChrsCount && PORT_CHR_SIDE_GUARDS + i < tableSlots)
+            {
+                return PORT_CHR_SIDE_GUARDS + i;
+            }
+        }
+    }
+    return -1;
+}
+
 static int portAiGovDefer(ChrRecord *self)
 {
     s32 slot;
 
     if (portAiGovOff < 0)
     {
-        extern char *getenv(const char *);
         portAiGovOff = getenv("GE_NOAIGOV") != NULL;
     }
     if (portAiGovOff)
@@ -9704,9 +10056,7 @@ static int portAiGovDefer(ChrRecord *self)
     {
         /* Demo replay MUST run vanilla per-tick ai(): it must match the N64
          * recordings, and some recorded ticks have g_ClockTimer < 2. Live play only. */
-        extern s32 is_ramrom_flag;          /* live "replaying now" state */
-        extern s32 g_ramromPlayBackFlag;    /* demo launch pending */
-        if (is_ramrom_flag != 0 || g_ramromPlayBackFlag != 0)
+        if (portDemoCadenceActive(0))
         {
             return 0;
         }
@@ -9811,13 +10161,18 @@ static void portChrArriveStore(ChrRecord *self)
         portChrArriveStamp[slot] = (u32) g_GlobalTimer + 1u;
     }
 }
-#endif
 
 /**
  * Address 0x7F0326BC.
 */
 void chrlvActionTick(ChrRecord *self)
 {
+    /* a new chr's first pass (ACT_INIT) runs its AI at once, as the console's
+     * 2-unit ticks always did: deferred, the stand it starts in slept it ~16
+     * units, and a script that checks it right after spawning it saw no such
+     * chr (Facility 00 Agent: Dr. Doak 'killed' as he spawned - an online
+     * Co-Op host ticks 1 unit a tick) */
+    const s32 portFirstTick = (self->actiontype == ACT_INIT);
     if (g_ClockTimer > 0)
     {
         if (self->actiontype == ACT_INIT)
@@ -9837,9 +10192,7 @@ void chrlvActionTick(ChrRecord *self)
         if (((s32)self->sleep < 0) || (self->chrflags & CHRFLAG_00040000))
         {
             self->sleep = 0;
-#ifndef TARGET_N64
-            if (!portAiGovDefer(self))
-#endif
+            if (portFirstTick || !portAiGovDefer(self))
             ai(self, PROP_TYPE_CHR);
 
             switch (self->actiontype)
@@ -9934,14 +10287,11 @@ void chrlvActionTick(ChrRecord *self)
  *
  * Address 0x7F03291C.
 */
-#ifndef TARGET_N64
 /* GE_CHRDUMP=1: every 5 seconds, log one line per live chr with its chrnum,
  * body/head, position, action type and time since it last saw its target.
  * Useful for finding where a chr is and whether it exists yet. */
 static void portChrDump(void)
 {
-    extern char *getenv(const char *);
-    extern int printf(const char *, ...);
     static s32 dump = -1;
     static s32 tick;
     s32 i;
@@ -10012,7 +10362,6 @@ static void portChrDump(void)
                }
     }
 }
-#endif
 
 void chrlvAllChrTick(void)
 {
@@ -10022,14 +10371,29 @@ void chrlvAllChrTick(void)
 
     max = get_numguards();
 
+
     for (i=0; i<g_ActiveChrsCount; i++)
     {
+        if (portCoopActive())
+        {   /* CO-OP: a level script's "Bond" is one player, kept as a guard's
+             * is (chr.c chrCoopTargetPlayer: committed by a true Bond test, else
+             * each living player in turn), not whichever player's pass happens
+             * to be current. Dam's bungee exit ran its steps on both players. */
+            const s32 self = get_cur_playernum();
+            const s32 target = chrCoopTargetPlayer(&g_ActiveChrs[i]);
+
+            if (target >= 0)
+            {
+                set_cur_player(target);
+                chrlvActionTick(&g_ActiveChrs[i]);
+                set_cur_player(self);
+            }
+            continue;
+        }
         chrlvActionTick(&g_ActiveChrs[i]);
     }
 
-#ifndef TARGET_N64
     portChrDump();
-#endif
 
     g_SeenBondRecentlyGuardCount = 0;
 
@@ -11308,6 +11672,69 @@ PropRecord *chrSpawnAtChr(ChrRecord *self, s32 bodynum, s32 headnum, s32 chrnum,
     return NULL;
 }
 
+/**
+ * ONLINE CO-OP: 1 = the chr was built with its head's sunglasses
+ * (retrieve_header_for_body_and_head's choice, kept per slot by
+ * init_GUARDdata_with_set_values).
+ */
+s32 portChrShades(ChrRecord *chr)
+{
+    const s32 slot = (s32) (chr - g_ChrSlots);
+
+    if (g_ChrSlots == NULL || slot < 0 || slot >= g_NumChrSlots || slot >= PORT_CHR_SHADES_SLOTS)
+    {
+        return 0;
+    }
+
+    return g_PortChrShades[slot];
+}
+
+/**
+ * ONLINE CO-OP client: build the guard the host spawned (a script's spawn or
+ * clone) in the host's chr slot - chrSpawnAtCoord's allocation at the host's
+ * final position, no free-space search, no AI list (a puppet runs none), no
+ * random draw. The caller sets chrnum, guns and hat.
+ */
+PropRecord *portChrSpawnInSlot(s32 slot, s32 bodynum, s32 headnum, s32 shades, coord3d *pos, StandTile *stan, f32 angle)
+{
+    PropRecord *chrprop;
+    ChrRecord *chr;
+    Model *chrHeader;
+    coord3d newpos;
+    s32 guardid = player1_guardID;   /* the host numbers its spawns; this machine spawns none */
+
+    if (slot < 0 || slot >= g_NumChrSlots || g_ChrSlots[slot].model != NULL || bodynum < 0)
+    {
+        return NULL;
+    }
+
+    chrHeader = retrieve_header_for_body_and_head(bodynum, headnum, shades ? 1 : 0);
+
+    if (chrHeader == NULL)
+    {
+        return NULL;
+    }
+
+    newpos = *pos;
+    g_PortChrForceSlot = slot;
+    chrprop = chrAllocate(chrHeader, &newpos, angle, stan, NULL);
+    g_PortChrForceSlot = -1;
+    player1_guardID = guardid;
+
+    if (chrprop == NULL)
+    {
+        return NULL;
+    }
+
+    chrpropActivateThisFrame(chrprop);
+    chrpropEnable(chrprop);
+    chr          = chrprop->chr;
+    chr->headnum = headnum;
+    chr->bodynum = bodynum;
+
+    return chrprop;
+}
+
 
 /**
  * Address 0x7F034388.
@@ -11360,7 +11787,6 @@ bool check_if_actor_is_at_preset(ChrRecord *self, s32 padnum)
     {
         pad = (PadRecord *)&g_CurrentSetup.boundpads[getBoundPadNum(padnum)];
     }
-#ifndef TARGET_N64
     { /* GE_PADDBG=1: trace pad-room tests, one line per second per pad id */
         static s32 dbg = -1;
         static s32 seen[32]; static u32 seencalls[32]; static s32 nseen;
@@ -11372,14 +11798,12 @@ bool check_if_actor_is_at_preset(ChrRecord *self, s32 padnum)
             if (k == nseen && nseen < 32) { seen[nseen] = padnum; seencalls[nseen] = 0; nseen++; }
             if (k < 32 && (seencalls[k]++ % 60) == 0)
             {
-                extern int printf(const char *, ...);
                 printf("paddbg: pad=%d bound=%d stan=%p padroom=%d bondroom=%d padpos=(%.0f,%.0f,%.0f)\n",
                         padnum, isNotBoundPad(padnum) ? 0 : 1, (void *) pad->stan, pad->stan ? (int) pad->stan->room : -1,
                         bondprop->stan ? (int) bondprop->stan->room : -1, pad->pos.x, pad->pos.y, pad->pos.z);
             }
         }
     }
-#endif
 
     if (pad->stan && (pad->stan->room == bondprop->stan->room))
     {

@@ -8,9 +8,12 @@
 #include "file2.h"
 #include "front.h"
 #include "cheat.h"
-#ifndef TARGET_N64
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include <string.h>
+#include "port_game.h"
 #include <stdio.h> /* stderr - save-write diagnostics (see file.c portMissionEndLog) */
-#endif
+#include "cartconst.h" /* CART_K: constants this cart's code holds (cartconst.c) */
+#include "port_save.h" /* Data/Saves/midas.sav replaces eeprom.bin (docs/port/save-file.md) */
 
 
 // bss
@@ -54,6 +57,7 @@ s32 fileGamePakProbe(void)
 void fileResetRamRomSave(void)
 {
     save_data new_save = BLANKSAVEDATA;
+    portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
 
     saves[SAVESLOTRAMROM] = new_save;
 }
@@ -65,6 +69,10 @@ void fileResetRamRomSave(void)
  */
 void fileWriteSmallSave(smallSave *save)
 {
+    if (portSaveOwnsWrites())
+    {
+        return;   /* midas.sav has no header block */
+    }
     if (fileGamePakProbe())
     {
         fileGenerateCRC(&save->unk[0], &save->unk[24], save);
@@ -81,6 +89,12 @@ void fileWriteSave(save_data *save)
 {
     if (save >= &saves[SAVESLOT1] && save < &saves[SAVESLOTRAMROM])
     {
+        if (portSaveOwnsWrites())
+        {   /* the whole of midas.sav, never eeprom.bin (nothing while importing) */
+            fileGenerateCRC(&save->completion_bitflags, save + 1, save);
+            portSaveWrite();
+            return;
+        }
         if ( fileGamePakProbe())
         {
             fileGenerateCRC(&save->completion_bitflags, save + 1, save);
@@ -97,6 +111,7 @@ void fileWriteSave(save_data *save)
 void fileResetSave(save_data *save)
 {
     save_data new_save  = BLANKSAVEDATA;
+    portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
 
     *save = new_save;
     fileWriteSave(save);
@@ -201,12 +216,10 @@ void fileSetSaveFlagDoReset(save_data *folder, bool enable)
     }
 }
 
-#ifndef TARGET_N64
 /* Unlock All (midas.ini [display] unlock_all) reports everything as unlocked, but
  * the Files screen and the cheat writers need the save's real progress. They
  * set this flag around their call so they read the true state instead. */
 static s32 sPortRawSave;
-#endif
 
 /**
  * Get completion time for stage at difficulty
@@ -228,20 +241,20 @@ s32 fileGetSaveStageDifficultyTime(save_data* save, LEVEL_SOLO_SEQUENCE levelid,
     {
         if (difficulty == DIFFICULTY_007)
         {
-#ifndef TARGET_N64
             s32 port007;
 
             sPortRawSave = 1; /* the save's own 007 status, not the Unlock All view */
             port007 = fileIs007ModeUnlocked(fileGetSaveFolder(save));
             sPortRawSave = 0;
             if (port007)
-#else
-            if ( fileIs007ModeUnlocked( fileGetSaveFolder(save)))
-#endif
             {
-                return 0x3FF; //max time
+                return portSaveActive() ? PORT_SAVE_TIME_NONE : 0x3FF; /* completed, no time */
             }
             return 0;
+        }
+        if (portSaveActive() && save != &saves[SAVESLOTRAMROM])
+        {   /* midas.sav: whole seconds up to 59:59; the demo slot keeps its own */
+            return portSaveTimeGet(fileGetSaveFolder(save), levelid, difficulty);
         }
 
         offset = ((difficulty * max_level) + levelid) * 10; //startbit
@@ -295,6 +308,19 @@ void fileSetDifficultyStageTime(save_data *save, LEVEL_SOLO_SEQUENCE levelid, DI
     max_level = SP_LEVEL_MAX;
     if ((levelid >= SP_LEVEL_DAM) && (levelid < SP_LEVEL_MAX ) && (difficulty >= DIFFICULTY_AGENT) && (difficulty < DIFFICULTY_007))
     {
+        if (portSaveActive() && save != &saves[SAVESLOTRAMROM])
+        {   /* midas.sav: up to 59:59. 99999999 is the game's "completed with no
+             * time" for the easier difficulties, which the EEPROM kept as 0x3FF */
+            if (newtime == 0) {
+                newtime = 0x4f;
+            } else if (newtime >= 99999999) {
+                newtime = PORT_SAVE_TIME_NONE;
+            } else if (newtime > PORT_SAVE_TIME_MAX) {
+                newtime = PORT_SAVE_TIME_MAX;
+            }
+            portSaveTimeSet(fileGetSaveFolder(save), levelid, difficulty, newtime);
+            return;
+        }
         if (newtime == 0) {
             newtime = 0x4f;
         } else if (newtime > 0x3ff) {
@@ -386,6 +412,8 @@ void fileCheckSaveStageDifficultyTime(save_data *folder, LEVEL_SOLO_SEQUENCE lev
  * @param cheat
  * @return bool
  */
+_Static_assert(sizeof(save_data) == 0x60, "save_data must keep the cart's layout: portBlankSaveApply copies the cart's template over it");
+
 bool fileGetIsCheatUnlocked(save_data *save, s32 cheat)
 {
     s32 bits;
@@ -393,14 +421,11 @@ bool fileGetIsCheatUnlocked(save_data *save, s32 cheat)
 #ifdef GE_UNLOCK_ALL
     return TRUE;
 #endif
-#ifndef TARGET_N64
     {
-        extern s32 portUnlockAll(void); /* video.c: midas.ini [display] unlock_all; weak 0 headless */
         if (portUnlockAll() && !sPortRawSave) { return TRUE; }
     }
-#endif
 
-    if (cheat >= 0 && cheat < CHEAT_INPUT_BUFFER_SIZE)
+    if (cheat >= 0 && cheat < CART_K(CK_CHEAT_SAVE_BITS, CHEAT_INPUT_BUFFER_SIZE))
     {
         bits = save->unlocked_cheats_1 | save->unlocked_cheats_3 << 0x18 | save->unlocked_cheats_3 << 0x10 | save->unlocked_cheats_2 << 8;
         return ((1 << cheat) & bits) != 0;
@@ -409,7 +434,6 @@ bool fileGetIsCheatUnlocked(save_data *save, s32 cheat)
     return FALSE;
 }
 
-#ifndef TARGET_N64
 /* Whether the SAVE itself holds this cheat, regardless of Unlock All. Used by
  * code that writes an earned cheat, such as fileSaveFolderUnlockCheat. */
 bool portFileGetIsCheatUnlockedRaw(save_data *save, s32 cheat)
@@ -421,7 +445,6 @@ bool portFileGetIsCheatUnlockedRaw(save_data *save, s32 cheat)
     sPortRawSave = 0;
     return r;
 }
-#endif
 
 /**
  *
@@ -509,11 +532,16 @@ void fileBuildWriteNewSave(u32 folder)
     if (folder_with_flag >= 0)
     {
         save_data new_save = BLANKSAVEDATA;
+        portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
         saves[folder_with_flag] = new_save;
 
         fileSetSaveFoldernum(&saves[folder_with_flag], folder);
         fileSetSaveFlagDoReset(&saves[folder_with_flag], FALSE);
         fileSetSelectedBond(&saves[folder_with_flag], folder);
+        if (portSaveActive())
+        {
+            portSaveFolderErase(folder);   /* a new folder has no times */
+        }
         fileWriteSave(&saves[folder_with_flag]);
     }
 }
@@ -526,6 +554,11 @@ void fileValidateSaves(void)
     s32 i;
     s32 *temp;
 
+    if (portSaveLoad(saves, save_selected_bond))
+    {
+        return;   /* Data/Saves/midas.sav */
+    }
+    portSaveBeginImport();   /* first start: read eeprom.bin once, write nothing to it */
     if (fileGamePakProbe())
     {
         checksumOK = TRUE;
@@ -634,6 +667,7 @@ void fileValidateSaves(void)
             }
         }
     }
+    portSaveImport();   /* every folder and its times into midas.sav */
 }
 
 /**
@@ -681,12 +715,9 @@ STAGESTATUS fileIsStageUnlockedAtDifficulty(s32 foldernum, LEVEL_SOLO_SEQUENCE l
          * point, so mission select, cheats, 007 mode and demos all see it. */
         return STAGESTATUS_COMPLETED;
 #endif
-#ifndef TARGET_N64
         {
-            extern s32 portUnlockAll(void); /* runtime twin of GE_UNLOCK_ALL: midas.ini [display] unlock_all */
             if (portUnlockAll()) { return STAGESTATUS_COMPLETED; }
         }
-#endif
         save = fileGetSaveForFoldernum(foldernum);
 
         if (save)
@@ -814,7 +845,6 @@ void fileOverwriteSaveSlotWithNewSave(save_data *save1, save_data *save2)
             fileResetSave(save1);
         }
     }
-#ifndef TARGET_N64
     else
     {
         /* vanilla drops the write silently when no eeprom slot carries the
@@ -822,7 +852,6 @@ void fileOverwriteSaveSlotWithNewSave(save_data *save1, save_data *save2)
         fprintf(stderr, "ge: save: folder %d write DROPPED - no free eeprom slot (pak=%d)\n",
                 (s32) fileGetSaveFolder(save2), fileGamePakProbe());
     }
-#endif
 }
 
 /**
@@ -840,6 +869,7 @@ void fileUnlockStageInFolderAtDifficulty(s32 foldernum, LEVEL_SOLO_SEQUENCE stag
         (difficulty >= DIFFICULTY_AGENT) && (difficulty < DIFFICULTY_MAX))
     {
         save_data new_save = BLANKSAVEDATA;
+        portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
 
         save_data *save = fileGetSaveForFoldernum(foldernum);
         s32 i;
@@ -877,17 +907,14 @@ void fileSaveFolderUnlockCheat(s32 foldernum, s32 cheat)
     {
         save_data *save = fileGetSaveForFoldernum(foldernum);
 
-#ifndef TARGET_N64
         if (save && portFileGetIsCheatUnlockedRaw(save, cheat)) /* the save's own bit */
-#else
-        if (save && fileGetIsCheatUnlocked(save, cheat))
-#endif
         {
            return;
         }
 
         {
             save_data new_save = BLANKSAVEDATA;
+            portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
 
             if (save)
             {
@@ -1163,6 +1190,10 @@ void fileDeleteSaveForFolder(s32 foldernum)
             if ((levelid >= SP_LEVEL_DAM) && (difficulty >= DIFFICULTY_AGENT))
             {
                 save_data new_save = BLANKSAVEDATA;
+                portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
+                {   /* best times and Co-Op player counts go with the folder (port_save.c) */
+                    portSaveFolderErase(foldernum);
+                }
                 *save = new_save;
                 fileSetSaveFoldernum(save, foldernum);
                 fileSetSaveFlagDoReset(save, FALSE);
@@ -1233,11 +1264,15 @@ void fileCopyFolderToFirstFree(s32 foldernum)
                     if ((s32)other < MAX_FOLDER_COUNT)
                     {
                         save_data new_save = BLANKSAVEDATA;
+                        portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
                         save_data *temp_s2 = fileGetSaveForFoldernum(other);
                         new_save = *save;
                         fileSetSaveFoldernum(&new_save, other);
                         fileSetSelectedBondTofolder(other, fileGetBondForFolder(foldernum));
                         fileOverwriteSaveSlotWithNewSave(temp_s2, &new_save);
+                        {   /* best times and Co-Op player counts go with the folder (port_save.c) */
+                            portSaveFolderCopy(foldernum, other);
+                        }
                     }
                 }
             }
@@ -1259,15 +1294,12 @@ void fileSaveSettingsForFolder(save_data *save)
     save->music_vol = get_mTrack2Vol() >> 7;
     save->sfx_vol = (call_sndGetSfxSlotFirstNaturalVolume() >> 7);
 
-#ifndef TARGET_N64
     { /* GLOBAL VOLUMES: adopt the volumes just changed in the watch options as
        * the port's global pair, so the next boot's intro and menus use them
        * (see options.c portApplyGlobalVolumes). */
-        extern void portAdoptSaveVolumes(s32 musicraw, s32 sfxraw, s32 fromload); /* video.c */
 
         portAdoptSaveVolumes(get_mTrack2Vol(), call_sndGetSfxSlotFirstNaturalVolume(), 0);
     }
-#endif
 
     if (get_cur_player_look_vertical_inverted())
     {
@@ -1313,14 +1345,10 @@ void fileSaveSettingsForFolder(save_data *save)
         bits |= OPTION_SCREENRATIO;
     }
 
-#ifndef TARGET_N64
     /* Save the raw control style the player chose, not the one the port promoted them to.
      * The getter returns 2.2 Galore when a Look-stick pad is plugged in, and
      * persisting that would permanently overwrite the saved style. */
     temp = ((u16) (g_CurrentPlayer->cur_player_control_type_0 << 8)) & OPTION_CONTROLTYPE;
-#else
-    temp = ((u16) (cur_player_get_control_type() << 8)) & OPTION_CONTROLTYPE;
-#endif
     save->options = bits | temp;
 }
 
@@ -1341,13 +1369,10 @@ void fileLoadSettingsForFolder(u32 folder)
         set_mTrack2Vol((save->music_vol << 7) | (save->music_vol >> 1));
         sub_GAME_7F0A91A0((save->sfx_vol << 7) | (save->sfx_vol >> 1));
 
-#ifndef TARGET_N64
         { /* GLOBAL VOLUMES: this is "the last used save file" - SEED the
            * global pair from it (a no-op once one exists), then re-apply the
            * global pair over what the two lines above just set, so the
            * player's Extended Options setting wins in-mission too. */
-            extern void portAdoptSaveVolumes(s32 musicraw, s32 sfxraw, s32 fromload); /* video.c */
-            extern void portApplyStoredVolumes(void);                                 /* options.c */
 
             if (folder != RAMROM_FOLDERNUM) /* a demo's save never seeds it */
             {
@@ -1356,11 +1381,10 @@ void fileLoadSettingsForFolder(u32 folder)
             }
             portApplyStoredVolumes();
         }
-#endif
 
         options = save->options;
 
-        if (getPlayerCount() == 1)
+        if (portRegimeCount() == 1)
         {
             cur_player_set_control_type(((s32) (options & OPTION_CONTROLTYPE) >> 8) & 0xFFFF);
         }
@@ -1376,12 +1400,9 @@ void fileLoadSettingsForFolder(u32 folder)
         cur_player_set_lookahead((options & OPTION_LOOKAHEAD) != FALSE);
         cur_player_set_ammo_onscreen_setting((options & OPTION_DISPLAYAMMO) != FALSE);
 
-#ifndef TARGET_N64
         { /* The six options are global on the port: this file's set seeds the
            * global one if none exists yet, then the global set is applied over
            * the six lines above, like the volumes. */
-            extern void portPlayerOptsAdoptLive(s32 fromload); /* options.c */
-            extern void portPlayerOptsApply(void);
 
             /* Except for demos: their recorded stick input was made under their
              * own bindings, so the global set would desync them. The next real
@@ -1392,7 +1413,6 @@ void fileLoadSettingsForFolder(u32 folder)
                 portPlayerOptsApply();
             }
         }
-#endif
 
         if (options & OPTION_SCREENCINEMA)
         {
@@ -1408,13 +1428,10 @@ void fileLoadSettingsForFolder(u32 folder)
         }
 
         set_screen_ratio((options & OPTION_SCREENRATIO) != FALSE);
-#ifndef TARGET_N64
         if (folder != RAMROM_FOLDERNUM)
         {   /* the HUD ratio is global too (midas.ini hud_wide): the save's bit
              * only seeds it, else a folder Options change was undone here at
              * every stage start */
-            extern s32 portHudWideCfg(void);   /* video.c */
-            extern void portHudWideAdopt(s32 wide);
 
             if (portHudWideCfg() < 0)
             {
@@ -1425,7 +1442,6 @@ void fileLoadSettingsForFolder(u32 folder)
                 set_screen_ratio(portHudWideCfg());
             }
         }
-#endif
     }
 }
 
@@ -1441,6 +1457,8 @@ void fileClearSavefileForFolder(s32 folder)
         save_data *save = fileGetSaveForFoldernum(folder);
 
         save_data save_to_copy = BLANKSAVEDATA;
+
+        portBlankSaveApply(&save_to_copy);   /* this cart's template (cartconst.c) */
         save_data new_save;
         if (save)
         {
@@ -1474,6 +1492,7 @@ void fileUpdateSelectedBondInSave(s32 folder)
     {
         save_data *save = fileGetSaveForFoldernum(folder);
         save_data new_save = BLANKSAVEDATA;
+        portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
 
         if (save)
         {
@@ -1510,6 +1529,7 @@ void fileCopySave(s32 folder, save_data *out_save)
     else
     {
         save_data new_save = BLANKSAVEDATA;
+        portBlankSaveApply(&new_save);   /* this cart's template (cartconst.c) */
         *out_save = new_save;
     }
 }
@@ -1544,12 +1564,9 @@ s32 fileIs007ModeUnlocked(u32 folder)
      * checks the main GE_UNLOCK_ALL hook covers - include it here. */
     return TRUE;
 #endif
-#ifndef TARGET_N64
     {
-        extern s32 portUnlockAll(void); /* runtime twin of GE_UNLOCK_ALL: midas.ini [display] unlock_all */
         if (portUnlockAll() && !sPortRawSave) { return TRUE; }
     }
-#endif
 
     save = fileGetSaveForFoldernum(folder);
 

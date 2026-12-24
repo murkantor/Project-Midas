@@ -77,21 +77,12 @@ extern s32 portPlayerLookUpright(s32 player);   /* options.c: 1 upright, 0 rever
 extern s32 portPlayerLookAhead(s32 player);     /* options.c: 1 on, 0 off, the player's own or the global */
 extern s32 portPlayerAutoAim(s32 player);       /* options.c: the same for Auto-Aim */
 extern s32 portPlayerCrosshairOwn(s32 player);  /* video.c: -2 none, -1 red, else 0xRRGGBB */
-extern s32 portInputLayoutCount(void);
-extern const char *portInputLayoutName(s32 i);
-extern s32 portInputLayoutApply(s32 dev, s32 i);
-extern s32 portInputLayoutFitsSlot(s32 slot, s32 i);
-extern const char *portInputLayoutActive(s32 dev);
-extern void portInputLayoutReconcileMode(s32 dev);
 /* front.c - the MP setup's character pick per player: an index into
  * mp_chr_setup[] (Rare's 64 plus the port's outfits), -1 until the setup has
  * been opened once */
-extern s32 player_char[4];
+extern s32 player_char[];   /* front.c: MAX_PLAYER_COUNT wide */
 extern s32 portMpCharCount(void);
 #define PROFILE_CHARACTERS portMpCharCount()
-/* joy_port.c */
-extern s32 portJoyPortPadOptGet(s32 pad, s32 which);
-extern void portJoyPortPadOptSet(s32 pad, s32 which, s32 v);
 
 #define PROFILE_DIR      "Data/Profiles"   /* under Data, with the saves */
 #define PROFILE_DIR_OLD  "Profiles"        /* older builds: next to ge.exe */
@@ -320,7 +311,9 @@ const char *portProfileActive(s32 player)
 /** The player's label in a match: the profile's name, or NULL = say "P<n>". */
 const char *portProfilePlayerLabel(s32 player)
 {
-    const char *n = portProfileActive(player);
+    const char *n;
+
+    n = portProfileActive(player);
 
     return (n[0] != '\0') ? n : NULL;
 }
@@ -683,8 +676,11 @@ static void profFormat(s32 player, const char *clean, char *out, size_t size)
      * (player_char -1: fresh boot, solo play), keep the file's own, so changing
      * another setting doesn't overwrite the saved character with the default
      * lineup. */
-    PROF_PUT("character=%d\n", (int) ((player_char[player] >= 0) ? player_char[player]
-                                      : (sCarry[player].character >= 0) ? sCarry[player].character : player));
+    {
+        s32 ch = (player_char[player] >= 0) ? player_char[player]
+               : (sCarry[player].character >= 0) ? sCarry[player].character : player;
+        PROF_PUT("character=%d\n", (int) ch);
+    }
 #undef PROF_PUT
 }
 
@@ -751,7 +747,17 @@ s32 portProfileSave(s32 player, const char *name)
     }
     if (strcmp(sActive[player], clean) != 0)
     {   /* a new owner of this name: the file's pad keys, if it has any */
+        /* ...and the character player N plays right now: with no MP pick yet
+         * (player_char -1) that is the active profile's, else player 1's
+         * online one - not the lineup's default, which made every New
+         * Profile Bond (profchar, Murk 2026-11-08) */
+        s32 ch = (player_char[player] < 0) ? portProfileCharacter(player) : -1;
+
         profCarryRead(player, clean);
+        if (ch >= 0 && ch < PROFILE_CHARACTERS)
+        {
+            sCarry[player].character = ch;
+        }
     }
     profFormat(player, clean, sLastText[player], sizeof(sLastText[player]));
     sPendText[player][0] = '\0';

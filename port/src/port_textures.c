@@ -62,11 +62,15 @@
 #include <direct.h> /* _mkdir */
 #endif
 #include <ultra64.h>
+#include "port_video.h"
+#include "port_sched.h"
+#include "port_host.h"
+#include "port_textures.h"
 #include <bondtypes.h>
 #include <PR/gbi.h>
 #include "game/image.h"   /* struct tex, TEXFORMAT_*, PORT_TEXTURES_MAX */
+#include "port_hostptr.h"  /* PORT_IS_HOST_ADDR32 */
 
-extern const char *portRootPath(const char *name); /* main.c: <exe dir>/name */
 extern void portConLogf(const char *fmt, ...);       /* port_console.c */
 extern struct sImageTableEntry *crosshairimage;      /* image_bank.c - "crosshair colour", end of file */
 void portTexCrosshairRefresh(s32 reorig);
@@ -310,7 +314,6 @@ static s32 texLoadSlot(struct portExtTex *t)
     u8 *rgba = NULL;
     s32 w = 0, h = 0, i, stride;
     u16 *px;
-    extern void *portAllocHigh(u32 size); /* pcsched.c */
 
     if (!texReadBmpFile(PORT_TEX_DIR, t->name, PORT_TEX_MAX_SIDE, &w, &h, &rgba))
     {
@@ -320,11 +323,14 @@ static s32 texLoadSlot(struct portExtTex *t)
 
     /* Rows are padded to 4 texels to match how texSelect loads 16-bit images.
      * Allocated from the high arena, not the CRT heap, because fast3d's
-     * seg_addr reads addresses below 0x10000000 as segment references. */
+     * seg_addr reads addresses below 0x10000000 as segment references and
+     * on 64-bit the heap sits outside the DL window (entry.index is a u32). */
     stride = (w + 3) & ~3;
     t->blob = (u8 *) portAllocHigh(PORT_TEX_HEADER + (u32) stride * (u32) h * 2);
-    if (t->blob == NULL)
-    {
+    if (t->blob == NULL || !PORT_IS_HOST_ADDR32(t->blob))
+    {   /* portAllocHigh exits on a 64-bit build that cannot pin the blob,
+         * so this only guards the entry's u32 index on an odd host */
+        portConLogf("ge: textures: %s: no room in the DL window, using the ROM image\n", rel);
         free(rgba);
         return 0;
     }
@@ -364,18 +370,6 @@ struct sImageTableEntry *portTexExternal(const char *name)
     struct portExtTex *t;
     s32 i;
 
-    if (sizeof(void *) > 4)
-    {   /* the entry's index is a u32; a 64-bit host pointer does not fit and
-         * the ROM image is the honest answer */
-        static s32 said;
-
-        if (!said)
-        {
-            said = 1;
-            portConLogf("ge: textures: external textures need the 32-bit build\n");
-        }
-        return NULL;
-    }
     if (!texNameOk(name))
     {
         return NULL;
@@ -405,24 +399,6 @@ struct sImageTableEntry *portTexExternal(const char *name)
 }
 
 /* ---- ROM textures by number ------------------------------------------- */
-
-/* The registry of every ROM texture with a file in some context: `orig` holds the
- * ROM's pool bytes and `enc[c]` the encoded bytes for context c (NULL if none),
- * all `bytes` long, refreshed each time the texture loads. */
-#define PORT_TEX_ROM_MAX 128   /* the first allocation; it grows */
-struct portRomTex {
-    s32 num;
-    s32 bytes;
-    u8 *orig;
-    u8 *enc[PORT_TEXCTX_COUNT];
-};
-static struct portRomTex *sRom;
-static s32 sRomCount, sRomCap;
-
-/* one bit per texture number: "looked in every directory, there is none" -
- * so a stage load with 2000 textures costs one fopen per number per
- * directory per RUN, not per load */
-static u8 sRomMiss[PORT_TEXTURES_MAX / 8];
 
 /** Area-average resample of top-down RGBA8 src (sw x sh) into dst (dw x dh). */
 static void texResample(const u8 *src, s32 sw, s32 sh, u8 *dst, s32 dw, s32 dh)
@@ -459,6 +435,35 @@ static void texResample(const u8 *src, s32 sw, s32 sh, u8 *dst, s32 dw, s32 dh)
         }
     }
 }
+
+/* Replacing ROM textures from Base/ and Options/ files rewrites the pool's
+ * texels in place, which only the 32-bit build does (the 64-bit pool layout is
+ * not handled yet: portTexReplaceRom returned 0 there before any of this ran).
+ * Everything that only that path uses is compiled for the 32-bit build alone. */
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+#define PORT_TEX_ROM_REPLACE 1
+#else
+#define PORT_TEX_ROM_REPLACE 0
+#endif
+
+#if PORT_TEX_ROM_REPLACE
+/* The registry of every ROM texture with a file in some context: `orig` holds the
+ * ROM's pool bytes and `enc[c]` the encoded bytes for context c (NULL if none),
+ * all `bytes` long, refreshed each time the texture loads. */
+#define PORT_TEX_ROM_MAX 128   /* the first allocation; it grows */
+struct portRomTex {
+    s32 num;
+    s32 bytes;
+    u8 *orig;
+    u8 *enc[PORT_TEXCTX_COUNT];
+};
+static struct portRomTex *sRom;
+static s32 sRomCount, sRomCap;
+
+/* one bit per texture number: "looked in every directory, there is none" -
+ * so a stage load with 2000 textures costs one fopen per number per
+ * directory per RUN, not per load */
+static u8 sRomMiss[PORT_TEXTURES_MAX / 8];
 
 /* the pool's row stride in bytes for a level of width w, and the level's
  * size - image.c texChannelsToPixels / texAlignIndices, mirrored */
@@ -763,6 +768,7 @@ static const u8 *texRomBytesFor(const struct portRomTex *r, s32 ctx)
     }
     return (r->enc[PORT_TEXCTX_BASE] != NULL) ? r->enc[PORT_TEXCTX_BASE] : r->orig;
 }
+#endif /* PORT_TEX_ROM_REPLACE */
 
 /**
  * texLoad (image.c): `tex` was just inflated into the pool at `data`, `bytes`
@@ -771,11 +777,17 @@ static const u8 *texRomBytesFor(const struct portRomTex *r, s32 ctx)
  */
 s32 portTexReplaceRom(struct tex *tex, u8 *data, s32 bytes)
 {
+#if !PORT_TEX_ROM_REPLACE
+    (void) tex;
+    (void) data;
+    (void) bytes;
+    return 0;
+#else
     const s32 num = tex->texturenum;
     struct portRomTex *r = NULL;
     s32 i, c, any = 0;
 
-    if (sizeof(void *) > 4 || num < 0 || num >= PORT_TEXTURES_MAX || data == NULL || bytes <= 0)
+    if (num < 0 || num >= PORT_TEXTURES_MAX || data == NULL || bytes <= 0)
     {
         return 0;
     }
@@ -864,6 +876,7 @@ s32 portTexReplaceRom(struct tex *tex, u8 *data, s32 bytes)
     }
     memcpy(data, texRomBytesFor(r, sCtx), (size_t) bytes);
     return 1;
+#endif /* PORT_TEX_ROM_REPLACE */
 }
 
 /**
@@ -884,6 +897,7 @@ void portTexContextSet(s32 options)
         return;
     }
     sCtx = ctx;
+#if PORT_TEX_ROM_REPLACE   /* nothing is ever registered otherwise */
     for (i = 0; i < sRomCount; i++)
     {
         const struct portRomTex *r = &sRom[i];
@@ -920,6 +934,10 @@ void portTexContextSet(s32 options)
         portConLogf("ge: textures: %s context - %d texture%s swapped\n",
                     options ? "options" : "base", swapped, swapped == 1 ? "" : "s");
     }
+#else
+    (void) i;
+    (void) swapped;
+#endif
 }
 
 /* ---- crosshair colour --------------------------------------------------- */
@@ -937,7 +955,6 @@ void portTexContextSet(s32 options)
  * sXhairOrig is what the pool held before tinting (ROM texels or an external
  * t<num>.bmp), so a second colour never compounds on the first. */
 extern struct sImageTableEntry *crosshairimage; /* image_bank.c */
-extern s32 portCrosshairColor(void);            /* video.c; weak -1 headless */
 
 static u8 *sXhairOrig;
 static s32 sXhairBytes;
@@ -1044,7 +1061,6 @@ const void *portTexCrosshairCopyFor(s32 rgb)
     {   /* From the high arena, not the CRT heap: this address goes into the
          * display list, and below 0x10000000 fast3d's seg_addr reads it as a
          * segment reference and draws the wrong bytes. Never freed. */
-        extern void *portAllocHigh(u32 size); /* pcsched.c */
 
         buf = (u8 *) portAllocHigh((u32) sXhairBytes);
     }
@@ -1209,3 +1225,423 @@ void portTexCrosshairRefresh(s32 reorig)
     }
     gfx_texture_cache_clear_c();   /* keyed by address: it would keep the old pixels */
 }
+
+
+/*
+ * SOFT RESET (softreset.c, docs/port/soft-reset.md). `released` is the first
+ * byte the high arena just gave back: a loaded external texture whose blob
+ * sits at or past it is gone, so it goes back to "untried" and reloads on its
+ * next use. The crosshair's remembered copies point into the game's texture
+ * pools, which the reset emptied; and the game reloads its textures in the
+ * base context.
+ */
+
+/* ---- INPUT DEVICE ICONS (Murk 2026-12-13: image/kbm.png, con.png, n64.png "next to player's
+ * names in the scoreboard ui and in the menu for the players screens") -------
+ * The three pictures are in the exe (device_icons.inc, made from image/*.png by
+ * tools/make_device_icons.py), so no build has to carry files. Each becomes an entry the way
+ * texLoadSlot makes one: white RGBA16, a texel solid where the picture is bright, so
+ * display_image_at_position's colour tints it. */
+#include "device_icons.inc"
+#include "port_input.h"   /* PORT_DEV_* */
+
+static struct { s8 state; u8 *blob; sImageTableEntry entry; } sDevTex[3];
+
+static sImageTableEntry *texDeviceIcon(s32 kind)
+{
+    s32 w, h, stride, i;
+    u16 *px;
+
+    if (kind < PORT_DEV_KBM || kind > PORT_DEV_N64)
+    {
+        return NULL;
+    }
+    kind -= PORT_DEV_KBM;
+    if (sDevTex[kind].state != 0)
+    {
+        return (sDevTex[kind].state > 0) ? &sDevTex[kind].entry : NULL;
+    }
+    w = sDevIcons[kind].w;
+    h = sDevIcons[kind].h;
+    stride = (w + 3) & ~3;
+    sDevTex[kind].state = -1;
+    sDevTex[kind].blob = (u8 *) portAllocHigh(PORT_TEX_HEADER + (u32) stride * (u32) h * 2);
+    if (sDevTex[kind].blob == NULL || !PORT_IS_HOST_ADDR32(sDevTex[kind].blob))
+    {
+        return NULL;
+    }
+    memset(sDevTex[kind].blob, 0xFF, PORT_TEX_HEADER);
+    px = (u16 *) (sDevTex[kind].blob + PORT_TEX_HEADER);
+    for (i = 0; i < stride * h; i++)
+    {
+        px[i] = 0xFF00;   /* the padding: white too, clear */
+    }
+    for (i = 0; i < w * h; i++)
+    {   /* bottom row first, as texLoadSlot's (drawn with flipY) */
+        /* IA16 as a native u16 (fast3d ge_decode_ia16): white, as solid as the picture is bright -
+         * so the edges are soft and bilinear filtering has something to blend (Murk: "blur it a
+         * little like the engine does to other textures") */
+        px[(h - 1 - i / w) * stride + (i % w)] = (u16) (0xFF00 | sDevIcons[kind].px[i]);
+    }
+    memset(&sDevTex[kind].entry, 0, sizeof(sDevTex[kind].entry));
+    sDevTex[kind].entry.index  = (u32) (uintptr_t) px;
+    sDevTex[kind].entry.width  = (u8) w;
+    sDevTex[kind].entry.height = (u8) h;
+    sDevTex[kind].entry.format = G_IM_FMT_IA;
+    sDevTex[kind].entry.depth  = G_IM_SIZ_16b;
+    sDevTex[kind].entry.flagsS = G_TX_NOMIRROR | G_TX_CLAMP;
+    sDevTex[kind].entry.flagsT = G_TX_NOMIRROR | G_TX_CLAMP;
+    sDevTex[kind].state = 1;
+    return &sDevTex[kind].entry;
+}
+
+/** how wide device icon `kind` (PORT_DEV_*) is when `size` px tall; 0 = no such icon */
+f32 portDeviceIconWidth(s32 kind, f32 size)
+{
+    return (kind < PORT_DEV_KBM || kind > PORT_DEV_N64) ? 0.0f
+        : size * (f32) sDevIcons[kind - PORT_DEV_KBM].w / (f32) sDevIcons[kind - PORT_DEV_KBM].h;
+}
+
+/** device icon `kind` with its top left at (x, y), `size` px tall, in 0xRRGGBBAA. The text setup
+ * is back when it returns (microcode_constructor), so a caller between two lines of text needs
+ * nothing more. */
+Gfx *portDeviceIconDraw(Gfx *gdl, s32 kind, f32 x, f32 y, f32 size, u32 rgba)
+{
+    extern void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg3, u32 ulst);
+    extern void display_image_at_position(Gfx **gdlptr, f32 *position, f32 *size, s32 twidth, u32 theight, u32 flipXY, u32 flipX, u32 flipY,
+                                          u32 r, u32 g, u32 b, u32 alpha, u32 mipmapped, u32 highlight);
+    extern Gfx *microcode_constructor(Gfx *gdl);
+    sImageTableEntry *e = texDeviceIcon(kind);
+    f32 pos[2], half[2];
+
+    if (e == NULL)
+    {
+        return gdl;
+    }
+    half[1] = size * 0.5f;
+    half[0] = portDeviceIconWidth(kind, size) * 0.5f;
+    pos[0] = x + half[0];
+    pos[1] = y + half[1];
+    texSelect(&gdl, e, 4, 0, 0);
+    gDPSetTextureFilter(gdl++, G_TF_BILERP);   /* microcode_constructor below sets the text's own again */
+    display_image_at_position(&gdl, pos, half, e->width, e->height, 0, 0, 1, (rgba >> 24) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF, 0, 0);
+    return microcode_constructor(gdl);
+}
+
+/** what the player in `seat` plays on (PORT_DEV_*, 0 = not known): online the seat's owner
+ * (net.c netSeatDevKind), else the local player of that number */
+s32 portSeatDeviceKind(s32 seat)
+{
+    return portInputSlotKind(seat);
+}
+
+/* ---- HEAD PICTURES: Data/Textures/Base/Heads/<name>.png (Murk 2026-12-17: "a folder called
+ * Heads with every head named ... use those instead for the head row") ----------------------
+ * The MP setup's head row (front.c portMpSelHeadRowDraw) showed a crop of the character's
+ * portrait - a "?" for most heads. A picture named for the head's character (the row's name,
+ * lower case: karl.png, "steve ellis.png") is drawn there instead: any size, resampled to
+ * 32x52 RGBA16 (3328 bytes, inside TMEM), transparent where the PNG is. Looked up once per name
+ * per run, and again after a soft reset. docs/port/external-assets.md "Head pictures". */
+#define PORT_HEAD_DIR  PORT_TEX_DIR "/Heads"
+#define PORT_HEAD_W    32
+#define PORT_HEAD_H    52
+#define PORT_HEAD_MAX  160   /* names looked for: a row whose head has no file costs a slot too */
+
+static struct { s8 state; char name[24]; u8 *blob; sImageTableEntry entry; } sHead[PORT_HEAD_MAX];
+static s32 sHeadCount;
+
+/** the head picture called `name` (no extension, as the file is named), or NULL */
+sImageTableEntry *portTexHeadPicture(const char *name)
+{
+    char rel[96];
+    u8 *rgba = NULL, *fit;
+    u16 *px;
+    s32 w = 0, h = 0, i, k;
+
+    if (name == NULL || name[0] == '\0' || strlen(name) >= sizeof(sHead[0].name))
+    {
+        return NULL;
+    }
+    for (k = 0; k < sHeadCount; k++)
+    {
+        if (strcmp(sHead[k].name, name) == 0)
+        {
+            break;
+        }
+    }
+    if (k < sHeadCount && sHead[k].state != 0)
+    {
+        return (sHead[k].state > 0) ? &sHead[k].entry : NULL;
+    }
+    if (k == sHeadCount)
+    {
+        if (sHeadCount >= PORT_HEAD_MAX)
+        {
+            return NULL;
+        }
+        snprintf(sHead[sHeadCount++].name, sizeof(sHead[0].name), "%s", name);
+    }
+    sHead[k].state = -1;
+    snprintf(rel, sizeof(rel), PORT_HEAD_DIR "/%s.png", name);
+    if (!portImageLoadPng(portRootPath(rel), &w, &h, &rgba))
+    {
+        return NULL;
+    }
+    fit = (u8 *) malloc((size_t) PORT_HEAD_W * PORT_HEAD_H * 4);
+    if (fit == NULL)
+    {
+        free(rgba);
+        return NULL;
+    }
+    texResample(rgba, w, h, fit, PORT_HEAD_W, PORT_HEAD_H);
+    free(rgba);
+    sHead[k].blob = (u8 *) portAllocHigh(PORT_TEX_HEADER + PORT_HEAD_W * PORT_HEAD_H * 2);
+    if (sHead[k].blob == NULL || !PORT_IS_HOST_ADDR32(sHead[k].blob))
+    {
+        portConLogf("ge: textures: %s: no room in the DL window, using the portrait\n", rel);
+        free(fit);
+        return NULL;
+    }
+    memset(sHead[k].blob, 0xFF, PORT_TEX_HEADER);   /* aa[-4] = 0xFFFF: no pool texture has this number */
+    px = (u16 *) (sHead[k].blob + PORT_TEX_HEADER);
+    for (i = 0; i < PORT_HEAD_W * PORT_HEAD_H; i++)
+    {   /* RGBA16 as the host's own u16, bottom row first (drawn with flipY), as texLoadSlot's */
+        const u8 *q = fit + (size_t) i * 4;
+
+        px[(PORT_HEAD_H - 1 - i / PORT_HEAD_W) * PORT_HEAD_W + (i % PORT_HEAD_W)] =
+            (u16) (((q[0] >> 3) << 11) | ((q[1] >> 3) << 6) | ((q[2] >> 3) << 1) | ((q[3] >= 128) ? 1 : 0));
+    }
+    free(fit);
+    memset(&sHead[k].entry, 0, sizeof(sHead[k].entry));
+    sHead[k].entry.index  = (u32) (uintptr_t) px;
+    sHead[k].entry.width  = PORT_HEAD_W;
+    sHead[k].entry.height = PORT_HEAD_H;
+    sHead[k].entry.format = G_IM_FMT_RGBA;
+    sHead[k].entry.depth  = G_IM_SIZ_16b;
+    sHead[k].entry.flagsS = G_TX_NOMIRROR | G_TX_CLAMP;
+    sHead[k].entry.flagsT = G_TX_NOMIRROR | G_TX_CLAMP;
+    sHead[k].state = 1;
+    portConLogf("ge: textures: %s (%dx%d) is a head picture\n", rel, w, h);
+    return &sHead[k].entry;
+}
+
+/** head picture `e` centred on (cx, cy) of the 440x330 canvas, `hgt` tall (its own shape), the
+ * colour multiplied by `shade` (0-255), `alpha` its opacity. The text setup is back when it returns. */
+Gfx *portHeadPictureDraw(Gfx *gdl, sImageTableEntry *e, f32 cx, f32 cy, f32 hgt, u32 shade, u32 alpha)
+{
+    extern void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg3, u32 ulst);
+    extern void draw_textured_rectangle(Gfx **gdlptr, f32 *position, f32 *size, s32 width, s32 height, s32 flipXY, s32 flipX, s32 flipY);
+    extern Gfx *microcode_constructor(Gfx *gdl);
+    f32 pos[2], half[2];
+
+    if (e == NULL)
+    {
+        return gdl;
+    }
+    half[1] = hgt * 0.5f;
+    half[0] = half[1] * (f32) PORT_HEAD_W / (f32) PORT_HEAD_H;
+    pos[0] = cx;
+    pos[1] = cy;
+    texSelect(&gdl, e, 4, 0, 0);
+    gDPSetTextureFilter(gdl++, G_TF_BILERP);
+    gDPSetEnvColor(gdl++, shade, shade, shade, alpha);
+    gDPSetCombineLERP(gdl++, TEXEL0, 0, ENVIRONMENT, 0, TEXEL0, 0, ENVIRONMENT, 0,
+                      TEXEL0, 0, ENVIRONMENT, 0, TEXEL0, 0, ENVIRONMENT, 0);
+    draw_textured_rectangle(&gdl, pos, half, e->width, e->height, 0, 0, 1);
+    return microcode_constructor(gdl);
+}
+
+
+/* ---- CHARACTER PICTURES: Data/Textures/Base/Characters/<name>.png (Murk 2026-12-18: "replace
+ * those in the MP character select ... lower their res and filter them ... so they match the
+ * originals, and have a port tweak ... that uses the new ones unfiltered") -------------------
+ * The MP character select's portrait (front.c frontRenderCharacterPortrait) is four ROM tiles,
+ * 65x65 I4. A picture file replaces it: Characters/<name>.png, baked by
+ * tools/make_char_pictures.py to Rare's size and 16 greys; with [display] mp_char_hires on
+ * (Tweaks, "Hires MP Images") Characters/HD/<name>.png, the photo unfiltered, else the
+ * default file. Any size; it is resampled to a square of n x n I8 tiles of 64 texels sharing
+ * their edge texel (63-texel steps, so bilinear filtering joins them with no seam; a 64x64 I8 is
+ * 4 KB, all of TMEM in one load): n = 2 (127 texels, the ROM's 129) or 5 for HD (316). Tile
+ * (c, r) is entry [r * n + c], r = 0 the BOTTOM row, rows stored bottom first as texLoadSlot's.
+ * Looked up once per name and set per run; a soft reset looks again.
+ * docs/port/external-assets.md "Character pictures". */
+#define PORT_CHARPIC_DIR   PORT_TEX_DIR "/Characters"
+#define PORT_CHARPIC_TILE  64
+#define PORT_CHARPIC_STEP  (PORT_CHARPIC_TILE - 1)
+#define PORT_CHARPIC_LO    2
+#define PORT_CHARPIC_HD    5
+#define PORT_CHARPIC_MAX   256   /* names looked for, both sets: a miss costs a slot too */
+
+static struct { s8 state; u8 hd; u8 n; char name[40]; u8 *blob; sImageTableEntry *tiles; } sCharPic[PORT_CHARPIC_MAX];
+static s32 sCharPicCount;
+
+/** the character picture called `name` (lower case, no extension) from the HD set (`hd`) or the
+ * default one: its tiles, *n a side, or NULL */
+sImageTableEntry *portTexCharPicture(const char *name, s32 hd, s32 *n)
+{
+    char rel[96];
+    u8 *rgba = NULL, *fit;
+    s32 w = 0, h = 0, k, side, tn, c, r, x, y;
+    const u32 tilebytes = PORT_TEX_HEADER + PORT_CHARPIC_TILE * PORT_CHARPIC_TILE;
+
+    hd = (hd != 0);
+    if (name == NULL || name[0] == '\0' || name[0] == '.' || strlen(name) >= sizeof(sCharPic[0].name)
+        || strpbrk(name, "/\\:") != NULL)
+    {   /* a name from a cart's text: never a path */
+        return NULL;
+    }
+    for (k = 0; k < sCharPicCount; k++)
+    {
+        if (sCharPic[k].hd == hd && strcmp(sCharPic[k].name, name) == 0)
+        {
+            break;
+        }
+    }
+    if (k < sCharPicCount && sCharPic[k].state != 0)
+    {
+        *n = sCharPic[k].n;
+        return (sCharPic[k].state > 0) ? sCharPic[k].tiles : NULL;
+    }
+    if (k == sCharPicCount)
+    {
+        if (sCharPicCount >= PORT_CHARPIC_MAX)
+        {
+            return NULL;
+        }
+        snprintf(sCharPic[sCharPicCount].name, sizeof(sCharPic[0].name), "%s", name);
+        sCharPic[sCharPicCount++].hd = (u8) hd;
+    }
+    sCharPic[k].state = -1;
+    snprintf(rel, sizeof(rel), PORT_CHARPIC_DIR "%s/%s.png", hd ? "/HD" : "", name);
+    if (!portImageLoadPng(portRootPath(rel), &w, &h, &rgba))
+    {
+        return NULL;
+    }
+    tn = hd ? PORT_CHARPIC_HD : PORT_CHARPIC_LO;
+    side = tn * PORT_CHARPIC_STEP + 1;
+    fit = (u8 *) malloc((size_t) side * side * 4);
+    sCharPic[k].tiles = (sImageTableEntry *) calloc((size_t) (tn * tn), sizeof(sImageTableEntry));
+    if (fit == NULL || sCharPic[k].tiles == NULL)
+    {
+        free(rgba);
+        free(fit);
+        free(sCharPic[k].tiles);
+        sCharPic[k].tiles = NULL;
+        return NULL;
+    }
+    texResample(rgba, w, h, fit, side, side);
+    free(rgba);
+    sCharPic[k].blob = (u8 *) portAllocHigh(tilebytes * (u32) (tn * tn));
+    if (sCharPic[k].blob == NULL || !PORT_IS_HOST_ADDR32(sCharPic[k].blob))
+    {
+        portConLogf("ge: textures: %s: no room in the DL window, using the ROM portrait\n", rel);
+        free(fit);
+        free(sCharPic[k].tiles);
+        sCharPic[k].tiles = NULL;
+        return NULL;
+    }
+    for (r = 0; r < tn; r++)
+    {
+        for (c = 0; c < tn; c++)
+        {
+            u8 *t = sCharPic[k].blob + tilebytes * (u32) (r * tn + c);
+            u8 *px = t + PORT_TEX_HEADER;
+            sImageTableEntry *e = &sCharPic[k].tiles[r * tn + c];
+
+            memset(t, 0xFF, PORT_TEX_HEADER);   /* aa[-4] = 0xFFFF: no pool texture has this number */
+            for (y = 0; y < PORT_CHARPIC_TILE; y++)
+            {   /* tile row y counts up from the tile's bottom; the picture's rows run top down */
+                const s32 py = (side - 1) - (r * PORT_CHARPIC_STEP + y);
+
+                for (x = 0; x < PORT_CHARPIC_TILE; x++)
+                {
+                    const u8 *p = fit + ((size_t) py * side + (size_t) (c * PORT_CHARPIC_STEP + x)) * 4;
+
+                    px[y * PORT_CHARPIC_TILE + x] = (u8) ((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
+                }
+            }
+            e->index  = (u32) (uintptr_t) px;
+            e->width  = PORT_CHARPIC_TILE;
+            e->height = PORT_CHARPIC_TILE;
+            e->level  = 0;
+            e->format = G_IM_FMT_I;
+            e->depth  = G_IM_SIZ_8b;
+            e->flagsS = G_TX_NOMIRROR | G_TX_CLAMP;
+            e->flagsT = G_TX_NOMIRROR | G_TX_CLAMP;
+        }
+    }
+    free(fit);
+    sCharPic[k].n = (u8) tn;
+    sCharPic[k].state = 1;
+    *n = tn;
+    portConLogf("ge: textures: %s (%dx%d) is a character picture, %dx%d tiles\n", rel, w, h, tn, tn);
+    return sCharPic[k].tiles;
+}
+
+void portTexSoftReset(const void *released)
+{
+    s32 i, k;
+
+    for (i = 0; i < 3; i++)
+    {   /* a device icon above the mark is gone: made again when next drawn */
+        if (sDevTex[i].state < 0 || (sDevTex[i].state == 1 && released != NULL && (const u8 *) sDevTex[i].blob >= (const u8 *) released))
+        {
+            sDevTex[i].state = 0;
+            sDevTex[i].blob = NULL;
+        }
+    }
+
+
+    for (i = 0; i < sHeadCount; i++)
+    {   /* a head picture above the mark is gone; a missing one is looked for again */
+        if (sHead[i].state < 0 || (sHead[i].state == 1 && released != NULL && (const u8 *) sHead[i].blob >= (const u8 *) released))
+        {
+            sHead[i].state = 0;
+            sHead[i].blob = NULL;
+        }
+    }
+
+
+    for (i = 0; i < sCharPicCount; i++)
+    {   /* a character picture above the mark is gone; a missing one is looked for again */
+        if (sCharPic[i].state < 0 || (sCharPic[i].state == 1 && released != NULL && (const u8 *) sCharPic[i].blob >= (const u8 *) released))
+        {
+            free(sCharPic[i].tiles);
+            sCharPic[i].tiles = NULL;
+            sCharPic[i].state = 0;
+            sCharPic[i].blob = NULL;
+        }
+    }
+
+
+    for (i = 0; i < sTexCount; i++)
+    {
+        if (sTex[i].state == 1 && released != NULL && (const u8 *) sTex[i].blob >= (const u8 *) released)
+        {
+            sTex[i].state = 0;
+            sTex[i].blob = NULL;
+        }
+    }
+    for (k = 0; k < XHAIR_COPIES; k++)
+    {
+        sXhairTex[k] = NULL;
+        sXhairData[k] = NULL;
+    }
+    {   /* the per-colour copies are portAllocHigh blocks too: one above the
+         * mark is gone, and its address will be handed out again */
+        s32 kept = 0;
+
+        for (k = 0; k < sXhairTintCount; k++)
+        {
+            if (released == NULL || (const u8 *) sXhairTints[k].buf < (const u8 *) released)
+            {
+                sXhairTints[kept++] = sXhairTints[k];
+            }
+        }
+        sXhairTintCount = kept;
+    }
+    sXhairTinted = 0;
+    sXhairNum = -1;
+    sCtx = PORT_TEXCTX_BASE;
+}
+

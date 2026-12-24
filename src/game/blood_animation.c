@@ -5,12 +5,11 @@
 #include "blood_decrypt.h"
 #include "player.h"
 #include <PR/os.h>
+#include "port_game.h"
 
-#ifndef TARGET_N64
 /* Two 60Hz fields (frametiming.c's own field length) = 30fps. See
  * portBloodFrameDue below. */
 #define BLOOD_FRAME_COUNTS (775875U * 2U)
-#endif
 #define BLOOD_IMG_WIDTH 80
 #define BLOOD_IMG_HEIGHT 96
 
@@ -198,16 +197,12 @@ u8 die_blood_image_1[] = {
    0xE5, 0xE5, 0xE5, 0xE5
 };
 
-#ifdef TARGET_N64
-u8 die_blood_image_end = 0;
-#else
 /* PORT: the stream decoder stops at `bloodImgNxt >= &die_blood_image_end`, so
  * this 1-byte marker must sit right after die_blood_image_1 (one past the end
  * of the encoded stream). GCC moves a zero-initialized global to bss, which
  * breaks that check and lets the decoder run off the array and overwrite
  * unrelated data. */
 #define die_blood_image_end (die_blood_image_1[sizeof(die_blood_image_1)])
-#endif
 
 Gfx *clear_framebuffer_black(Gfx *gdl) 
 {
@@ -230,7 +225,6 @@ Gfx *sub_GAME_7F01C1A4(Gfx *gdl) {
    return gdl;
 }
 
-#ifndef TARGET_N64
 /**
  * Paces both blood animations (death bleed-out and gunbarrel intro) at 30fps.
  *
@@ -247,11 +241,9 @@ Gfx *sub_GAME_7F01C1A4(Gfx *gdl) {
  */
 s32 portBloodFrameDue(u32 *stamp)
 {
-    extern s32 portPaceDue(u32 *stamp, u32 counts); /* frametiming.c */
 
     return portPaceDue(stamp, BLOOD_FRAME_COUNTS);
 }
-#endif
 
 s32 die_blood_image_routine(s32 arg0) {
    s8 sp37;
@@ -274,14 +266,11 @@ s32 die_blood_image_routine(s32 arg0) {
    sub_GAME_7F01CEEC(g_CurrentPlayer->bloodImgBufPtrArray[g_CurrentPlayer->bloodImgIdx], BLOOD_IMG_WIDTH, g_CurrentPlayer->bloodImgBufPtrArray[g_CurrentPlayer->bloodImgIdx]);
    sub_GAME_7F01CC94(g_CurrentPlayer->bloodImgBufPtrArray[g_CurrentPlayer->bloodImgIdx], BLOOD_IMG_WIDTH * BLOOD_IMG_HEIGHT, g_CurrentPlayer->bloodImgBufPtrArray[g_CurrentPlayer->bloodImgIdx]);
 
-#ifndef TARGET_N64
    { /* PORT: the frames are CPU-generated into two flip-flop buffers, and
       * fast3d's texture cache keys on the address. Evict the stale entry so
       * each new frame's texels upload instead of reusing frame 0. */
-      extern void gfx_texture_cache_delete(const u8 *orig_addr);
       gfx_texture_cache_delete(g_CurrentPlayer->bloodImgBufPtrArray[g_CurrentPlayer->bloodImgIdx]);
    }
-#endif
 
    return (g_CurrentPlayer->bloodImgNxt >= &die_blood_image_end);
 }

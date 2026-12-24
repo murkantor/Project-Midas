@@ -1,4 +1,5 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include "include/limits.h"
 #include <bondconstants.h>
 #include <bondtypes.h>
@@ -7,11 +8,9 @@
 #include <snd.h>
 #include "bondview.h"
 #include "frametiming.h" /* portTickHz: crosshair lag rate-correction */
-#ifndef TARGET_N64
 /* N64 vsync cadence at the firing tick, the same 3.0 as chraction.c's
  * GUARD_AIM_CADENCE (about the mean measured across the shipped demos) */
 #define PLAYER_LAUNCH_CADENCE 3.0f
-#endif
 #include "bondinv.h"
 #include "gun.h"
 #include "chrobjdata.h"
@@ -33,6 +32,12 @@
 #include "fr.h"
 #include "assets/obseg/text/LgunE.h"
 #include "textrelated.h"
+#include "cartconst.h" /* CART_K: item ids this cart's gunUpdateAndFire compares (cartconst.c) */
+#include "language.h" /* PORT: langGet returns a pointer - undeclared (implicit int) it lost its upper half on
+                       * 64-bit Windows: increment_num_deaths' second death message crashed in sprintf */
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "dyn.h"
+#include <string.h>
 #include "chrai.h"
 #include "model.h"
 #include "options.h"
@@ -42,6 +47,7 @@
 #include "bondinv.h"
 #include "stan.h"
 #include "gbi_extension.h"
+#include "port_game.h"
 
 
 #ifdef REFRESH_PAL
@@ -73,14 +79,26 @@ extern Vtx D_80035C98;
 extern coord3d D_80035CA8;
 extern coord3d D_80035CB4;
 extern u32 D_80035CC0;
-#ifndef TARGET_N64
 /* PORT: upstream split gun.c at a04b2214; the port arm below (the raw-word
  * ModelRenderData rebuild, adjacency family) reads gun.c's D_80035CC4 words
  * directly, which upstream's extern list does not carry because its own
  * code only ever reaches them through D_80035CC0's adjacency. */
 #include <stdio.h> /* stderr - port diagnostics */
+/* getenv - GE_FLASHDBG. Not <stdlib.h>: the hosted one fails its MB_LEN_MAX
+ * check against the repo limits.h on Linux; sqrtf is port_mathbuiltins.h */
 extern u32 D_80035CC4[];
-#endif
+
+/* Rare's ModelRenderData templates (D_80035CC0, D_80035D00, the watch
+ * controller's at D_80035D40, g_DefaultCasingModelRenderData) are all
+ * {basemtx NULL, zbufferenabled 1, flags 3, rest 0}. Set them by field: the
+ * structs hold pointers, so a word-by-word copy shifts every field on 64-bit
+ * (basemtx picked up the 1 and the gun drew from a bogus matrix). */
+static void portRenderDataDefault(ModelRenderData *rd)
+{
+    memset(rd, 0, sizeof(*rd));
+    rd->zbufferenabled = 1;
+    rd->flags = 3;
+}
 extern u32 D_80035D00;
 extern u32 D_80035D04[];
 extern coord3d D_80035EA4;
@@ -247,9 +265,7 @@ void gunFireTankShell(s32 handnum)
         spawnpos.x = hand->field_B58.x;
         spawnpos.y = hand->field_B58.y;
         spawnpos.z = hand->field_B58.z;
-#ifndef TARGET_N64
         gunWeaponFovLaunch(handnum, &spawnpos, &aimdir);   /* from the drawn launcher, toward the same aim */
-#endif
 
         if (1);
 
@@ -257,26 +273,16 @@ void gunFireTankShell(s32 handnum)
         unscaledvelocity.y = aimdir.y * D_80053DDC;
         unscaledvelocity.z = aimdir.z * D_80053DDC;
 
-#ifndef TARGET_N64
         { /* GE_TICKHZ: on N64 a thrown/launched projectile's speed scaled with the
            * firing tick's delta (about 3 fields), so pin that console cadence
            * live and use the recorded cadence in demo replay to keep demos in
            * sync. The player-motion term stays a per-field velocity; tank
            * shells are untouched. */
-            extern s32 is_ramrom_flag;
-            extern s32 g_ramromPlayBackFlag;
-            f32 cad = (is_ramrom_flag != 0 || g_ramromPlayBackFlag != 0)
-                        ? (f32) portTickCadence
-                        : PLAYER_LAUNCH_CADENCE;
+            f32 cad = portConsoleCadence(PLAYER_LAUNCH_CADENCE);
             velocity.x = unscaledvelocity.x * cad;
             velocity.y = unscaledvelocity.y * cad;
             velocity.z = unscaledvelocity.z * cad;
         }
-#else
-        velocity.x = unscaledvelocity.x * g_GlobalTimerDelta;
-        velocity.y = unscaledvelocity.y * g_GlobalTimerDelta;
-        velocity.z = unscaledvelocity.z * g_GlobalTimerDelta;
-#endif
 
         if (g_ClockTimer > 0)
         {
@@ -308,8 +314,7 @@ void gunFireTankShell(s32 handnum)
     }
 
     obj->timer = -1;
-    obj->runtime_bitflags &= ~RUNTIMEBITFLAG_OWNER;
-    obj->runtime_bitflags |= get_cur_playernum() << RUNTIMEBITSHIFT_OWNER;
+    RUNTIMEBITS_OWNER_SET(obj->runtime_bitflags, get_cur_playernum());
 
     gunInitProjectileFromPlayer(obj, &spawnpos, &shellmtx, &velocity, (s32 *) &identitymtx);
 
@@ -347,7 +352,6 @@ void gunFireTankShell(s32 handnum)
  */
 #endif
 
-#ifndef TARGET_N64
 /*
  * WEAPON FOV ([display] weapon_fov, murkantor/Project-Midas#10 and #45):
  * presentation only. The gun keeps its simulated pose, so the aim ray and the
@@ -363,12 +367,10 @@ void gunFireTankShell(s32 handnum)
  * same pixel as with the option off.
  */
 extern s32 portWeaponFov(void); /* video.c: [display] weapon_fov; weak 0 headless */
-extern float tanf(float);
-extern float atanf(float);
 
 /* The gun's pose-time origin and aim point per player and hand (gunUpdateAndFire) */
-static coord3d s_WfovOrigin[4][2];
-static coord3d s_WfovAim[4][2];
+static coord3d s_WfovOrigin[MAX_PLAYER_COUNT][2];
+static coord3d s_WfovAim[MAX_PLAYER_COUNT][2];
 
 /**
  * The gun's vertical FOV for a world FOV. Linear between the watch's zoomed-in
@@ -424,7 +426,7 @@ static f32 gunWeaponFovScale(void)
  */
 static void gunWeaponFovAimFix(s32 handnum, f32 t, Mtxf *out)
 {
-    s32 pn = get_cur_playernum() & 3;
+    s32 pn = get_cur_playernum() & MAX_PLAYER_MASK;
     coord3d *o = &s_WfovOrigin[pn][handnum];
     coord3d *a = &s_WfovAim[pn][handnum];
     Mtxf m;
@@ -522,16 +524,6 @@ static f32 gunWeaponFovPlaceWorld(s32 handnum, coord3d *pos)
  */
 static f32 gunWeaponFovClearFrac(coord3d *from, coord3d *to)
 {
-    extern StandTile *stanSavedColl_tile;
-    extern s32 stanSavedColl_pointI;
-    extern struct coord2d stanSavedColl_pntA;
-    extern struct coord2d stanSavedColl_pntB;
-    extern s32 D_800413BC;
-    extern PropRecord *g_portBlockProp;
-    extern s32 g_portBlockSrc;
-    extern s32 g_portBlockTick;
-    extern f32 g_portBlockTop, g_portBlockBot, g_portBlockLo, g_portBlockHi;
-    extern s32 g_portBlockGate;
     StandTile *savedtile = stanSavedColl_tile;
     s32 savedpt = stanSavedColl_pointI;
     struct coord2d savedpnta = stanSavedColl_pntA;
@@ -628,13 +620,11 @@ static f32 gunWeaponFovPlaceWorldClamped(s32 handnum, coord3d *pos)
  */
 s32 gunWeaponFovLaunch(s32 handnum, coord3d *spawnpos, coord3d *aimdir)
 {
-    extern s32 is_ramrom_flag;
-    extern s32 g_ramromPlayBackFlag;
     coord3d to;
     coord3d dir;
     f32 len;
 
-    if (gunWeaponFovScale() == 0.0f || is_ramrom_flag != 0 || g_ramromPlayBackFlag != 0)
+    if (gunWeaponFovScale() == 0.0f || portDemoCadenceActive(0))
     {
         return 0;
     }
@@ -658,7 +648,6 @@ s32 gunWeaponFovLaunch(s32 handnum, coord3d *spawnpos, coord3d *aimdir)
     *spawnpos = to;
     return 1;
 }
-#endif
 
 void gunUpdateAndFire(GUNHAND handnum)
 {
@@ -819,21 +808,18 @@ void gunUpdateAndFire(GUNHAND handnum)
     gunofs.y = hand->gunofs2_y + (itemstats->PosY + hand->sway_pos_y);
     gunofs.z = hand->gunofs2_z + (itemstats->PosZ + hand->sway_pos_z);
 
-    if (((item == ITEM_ROCKETLAUNCH) || (item == ITEM_TRIGGER)) || (item == ITEM_WATCHLASER))
+    if (((item == CART_K(CK_GUNF_OFS_ROCKET, ITEM_ROCKETLAUNCH)) || (item == CART_K(CK_GUNF_OFS_TRIGGER, ITEM_TRIGGER))) || (item == CART_K(CK_GUNF_OFS_WLASER, ITEM_WATCHLASER)))
     {
         gunofs.y += g_CurrentPlayer->ducking_height_offset / (-100.0f);
         gunofs.z += (3.0f * g_CurrentPlayer->ducking_height_offset) / (-100.0f);
 
-        if ((item == ITEM_ROCKETLAUNCH) && (((cur_player_get_screen_setting() == SCREEN_SIZE_WIDESCREEN) || (cur_player_get_screen_setting() == SCREEN_SIZE_CINEMA))
-#ifdef TARGET_N64
-            || (get_screen_ratio() == SCREEN_RATIO_16_9) /* PORT: Ratio is HUD Centering on PC - no anamorphic squeeze to compensate */
-#endif
+        if ((item == CART_K(CK_GUNF_OFS_ROCKET2, ITEM_ROCKETLAUNCH)) && (((cur_player_get_screen_setting() == SCREEN_SIZE_WIDESCREEN) || (cur_player_get_screen_setting() == SCREEN_SIZE_CINEMA))
             ))
         {
             gunofs.y -= 3.0f;
         }
     }
-    else if (item == ITEM_TASER)
+    else if (item == CART_K(CK_GUNF_OFS_TASER, ITEM_TASER))
     {
         gunofs.y += (2.5f * g_CurrentPlayer->ducking_height_offset) / (-100.0f);
         gunofs.z += (7.5f * g_CurrentPlayer->ducking_height_offset) / (-100.0f);
@@ -875,19 +861,19 @@ void gunUpdateAndFire(GUNHAND handnum)
     sub_GAME_7F05C614();
     matrix_4x4_set_identity(&rotmtx);
 
-    if ((item == ITEM_TRIGGER) || (item == ITEM_WATCHLASER))
+    if ((item == CART_K(CK_GUNF_ROT_TRIGGER, ITEM_TRIGGER)) || (item == CART_K(CK_GUNF_ROT_WLASER, ITEM_WATCHLASER)))
     {
             trigrot = D_80035C70;
             matrix_4x4_set_rotation_around_xyz(&trigrot, &tmpmtx);
             matrix_4x4_multiply_homogeneous_in_place(&tmpmtx, &rotmtx);
     }
-    else if (item == ITEM_TASER)
+    else if (item == CART_K(CK_GUNF_ROT_TASER, ITEM_TASER))
     {
         taserrot = D_80035C7C;
         matrix_4x4_set_rotation_around_xyz(&taserrot, &tmpmtx);
         matrix_4x4_multiply_homogeneous_in_place(&tmpmtx, &rotmtx);
     }
-    else if ((item == ITEM_FIST) && (g_CurrentPlayer->cur_item_weapon_getname == ITEM_SNIPERRIFLE))
+    else if ((item == CART_K(CK_GUNF_ROT_FIST, ITEM_FIST)) && (g_CurrentPlayer->cur_item_weapon_getname == CART_K(CK_GUNF_ROT_FISTWITH, ITEM_SNIPERRIFLE)))
     {
         fistrot = D_80035C88;
         matrix_4x4_set_rotation_around_xyz(&fistrot, &tmpmtx);
@@ -922,13 +908,11 @@ void gunUpdateAndFire(GUNHAND handnum)
     matrix_4x4_copy(&rotmtx, &gunmtx);
     matrix_4x4_set_position(&gunofs, &gunmtx);
     matrix_4x4_copy(&gunmtx, &hand->gunmtx_camspace);
-#ifndef TARGET_N64
     /* Weapon FOV: the origin and aim point this pose was built from */
-    s_WfovOrigin[get_cur_playernum() & 3][handnum] = gunofs;
-    s_WfovAim[get_cur_playernum() & 3][handnum].x = hand->field_A38;
-    s_WfovAim[get_cur_playernum() & 3][handnum].y = hand->field_A3C;
-    s_WfovAim[get_cur_playernum() & 3][handnum].z = hand->field_A40;
-#endif
+    s_WfovOrigin[get_cur_playernum() & MAX_PLAYER_MASK][handnum] = gunofs;
+    s_WfovAim[get_cur_playernum() & MAX_PLAYER_MASK][handnum].x = hand->field_A38;
+    s_WfovAim[get_cur_playernum() & MAX_PLAYER_MASK][handnum].y = hand->field_A3C;
+    s_WfovAim[get_cur_playernum() & MAX_PLAYER_MASK][handnum].z = hand->field_A40;
     matrix_4x4_copy(&hand->throw_item_pos_related, &hand->throw_item_pos_related_prev);
     matrix_4x4_multiply_homogeneous(currentPlayerGetViewToWorldMtxf(), &hand->gunmtx_camspace, &hand->throw_item_pos_related);
     hand->field_87F = 1;
@@ -942,6 +926,14 @@ void gunUpdateAndFire(GUNHAND handnum)
     if ((hand->weapon_ammo_in_magazine <= 0) && (bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_SINGLE_USE_RELOAD) != 0))
     {
         hand->field_87F = 0;
+    }
+
+    if (hand->field_87F != 0)
+    {   /* the header must still describe what the hand's buffer holds (gun.c) */
+        if (gunPortHandModelStale(handnum))
+        {
+            hand->field_87F = 0;
+        }
     }
 
     if (hand->field_87F != 0)
@@ -971,7 +963,7 @@ void gunUpdateAndFire(GUNHAND handnum)
                 osSyncPrintf("Increase GUNSAVESIZE to %d!!! ", mdlhdr->numRecords);
         }
 #endif
-        model = (Model *) (&hand->field_B68);
+        model = HAND_MODEL(hand);
 
         if (mdlhdr->Switches);
 
@@ -992,7 +984,7 @@ void gunUpdateAndFire(GUNHAND handnum)
             flashdata = (f32 *) mdlhdr->Switches[3]->Data;
         }
 
-        hand->mtxlist = rwmtx;
+        hand->handmodel.render_pos = (RenderPosView *) rwmtx; /* mtxlist is the Model's render_pos */
 
         if ((bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_MIRROR_DUAL) != 0) && (handnum == GUNLEFT))
         {
@@ -1001,30 +993,6 @@ void gunUpdateAndFire(GUNHAND handnum)
 
         matrix_scalar_multiply(IDO_POINT_ONE, gunmtx.m[0]);
         matrix_4x4_copy(&gunmtx, rwmtx);
-
-#ifndef TARGET_N64
-        { /* GE_DUMP_BOND: revolver-anim gate probe, logging whether the
-           * skeleton identity, switch nodes or state/counter stops the fire anim. */
-            extern char *getenv(const char *);
-            static int probing = -1;
-            static u32 lastlog;
-            if (probing < 0) probing = getenv("GE_DUMP_BOND") != NULL;
-            if (probing && (item == ITEM_RUGER || item == ITEM_GRENADELAUNCH || item == ITEM_GOLDENGUN)) {
-                extern u32 portRoomAuditGetFrame(void);
-                u32 fr = portRoomAuditGetFrame();
-                if (fr - lastlog >= 30u) {
-                    lastlog = fr;
-                    fprintf(stderr,
-                            "gunprobe: item=%d skel=%p want=%p sw4=%p sw5=%p state=%d f890=%d recoilback=%f\n",
-                            item, (void *) mdlhdr->Skeleton, (void *) &skeleton_gun_revolver,
-                            (void *) mdlhdr->Switches[4], (void *) mdlhdr->Switches[5],
-                            hand->weapon_action_state, hand->field_890,
-                            get_ptr_item_statistics(item)->RecoilBack);
-                    fflush(stderr);
-                }
-            }
-        }
-#endif
 
         if (mdlhdr->Skeleton == (&skeleton_gun_revolver))
         {
@@ -1035,7 +1003,7 @@ void gunUpdateAndFire(GUNHAND handnum)
                 rndf = 0.0f;
                 cylinderdata = (f32 *) ((ModelNode *) swdata)->Data;
 
-                if (item == ITEM_RUGER)
+                if ((item == CART_K(CK_GUNF_CYL_RUGER, ITEM_RUGER)) == CART_K(CK_GUNF_CYL_RUGER_EQ, 1))
                 {
                     if (hand->weapon_action_state == 1)
                     {
@@ -1137,6 +1105,31 @@ void gunUpdateAndFire(GUNHAND handnum)
             matrix_column_3_scalar_multiply(flashext, flashmtx.m[0]);
             matrix_4x4_multiply_in_place(&gunmtx, &flashmtx);
             matrix_4x4_copy(&flashmtx, &rwmtx[1]);
+            {
+                /* GE_FLASHDBG=1: one line per first-person muzzle flash - the
+                 * inputs (ext from the served WeaponStats, the Switches[3]
+                 * GROUP origin from the served model) and the resulting
+                 * matrix, to compare a mod against stock (muzzle-flash RCA) */
+                static int flashdbg = -1;
+                portEnvSet("GE_FLASHDBG", &flashdbg);
+                if (flashdbg && hand->weapon_firing_status != 0)
+                {
+                    static int shots1p = 0;
+                    if (shots1p < 4)
+                    {
+                        shots1p++;
+                        ge_shot_force = 1;
+                    }
+                    fprintf(stderr, "ge: flash1p hand=%d item=%d ext=%.3f scale=%.3f sw3=(%.2f %.2f %.2f) pos=(%.1f %.1f %.1f) axes=(%.2f %.2f %.2f) gunpos=(%.1f %.1f %.1f)\n",
+                            handnum, item, (f64) flashext, (f64) flashscale,
+                            (f64) flashdata[0], (f64) flashdata[1], (f64) flashdata[2],
+                            (f64) flashmtx.m[3][0], (f64) flashmtx.m[3][1], (f64) flashmtx.m[3][2],
+                            (f64) sqrtf(flashmtx.m[0][0] * flashmtx.m[0][0] + flashmtx.m[0][1] * flashmtx.m[0][1] + flashmtx.m[0][2] * flashmtx.m[0][2]),
+                            (f64) sqrtf(flashmtx.m[1][0] * flashmtx.m[1][0] + flashmtx.m[1][1] * flashmtx.m[1][1] + flashmtx.m[1][2] * flashmtx.m[1][2]),
+                            (f64) sqrtf(flashmtx.m[2][0] * flashmtx.m[2][0] + flashmtx.m[2][1] * flashmtx.m[2][1] + flashmtx.m[2][2] * flashmtx.m[2][2]),
+                            (f64) gunmtx.m[3][0], (f64) gunmtx.m[3][1], (f64) gunmtx.m[3][2]);
+                }
+            }
 
             hand->field_B58.x = flashmtx.m[3][0];
             hand->field_B58.y = flashmtx.m[3][1];
@@ -1180,11 +1173,6 @@ void gunUpdateAndFire(GUNHAND handnum)
                         flashpos.x = (((((f32 *) nodepos)[0] * flashmtx.m[0][0]) + (((f32 *) nodepos)[1] * flashmtx.m[1][0])) + (((f32 *) nodepos)[2] * flashmtx.m[2][0])) + flashmtx.m[3][0];
                         flashpos.y = (((((f32 *) nodepos)[0] * flashmtx.m[0][1]) + (((f32 *) nodepos)[1] * flashmtx.m[1][1])) + (((f32 *) nodepos)[2] * flashmtx.m[2][1])) + flashmtx.m[3][1];
                         flashpos.z = (((((f32 *) nodepos)[0] * flashmtx.m[0][2]) + (((f32 *) nodepos)[1] * flashmtx.m[1][2])) + (((f32 *) nodepos)[2] * flashmtx.m[2][2])) + flashmtx.m[3][2];
-#ifdef TARGET_N64
-                        ((f32 *) stackpad2)[-8] = IDO_POINT_ONE * flashscale;
-                        matrix_4x4_align(&flash2mtx, (randomGetNext() * (1.0f / M_U32_MAX_VALUE_F)) * M_TAU_F, -flashpos.x, -flashpos.y, -flashpos.z);
-                        matrix_scalar_multiply(((f32 *) stackpad2)[-8], flash2mtx.m[0]);
-#else
                         /* PORT: the original [-8] negative stack index is an IDO
                          * frame-layout hack that corrupts the stack on GCC; a
                          * plain local holds the same value. */
@@ -1193,7 +1181,6 @@ void gunUpdateAndFire(GUNHAND handnum)
                             matrix_4x4_align(&flash2mtx, (randomGetNext() * (1.0f / M_U32_MAX_VALUE_F)) * M_TAU_F, -flashpos.x, -flashpos.y, -flashpos.z);
                             matrix_scalar_multiply(kf7flashscale, flash2mtx.m[0]);
                         }
-#endif
                         matrix_4x4_set_rotation_axis_angle(&aimmtx, 0, gunofs.x - hand->field_A38, gunofs.y - hand->field_A3C, gunofs.z - hand->field_A40);
                         matrix_4x4_multiply_in_place(&aimmtx, &flash2mtx);
                         matrix_row_3_scalar_multiply(flashext, flash2mtx.m[0]);
@@ -1289,29 +1276,13 @@ void gunUpdateAndFire(GUNHAND handnum)
 
         if (hand->weapon_firing_status != 0)
         {
-            switch (item)
+            switch (portCartGunFireCase(item))  /* this cart's jump table (cartconst.c); 1 = beam, 2 = laser */
             {
-            case ITEM_WPPK:
-            case ITEM_WPPKSIL:
-            case ITEM_TT33:
-            case ITEM_SKORPION:
-            case ITEM_AK47:
-            case ITEM_UZI:
-            case ITEM_MP5K:
-            case ITEM_MP5KSIL:
-            case ITEM_SPECTRE:
-            case ITEM_M16:
-            case ITEM_FNP90:
-            case ITEM_SNIPERRIFLE:
-            case ITEM_RUGER:
-            case ITEM_GOLDENGUN:
-            case ITEM_SILVERWPPK:
-            case ITEM_GOLDWPPK:
+            case 1: /* stock: ITEM_WPPK..ITEM_FNP90, ITEM_SNIPERRIFLE..ITEM_GOLDWPPK */
                 gunCreateBeamForHand(handnum);
                 hand->field_8A0 = hand->field_8A0 + 1;
                 break;
-            case ITEM_LASER:
-            case ITEM_WATCHLASER:
+            case 2: /* stock: ITEM_LASER, ITEM_WATCHLASER */
 #if defined(VERSION_JP) || defined(VERSION_EU)
                 hand->field_8A0 = hand->field_8A0 + 1;
 #endif
@@ -1321,16 +1292,13 @@ void gunUpdateAndFire(GUNHAND handnum)
         }
     }
 
-    if (item == ITEM_ROCKETLAUNCH)
+    if (item == CART_K(CK_GUNF_ATT_ROCKET, ITEM_ROCKETLAUNCH))
     {
         gunUpdateAttachedRocket(handnum);
     }
 
-#ifndef TARGET_N64
     { /* GE_FIREDBG=1: 1Hz shots-per-second per hand (item id named), for
        * A/B-ing fire cadence across tickhz values. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
         static s32 firedbg = -1;
         static s32 shots[2];
         static s32 lastwindow[2];
@@ -1357,49 +1325,49 @@ void gunUpdateAndFire(GUNHAND handnum)
             }
         }
     }
-#endif
 
     if (hand->weapon_firing_status != 0)
     {
         sub_GAME_7F068508(handnum, bondviewGetPlayerStanHeight(g_CurrentPlayer));
 
-        if (item == ITEM_GRENADELAUNCH)
+
+        if (item == CART_K(CK_GUNF_FIRE_GL, ITEM_GRENADELAUNCH))
         {
             gunSpawnGLGrenade(handnum);
             return;
         }
 
-        if (item == ITEM_GRENADE)
+        if (item == CART_K(CK_GUNF_FIRE_GRENADE, ITEM_GRENADE))
         {
             generate_player_thrown_grenade(handnum);
             return;
         }
 
-        if (item == ITEM_ROCKETLAUNCH)
+        if (item == CART_K(CK_GUNF_FIRE_ROCKET, ITEM_ROCKETLAUNCH))
         {
             gunFireTankShell(handnum);
             return;
         }
 
-        if (item == ITEM_THROWKNIFE)
+        if (item == CART_K(CK_GUNF_FIRE_TKNIFE, ITEM_THROWKNIFE))
         {
             generate_player_thrown_knife(handnum);
             return;
         }
 
-        if ((((((((item == ITEM_REMOTEMINE) || (item == ITEM_PROXIMITYMINE)) || (item == ITEM_TIMEDMINE)) || (item == ITEM_BOMBCASE)) || (item == ITEM_BUG)) || (item == ITEM_MICROCAMERA)) || (item == ITEM_GOLDENEYEKEY)) || (item == ITEM_PLASTIQUE))
+        if ((((((((item == CART_K(CK_GUNF_THROW_REMOTE, ITEM_REMOTEMINE)) || (item == CART_K(CK_GUNF_THROW_PROX, ITEM_PROXIMITYMINE))) || (item == CART_K(CK_GUNF_THROW_TIMED, ITEM_TIMEDMINE))) || (item == CART_K(CK_GUNF_THROW_BOMBCASE, ITEM_BOMBCASE))) || (item == CART_K(CK_GUNF_THROW_BUG, ITEM_BUG))) || (item == CART_K(CK_GUNF_THROW_MICROCAM, ITEM_MICROCAMERA))) || (item == CART_K(CK_GUNF_THROW_GEKEY, ITEM_GOLDENEYEKEY))) || (item == CART_K(CK_GUNF_THROW_PLASTIQUE, ITEM_PLASTIQUE)))
         {
             generate_player_thrown_object(handnum);
             return;
         }
 
-        if (item == ITEM_FLAREPISTOL)
+        if (item == CART_K(CK_GUNF_FIRE_FLARE, ITEM_FLAREPISTOL))
         {
             gunSpawnGLGrenade(handnum);
             return;
         }
 
-        if (item == ITEM_PITONGUN)
+        if (item == CART_K(CK_GUNF_FIRE_PITON, ITEM_PITONGUN))
         {
             gunSpawnGLGrenade(handnum);
         }
@@ -1935,33 +1903,32 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
      * and re-aims it at the same pixel; the pose and aim ray stay the
      * world's, and the tracer (drawn here in the world) starts at the drawn
      * muzzle (gunCreateBeamForHand). */
-#ifndef TARGET_N64
     s32 wfov;
-#endif
  
-#ifdef TARGET_N64
-    renderdata = *(ModelRenderData *)&D_80035CC0;
-#else
     /* The 64-byte template is split across two adjacent globals: word 0 is
      * D_80035CC0 (basemtx NULL), words 1..15 are D_80035CC4[]
      * (zbufferenabled=1, flags=3, rest zero). */
-    {
-        u32 *w = (u32 *) &renderdata;
-        s32 wi;
-
-        w[0] = D_80035CC0;
-        for (wi = 0; wi < 15; wi++)
-        {
-            w[1 + wi] = D_80035CC4[wi];
-        }
-    }
-#endif
+    portRenderDataDefault(&renderdata);
  
     for (handnum = 0; handnum != 2; handnum++) 
 
     {
         struct hand *handptr = &g_CurrentPlayer->hands[handnum];
         s32 item = get_item_in_hand_or_watch_menu(handnum);
+
+        /* A fired rocket belongs to the projectile system: the draw below shows
+         * it in the tube once more, then lets go of it. A pass that does not
+         * draw it (hand hidden - a netplay replica fired before its new gun's
+         * model was in the hand buffer - or another item) must let go too: the
+         * rocket explodes and is freed (objTick REMOVE) while hand->rocket
+         * still points at it, and the next drawn pass subdraws a freed model
+         * (model->obj NULL), or the next unequip (sub_GAME_7F05FB00) frees it
+         * again. Vanilla always fires and draws in the same pass. */
+        if (handptr->firedrocket != 0 && handptr->rocket != NULL
+            && (handptr->field_87F == 0 || item != ITEM_ROCKETLAUNCH))
+        {
+            handptr->rocket = NULL;
+        }
 
         if (handptr->field_87F == 0)
         {
@@ -1973,9 +1940,7 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
             gdl = sub_GAME_7F061E18(gdl, &handptr->weapon_beam, 0);
         }
 
-#ifndef TARGET_N64
         wfov = gunWeaponFovBegin(&gdl, handnum); /* after the tracer, which is drawn in the world */
-#endif
 
         if (item == ITEM_GOLDENGUN || item == ITEM_RUGER || item == ITEM_KNIFE || item == ITEM_THROWKNIFE || item == ITEM_SILVERWPPK || item == ITEM_GOLDWPPK)
         {
@@ -1985,11 +1950,11 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
 
         gSPPerspNormalize(gdl++, matrix_4x4_calc_depth_scale(0.0f, 300.0f));
 
-        if ((*(Model *)&handptr->field_B68).obj->numSwitches >= 0x11 && (*(Model *)&handptr->field_B68).obj->Switches[16] != NULL)
+        if (HAND_MODEL(handptr)->obj->numSwitches >= 0x11 && HAND_MODEL(handptr)->obj->Switches[16] != NULL)
         {
             union ModelRwData *rwdata;
-            model = (Model *)&handptr->field_B68;
-            rwdata = modelGetNodeRwData(model, (*(Model *)&handptr->field_B68).obj->Switches[17]);
+            model = HAND_MODEL(handptr);
+            rwdata = modelGetNodeRwData(model, HAND_MODEL(handptr)->obj->Switches[17]);
 
             if (rwdata != NULL)
             {
@@ -1999,11 +1964,11 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
             if (item == ITEM_ROCKETLAUNCH)
             {
                 save_img_index_to_obj_ani_slot(&g_UnknownAnimController, crosshairimage);
-                gdl = process_monitor_animation_microcode(model, (*(Model *)&handptr->field_B68).obj->Switches[16], &g_UnknownAnimController, gdl, 0, 4);
+                gdl = process_monitor_animation_microcode(model, HAND_MODEL(handptr)->obj->Switches[16], &g_UnknownAnimController, gdl, 0, 4);
             }
             else
             {
-                gdl = process_monitor_animation_microcode(model, (*(Model *)&handptr->field_B68).obj->Switches[16], &g_TaserAnimController, gdl, 0, 1);
+                gdl = process_monitor_animation_microcode(model, HAND_MODEL(handptr)->obj->Switches[16], &g_TaserAnimController, gdl, 0, 1);
             }
         }
 
@@ -2044,7 +2009,23 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
             }
         }
 
-        subdraw(&renderdata, (Model *)&handptr->field_B68);
+        {
+            {   /* PORT prototype: Capture the Flag - the flag in the knife hand, the knife's own pieces left out (game_modes.c) */
+                extern s32 portModeCtfHandFlag(ModelRenderData *rd, Mtxf *gun);
+                extern s32 portModeCtfKnifeGone(void);
+                extern s32 g_PortGunBodyHide;
+
+                g_PortGunBodyHide = (item == ITEM_KNIFE && handnum == GUNRIGHT
+                                     && (portModeCtfHandFlag(&renderdata, (Mtxf *) HAND_MODEL(handptr)->render_pos)
+                                         || portModeCtfKnifeGone()));
+            }
+            {
+                extern s32 g_PortGunBodyHide;
+
+                subdraw(&renderdata, HAND_MODEL(handptr));
+                g_PortGunBodyHide = 0;
+            }
+        }
         gdl = renderdata.gdl;
 
         if (bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_MIRROR_DUAL) != 0)
@@ -2052,16 +2033,14 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
             gSPClearGeometryMode(gdl++, G_CULL_BOTH);
         }
 
-        bondviewTransformManyPosToViewMatrix((*(Model *)&handptr->field_B68).render_pos, (*(Model *)&handptr->field_B68).obj->numMatrices);
+        bondviewTransformManyPosToViewMatrix(HAND_MODEL(handptr)->render_pos, HAND_MODEL(handptr)->obj->numMatrices);
         matrix_4x4_7F058C88();
 
         gSPPerspNormalize(gdl++, viGetPerspNorm());
-#ifndef TARGET_N64
         if (wfov)
         {
             gSPMatrix(gdl++, osVirtualToPhysical(currentPlayerGetProjectionMatrix()), G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
         }
-#endif
  
         if (item == ITEM_WATCHLASER)
         {
@@ -2075,15 +2054,11 @@ void gunRenderFirstPersonGunModels(Gfx **gdlptr)
 
 Gfx *set_enviro_fog_for_items_in_solo_watch_menu(Gfx *gdl, ITEM_IDS itemid, Mtxf *mtx, s32 arg3, s32 arg4)
 {
-#ifdef TARGET_N64
-    ModelRenderData renderdata = *((ModelRenderData *) (&D_80035D00));
-#else
     /* The 64-byte template spans two adjacent globals, D_80035D00 (word 0,
      * basemtx NULL) + D_80035D04[] (zbufferenabled=1, flags=3, rest zero), so
      * build it explicitly; a straight struct-cast copy read garbage and the
      * watch menu's 3D weapon never drew. */
     ModelRenderData renderdata;
-#endif
     ModelHeader model;
     u8 spb8[0x80];
     s32 padb4;
@@ -2099,40 +2074,11 @@ Gfx *set_enviro_fog_for_items_in_solo_watch_menu(Gfx *gdl, ITEM_IDS itemid, Mtxf
         itemid = ITEM_WATCHMAGNETATTRACT;
     }
 
-#ifndef TARGET_N64
     memset(&model, 0, sizeof(model)); /* full Model on PC - clear the anim state the truncated N64 local never had */
 
-    {
-        u32 *w = (u32 *) &renderdata;
-        s32 wi;
-
-        w[0] = D_80035D00;
-        for (wi = 0; wi < 15; wi++)
-        {
-            w[1 + wi] = D_80035D04[wi];
-        }
-    }
-#endif
+    portRenderDataDefault(&renderdata);
 
     sub_GAME_7F05DA8C(GUNRIGHT, itemid);
-
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): logs which gate drops the watch-menu 3D
-       * item model draw. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
-        static int dump = -1;
-        static u32 calls;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && (calls++ % 31) == 0)
-        {
-            printf("watch3d: item=%d handfree=%d itemtype=%d hdrline=%d hideflag=%d\n",
-                   itemid, Gun_hand_without_item(GUNRIGHT), get_itemtype_in_hand(GUNRIGHT),
-                   get_ptr_weapon_model_header_line(itemid) != NULL,
-                   bondwalkItemCheckBitflags(itemid, WEAPONSTATBITFLAG_HIDE_FIRST_PERSON_MENU) != 0);
-        }
-    }
-#endif
 
     if ((!Gun_hand_without_item(GUNRIGHT)) || (!get_itemtype_in_hand(GUNRIGHT)))
     {
@@ -2218,9 +2164,11 @@ Gfx *set_enviro_fog_for_items_in_solo_watch_menu(Gfx *gdl, ITEM_IDS itemid, Mtxf
     {
         for (j = 0; j != 20; j += 4)
         {
-            if ((*((ModelNode **) ((((u8 *) bodymodel->Switches) + j) + 0x48))) != NULL)
+            /* Switches[18 + j/4] and [23 + j/4]: index, not byte offset, so
+             * the table's entry width is the host pointer width */
+            if (bodymodel->Switches[18 + j / 4] != NULL)
             {
-                rwdata = modelGetNodeRwData((Model *) &model, *((ModelNode **) ((((u8 *) bodymodel->Switches) + j) + 0x48)));
+                rwdata = modelGetNodeRwData((Model *) &model, bodymodel->Switches[18 + j / 4]);
 
                 if (rwdata != NULL)
                 {
@@ -2228,9 +2176,9 @@ Gfx *set_enviro_fog_for_items_in_solo_watch_menu(Gfx *gdl, ITEM_IDS itemid, Mtxf
                 }
             }
 
-            if ((*((ModelNode **) ((((u8 *) bodymodel->Switches) + j) + 0x5c))) != NULL)
+            if (bodymodel->Switches[23 + j / 4] != NULL)
             {
-                rwdata = modelGetNodeRwData((Model *) &model, *((ModelNode **) ((((u8 *) bodymodel->Switches) + j) + 0x5c)));
+                rwdata = modelGetNodeRwData((Model *) &model, bodymodel->Switches[23 + j / 4]);
 
                 if (rwdata != NULL)
                 {
@@ -2277,23 +2225,6 @@ Gfx *set_enviro_fog_for_items_in_solo_watch_menu(Gfx *gdl, ITEM_IDS itemid, Mtxf
 
     renderdata.zbufferenabled = FALSE;
     subdraw(&renderdata, (Model *) &model);
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): how many Gfx words the watch item model
-       * emitted; 0 = the node walk bailed, >0 = emitted but invisible. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
-        static int dump = -1;
-        static u32 calls;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && (calls++ % 31) == 0)
-        {
-            printf("watch3d2: item=%d emitted=%d numMtx=%d root=%08x obj=%08x rootop=%04x\n",
-                   itemid, (s32) (renderdata.gdl - gdl), bodymodel->numMatrices,
-                   (u32) bodymodel->RootNode, (u32) ((Model *) &model)->obj,
-                   (bodymodel->RootNode != NULL) ? (u16) bodymodel->RootNode->Opcode : 0xDEAD);
-        }
-    }
-#endif
     gdl = renderdata.gdl;
     matrix_4x4_7F058C64();
     j = 0;
@@ -2397,7 +2328,7 @@ Gfx* watchRenderController(Gfx* gdl, Mtxf* basemtx, s32 envcolour, bool animateb
     struct coord3d coord_node12_pos;
     struct coord3d coord_node12_base;
 
-    renderdata = *(ModelRenderData *)((u8 *)D_80035D04 + 0x3c);
+    portRenderDataDefault(&renderdata);
 
     sub_GAME_7F05DA8C(GUNRIGHT, 0x55);
 
@@ -2412,9 +2343,7 @@ Gfx* watchRenderController(Gfx* gdl, Mtxf* basemtx, s32 envcolour, bool animateb
 
     if (objheader);
 
-#ifndef TARGET_N64
     memset(&modelstack, 0, sizeof(modelstack)); /* full Model on PC - see the ModelHeader typedef note */
-#endif
 
     modelInit(&modelstack, objheader, rwdata);
     modelstack.render_pos = (RenderPosView*) matrices;
@@ -3062,7 +2991,6 @@ void sub_GAME_7F0649D8(enum GUNHAND hand)
 /**
  * Address: 7F064B28
  */
-#ifndef TARGET_N64
 /* Hand pose sub-field smoothing.
  *
  * Every first-person hand pose (switch, reload and watch lower/raise, and the
@@ -3091,7 +3019,7 @@ struct PortHandPose {
     s32 stamp;      /* g_GlobalTickCount when `cur` was taken */
 };
 
-static struct PortHandPose s_portHandPose[4][2];
+static struct PortHandPose s_portHandPose[MAX_PLAYER_COUNT][2];
 
 static struct PortHandPose *portHandPoseSlot(s32 hand)
 {
@@ -3117,8 +3045,6 @@ static void portHandPoseShift(struct PortHandPose *s)
  * this field's state-machine pose. */
 static void portHandPosePresent(struct hand *handptr, struct PortHandPose *s)
 {
-    extern char *getenv(const char *);
-    extern int printf(const char *, ...);
     static s32 dbg = -1;
     f32 t;
     s32 i;
@@ -3164,7 +3090,6 @@ static void portHandPosePresent(struct hand *handptr, struct PortHandPose *s)
         }
     }
 }
-#endif
 
 void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 {
@@ -3333,7 +3258,6 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 
     handptr = &g_CurrentPlayer->hands[hand];
 
-#ifndef TARGET_N64
     /* On a sub-field tick, clear the firing event so it is not consumed twice
      * (double ammo, trails, shells), but keep field_87D so the muzzle flash
      * doesn't strobe. Return before the trigger-edge tracker below, or the
@@ -3351,11 +3275,19 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 
         return;
     }
-#endif
 
     var_s1 = get_item_in_hand_or_watch_menu(hand);
     sp1C4 = get_ammo_type_for_weapon(var_s1);
 
+    {   /* GE_CUTSCENEFIRE=1 (dev, bondview2.c): the gun's state on a frozen camera */
+        if (portCutsceneFireHarness() && g_CurrentPlayer->cameramode == CAMERAMODE_INTRO)
+        {
+            printf("ge: cutscenefire: hand %d trig %d item %d state %d mag %d 88c %d clock %d live %d nohand %d cam %d\n",
+                   (int) hand, (int) triggerOn, (int) var_s1, (int) handptr->weapon_action_state,
+                   (int) handptr->weapon_ammo_in_magazine, (int) handptr->field_88C, (int) g_ClockTimer,
+                   (int) portCutsceneActionsLive(), (int) Gun_hand_without_item(hand), (int) g_CameraMode);
+        }
+    }
     handptr->field_884 = handptr->weapon_hold_time;
     handptr->weapon_hold_time = triggerOn;
 
@@ -3372,12 +3304,10 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
         handptr->field_890 += g_ClockTimer;
         handptr->field_88C += 1;
 
-#ifndef TARGET_N64
         if (portSmoothOn())
         {
             portHandPoseShift(portHandPoseSlot(hand));
         }
-#endif
     }
 
     handptr->field_92C = 0;
@@ -3438,7 +3368,24 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                 }
                 else
                 {
-                    if (g_CurrentPlayer->trigger_released != 0)
+                    if (
+#ifndef TARGET_N64
+                        /* PORT [input] mine_switch_on_trigger (joy_port.c
+                         * portMineSwitchOnTrigger): the last remote mine thrown,
+                         * the hand keeps the empty mine slot - A+B still
+                         * detonates - until the trigger, let go after the throw,
+                         * is pressed again; then the detonator as vanilla.
+                         * "Let go since the throw" is the hand's field_888 (set by
+                         * any tick with the trigger up, cleared by a trigger press
+                         * that fires), NOT trigger_released: a raise clears that one,
+                         * so switching away from the empty mines and back took two
+                         * presses (Murk 2026-12-18) - one to set it, one to switch. */
+                        ((var_s1 == ITEM_REMOTEMINE) && portMineSwitchOnTrigger())
+                            ? ((handptr->weapon_hold_time != 0) && (handptr->field_888 != 0))
+                            :
+#endif
+                        (g_CurrentPlayer->trigger_released != 0)
+                       )
                     {
                         temp_v0_3 = get_item_in_hand_or_watch_menu(1 - hand);
 
@@ -3472,7 +3419,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 
     if (handptr->weapon_action_state == GUN_ANIM_STATE_TRIGGER_PRESS)
     {
-        switch (var_s1)
+        switch (CART_ITEMSW(CKSW_GUN_PRESS, var_s1))
         {
         case ITEM_RUGER:
         case ITEM_GRENADELAUNCH:
@@ -3634,7 +3581,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     {
         if ((get_ammo_type_for_weapon(var_s1) == 0) || (handptr->weapon_ammo_in_magazine > 0))
         {
-            switch (var_s1)
+            switch (CART_ITEMSW(CKSW_GUN_FIRE, var_s1))
             {
             case ITEM_CAMERA:
             case ITEM_WATCHMAGNETATTRACT:
@@ -3669,7 +3616,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             case ITEM_PITONGUN:
                 if (handptr->field_88C == 0)
                 {
-                    if ((getPlayerCount() == 1) || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0)))
+                    if ((portSoloRegime()) || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0)))
                     {
                         handptr->field_87D = 1;
                     }
@@ -3701,7 +3648,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                 {
                     if (((s32) handptr->field_88C % bondwalkItemGetAutomaticFiringRate(var_s1)) == 0)
                     {
-                        if ((getPlayerCount() == 1) || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0)))
+                        if ((portSoloRegime()) || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0)))
                         {
                             handptr->field_87D = 1;
                         }
@@ -3758,12 +3705,18 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             {
                 if (var_s1 != ITEM_CAMERA)
                 {
-#ifndef TARGET_N64
-                    extern s32 portSecondRumbleIndex(s32 pn);
-#endif
-                    joyRumblePakStart(get_cur_playernum(), 0.1f);
 
-#ifndef TARGET_N64
+                    /* PAD EXTRAS: the player's own pad only, beside the pak's pulse.
+                     * Online pad N is not seat N: only this machine's seat, on its
+                     * player 1 pad (options.c portPlayerSettingsSlot; -1 = remote) */
+                    const s32 rslot = portPlayerSettingsSlot(get_cur_playernum());
+
+                    if (rslot >= 0)
+                    {
+                        portInputWeaponFired(rslot, portWeaponFeel(var_s1));
+                        joyRumblePakStart(rslot, 0.1f);
+                    }
+
                     /* Same pad pick as the damage rumble (bondview2.c
                      * portSecondRumbleIndex): none for a twin stick or for 3-4
                      * players in 2.x, which would write past the four-entry
@@ -3772,14 +3725,22 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                     {
                         joyRumblePakStart(portSecondRumbleIndex(get_cur_playernum()), 0.1f);
                     }
-#else
-                    if (cur_player_get_control_type() >= 4)
-                    {
-                        joyRumblePakStart(get_cur_playernum() + getPlayerCount(), 0.1f);
-                    }
-#endif
                 }
 
+                /* GE_FIREDBG=1: one line per round leaving the gun, stamped
+                 * with the FIELD clock - the spacing between two lines is the
+                 * shot period the player feels, in fields, and is what
+                 * docs/port/fire-rate-cadence.md is measured with. */
+                {
+                    static s32 firedbg = -1;
+                    portEnvSet("GE_FIREDBG", &firedbg);
+                    if (firedbg)
+                    {
+                        printf("ge: shot gt=%d hand=%d item=%d held=%d auto=%d\n",
+                               g_GlobalTimer, hand, var_s1, (s32) handptr->weapon_hold_time,
+                               (s32) bondwalkItemGetAutomaticFiringRate(var_s1));
+                    }
+                }
                 handptr->weapon_ammo_in_magazine -= 1;
                 handptr->volley += 1;
             }
@@ -3790,7 +3751,6 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 
                 if (bondwalkItemGetSoundTriggerRate(var_s1) > 0)
                 {
-#ifndef TARGET_N64
                     /* Fire-sound spacing is rounded to what the N64's 2-field ticks
                      * produce (arming A4C with (rate & ~1) + 1), so full-auto
                      * sounds don't play 20% denser and cut each other off at 60
@@ -3800,17 +3760,9 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                     if (gunsndrate < 0) { extern char *getenv(const char *); extern int atoi(const char *); const char *e = getenv("GE_GUNSNDRATE"); gunsndrate = (e && *e) ? atoi(e) : 30; }
                     if ((g_CurrentPlayer->hands[1 - hand].field_A50 != g_GlobalTimer)
                         && (handptr->field_A4C < g_GlobalTimer))
-#else
-                    if ((g_CurrentPlayer->hands[1 - hand].field_A50 != g_GlobalTimer)
-                        && (handptr->field_A4C < g_GlobalTimer))
-#endif
                     {
-#ifndef TARGET_N64
                         handptr->field_A4C = ((gunsndrate == 60) ? (s32) bondwalkItemGetSoundTriggerRate(var_s1)
                                                                 : (((s32) bondwalkItemGetSoundTriggerRate(var_s1) & ~1) + 1)) + g_GlobalTimer;
-#else
-                        handptr->field_A4C = bondwalkItemGetSoundTriggerRate(var_s1) + g_GlobalTimer;
-#endif
                         sp1B4 = 1;
                     }
                 }
@@ -3819,19 +3771,42 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                     sp1B4 = 1;
                 }
 
-                if ((getPlayerCount() == 1) || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0)))
+                if ((portSoloRegime()) || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0)))
                 {
                     if (sp1B4 != 0)
                     {
-#ifndef TARGET_N64
+                        { /* A fire-sound handle is the sound system's (sndPlaySfx stores the
+                           * state through its address, sndDisposeSound NULLs it): one whose
+                           * state no longer points back at it is stale (a struct player
+                           * rewind restored it, net.c netPredictReplay) - using it kills
+                           * another sound or blocks the slot for good. Drop it. */
+                            ALSoundState **slot[2];
+                            s32 k;
+                            static s32 stalelog;
+                            const OSIntMask mask = osSetIntMask(OS_IM_NONE);
+                            slot[0] = &handptr->audioHandle;
+                            slot[1] = (ALSoundState **) &handptr->field_A48;
+                            for (k = 0; k < 2; k++)
+                            {
+                                if (*slot[k] != NULL && (*slot[k])->state != (ALSoundState *) slot[k])
+                                {
+                                    if (stalelog < 20)
+                                    {
+                                        stalelog++;
+                                        fprintf(stderr, "ge: gun: STALE fire-sound handle p%d hand %d slot %d (%p) - dropped\n",
+                                                get_cur_playernum(), hand, k, (void *) *slot[k]);
+                                    }
+                                    *slot[k] = NULL;
+                                }
+                            }
+                            osSetIntMask(mask);
+                        }
                         /* GE_SNDDBG=1: trace the fire-sound decision. */
                         {
                             static s32 snddbg = -1;
-                            if (snddbg < 0) { extern char *getenv(const char *); snddbg = getenv("GE_SNDDBG") != NULL; }
+                            portEnvSet("GE_SNDDBG", &snddbg);
                             if (snddbg)
                             {
-                                extern int printf(const char *, ...);
-                                extern s32 g_PortTickSerial;
                                 printf("ge: firesnd ser=%d gt=%d hand=%d item=%d rate=%d h0=%p/%d h1=%p/%d -> %s\n",
                                        g_PortTickSerial, g_GlobalTimer, hand, var_s1, bondwalkItemGetSoundTriggerRate(var_s1),
                                        (void *) handptr->audioHandle, handptr->audioHandle ? sndGetPlayingState(handptr->audioHandle) : -1,
@@ -3845,10 +3820,9 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                          * tick-rate bug. */
                         {
                             static s32 overlap = -1;
-                            if (overlap < 0) { extern char *getenv(const char *); const char *e = getenv("GE_GUNSND_OVERLAP"); overlap = (e && e[0] == '1'); }
+                            portEnvIs1("GE_GUNSND_OVERLAP", &overlap);
                             if (!overlap)
                             {
-#endif
                         if ((handptr->audioHandle != NULL) && (sndGetPlayingState(handptr->audioHandle) != 0))
                         {
                             sndDeactivate(handptr->audioHandle);
@@ -3859,13 +3833,12 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                         {
                             sndDeactivate((struct ALSoundState *) handptr->field_A48);
                         }
-#ifndef TARGET_N64
                             }
                         }
-#endif
 
                         if (bondwalkItemGetSound(var_s1) != 0)
                         {
+                            g_PortSndPreemptNow = 1;   /* PORT: the shot never waits behind explosion tails (snd.c) */
                             if (handptr->audioHandle == NULL)
                             {
                                 #line 5125
@@ -3875,12 +3848,13 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                             {
                                 sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, bondwalkItemGetSound(var_s1), (struct ALSoundState *) &handptr->field_A48);
                             }
+                            g_PortSndPreemptNow = 0;
 
                             handptr->field_A50 = g_GlobalTimer;
                         }
                     }
 
-                    if (var_s1 == ITEM_WATCHLASER)
+                    if (var_s1 == CART_K(CK_GTHS_SND_WLASER_A, ITEM_WATCHLASER))
                     {
                         sp1B0 = watchlaser_fire_sounds;
                         sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, sp1B0.half[randomGetNext() & 1], NULL);
@@ -3900,7 +3874,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             handptr->field_890 = 0;
             handptr->field_88C = 0;
 
-            if ((getPlayerCount() == 1)
+            if ((portSoloRegime())
 #if defined(VERSION_JP) || defined(VERSION_EU)
                 || ((checkGamePaused() == 0) && (g_CurrentPlayer->mpmenuon == 0))
 #else
@@ -3915,7 +3889,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 
     if (handptr->weapon_action_state == GUN_ANIM_STATE_RECOIL1)
     {
-        if (var_s1 == ITEM_TASER)
+        if (var_s1 == CART_K(CK_GTHS_RECOIL_TASER, ITEM_TASER))
         {
             tempf = WEAPON_1P_ANIM_TIME(handptr->field_890);
             if (gunSample1PTransform(taserRaiseKeyframes, tempf, &handptr->field_8EC, hand) != 0)
@@ -3952,43 +3926,39 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             stat_4 = weapon_stats->SingleFiringRate * 50 / 60;
 #endif
 
-#ifndef TARGET_N64
-            /* PORT: this machine runs once per field (60/s) where the N64 ran
-             * it once per sim tick (~3 fields), which tripled the watch laser's
-             * held fire rate, so GUN_LASER_HELD_WAIT floors the held refire
-             * wait at about 6 fields. Held fire only (field_888 == 0), so tap
-             * fire is untouched. */
-#define GUN_LASER_HELD_WAIT(authored) \
-    ((((var_s1 == ITEM_LASER) || (var_s1 == ITEM_WATCHLASER)) && (authored) < 4) ? 4 : (authored))
+            /* PORT (Murk, 2026-08-21: "watch laser hold fire fires far too
+             * quickly"; 2026-09-20: "some weapons fire far too quickly,
+             * especially custom ones in mods"): this shot cycle is dominated
+             * by per-CALL state hops, and this machine runs it once per FIELD
+             * tick (60/s) where the console ran it once per SIM TICK (~19/s,
+             * 2.7-3.7 fields each per the demo speedframes telemetry). A
+             * weapon whose authored thresholds are ~0 therefore fires about
+             * three times too fast at EVERY tickhz.
+             *
+             * The watch laser was the first one found and was floored by item
+             * id; the same shape is ordinary in mods, which author these bytes
+             * at 0 far more often than Rare did (measured: GE_shotgunfunrun
+             * item 35 = 0+0, Goldfinger item 11 = 0+0, and stock's own
+             * Klobb-class 0+0). So the floor is now GENERAL - every item, and
+             * the tap branch as well as the held one, since a mouse taps far
+             * faster than a console trigger. portGunCycleFloor() is 0 while a
+             * demo records or replays, so bit-sync keeps vanilla timing, and
+             * GE_GUNFLOOR=0 restores vanilla everywhere. A weapon with real
+             * authored timing (PP7 12 fields, Moonraker ~13) already exceeds
+             * the floor and does not move. */
+#define GUN_CYCLE_FLOOR(authored) \
+    (((authored) < portGunCycleFloor()) ? portGunCycleFloor() : (authored))
             if ((
                     (handptr->field_888 != 0)
-                    && (handptr->field_890 >= (sp1A4 + sp1A0))
+                    && (handptr->field_890 >= GUN_CYCLE_FLOOR(sp1A4 + sp1A0))
                 )
                 ||
                 (
                     ((weapon_stats->SingleFiringRate >= 0))
                     && (handptr->field_888 == 0)
-                    && (handptr->field_890 >= GUN_LASER_HELD_WAIT(sp1A4 + sp1A0 + weapon_stats->SingleFiringRate))
+                    && (handptr->field_890 >= GUN_CYCLE_FLOOR(sp1A4 + sp1A0 + weapon_stats->SingleFiringRate))
                 )
                )
-#else
-            if ((
-                    (handptr->field_888 != 0)
-                    && (handptr->field_890 >= (sp1A4 + sp1A0))
-                )
-                ||
-                (
-                    ((weapon_stats->SingleFiringRate >= 0))
-                    && (handptr->field_888 == 0)
-#if defined(VERSION_US)
-                    && (handptr->field_890 >= (sp1A4 + sp1A0 + weapon_stats->SingleFiringRate))
-#endif
-#if defined(VERSION_JP) ||  defined(VERSION_EU)
-                    && (handptr->field_890 >= (sp1A4 + sp1A0 + stat_4))
-#endif
-                )
-               )
-#endif
             {
                 handptr->weapon_action_state = GUN_ANIM_STATE_IDLE;
                 handptr->field_890 = 0.0f;
@@ -4132,14 +4102,14 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     sp188 = WHEN_5_SP188_INIT;
     if (handptr->weapon_action_state == GUN_ANIM_STATE_SWITCH_LOWER)
     {
-        if (getPlayerCount() >= 2)
+        if (portMultiRegime())
         {
             sp188 = WHEN_5_SP188_MULTI;
         }
 
         if (handptr->field_88C == 0)
         {
-            if (getPlayerCount() == 1)
+            if (portSoloRegime())
             {
                 handptr->field_8B0 = WHEN_5_FLD8B0_SP;
             }
@@ -4154,7 +4124,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             g_CurrentPlayer->ammoheldarr[get_ammo_type_for_weapon(var_s1)] += handptr->weapon_ammo_in_magazine;
             handptr->weapon_ammo_in_magazine = 0;
 
-            if (getPlayerCount() >= 2)
+            if (portMultiRegime())
             {
                 sub_GAME_7F09B368(hand);
             }
@@ -4241,14 +4211,14 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     {
         sp178 = WHEN_8_SP178_INIT;
 
-        if (getPlayerCount() >= 2)
+        if (portMultiRegime())
         {
             sp178 = WHEN_8_SP178_MULTI;
         }
 
         if (handptr->field_88C == 0)
         {
-            if (getPlayerCount() >= 2)
+            if (portMultiRegime())
             {
                 sub_GAME_7F09B398(hand);
             }
@@ -4258,7 +4228,8 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             g_CurrentPlayer->trigger_released = 0;
 
             if ((g_ClockTimer > 0)
-                && (g_CurrentPlayer->cameramode != CAMERAMODE_INTRO)
+                /* Cutscene Actions (bondview2.c): the intro cameras fire too */
+                && (g_CurrentPlayer->cameramode != CAMERAMODE_INTRO || portCutsceneActionsLive())
                 && (Gun_hand_without_item(hand) != 0)
                 && (g_PlayerInvincible == FALSE)
 #if defined(VERSION_JP) || defined(VERSION_EU)
@@ -4266,7 +4237,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 #endif
                )
             {
-                switch (var_s1)
+                switch (CART_ITEMSW(CKSW_GUN_PICKUPSND, var_s1))
                 {
                     case ITEM_LASER:
                         sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, PICKUP_LASER_SFX, NULL);
@@ -4274,6 +4245,10 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 
                     case ITEM_KNIFE:
                     case ITEM_THROWKNIFE:
+                        if (var_s1 == ITEM_KNIFE && portModeCtfFlagSwing())
+                        {
+                            break;   /* PORT: the flag coming up is not a blade drawn */
+                        }
                         sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, PICKUP_KNIFE_SFX, NULL);
                         break;
 
@@ -4381,7 +4356,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 #if defined(VERSION_JP) || defined(VERSION_EU)
             && (g_ClockTimer > 0)
 #endif
-            && (g_CurrentPlayer->cameramode != CAMERAMODE_INTRO)
+            && (g_CurrentPlayer->cameramode != CAMERAMODE_INTRO || portCutsceneActionsLive())
             && (Gun_hand_without_item(hand) != 0)
             && (g_PlayerInvincible == FALSE)
 #if defined(VERSION_JP) || defined(VERSION_EU)
@@ -4389,7 +4364,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
 #endif
            )
         {
-            switch (var_s1)
+            switch (CART_ITEMSW(CKSW_GUN_COCKSND, var_s1))
             {
             case ITEM_UNARMED:
             case ITEM_FIST:
@@ -4456,18 +4431,15 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             case ITEM_WATCHCOMMUNICATOR:
             case ITEM_WATCHGEIGERCOUNTER:
             case ITEM_WATCHMAGNETREPEL:
-#ifndef TARGET_N64
                 { /* Skip the vanilla equip "cock" sound for gadgets that the port's
                    * gadget cue (joy_port.c joyPortGadgetCueTick) already plays
                    * for, so both don't sound at once; guns and other gadgets
                    * keep it. */
-                    extern s32 portJoyPortInvScrollItem(s32 id);
                     if (portJoyPortInvScrollItem(var_s1))
                     {
                         break;
                     }
                 }
-#endif
                 sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, GUN_RIFLECOCK_SFX, NULL);
                 break;
             }
@@ -4589,7 +4561,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     {
         if ((handptr->field_88C == 0) && (var_s1 < 0x21))
         {
-            if (getPlayerCount() >= 2)
+            if (portMultiRegime())
             {
                 sub_GAME_7F09B398(hand);
             }
@@ -4631,7 +4603,10 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
                 && (handptr->field_890 >= WHEN_11_FLD890_1))
         {
             sp7C = knife_throw_sounds;
-            sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, sp7C.half[randomGetNext() % 3U], NULL);
+            if (!portModeCtfFlagSwing())   /* PORT: the flag has no blade's swish; a miss sounds as the fist's (chrprop.c) */
+            {
+                sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, sp7C.half[randomGetNext() % 3U], NULL);
+            }
 
 
             if (handptr->weapon_action_state == GUN_ANIM_STATE_KNIFE_SLASH1_BEGIN)
@@ -4926,12 +4901,17 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             || (var_s1 == ITEM_DATTAPE))
         {
             if (handptr->field_88C == 0)
-            {
-                temp_v0_8 = propFindForInteract();
+            {   /* PORT: two or more players (Co-Op, local or online) - the use
+                 * is made in this player's own render pass (lv.c
+                 * portGadgetUsePass): here, in the move tick, the on-screen
+                 * list propFindForInteract walks is the LAST pass's, another
+                 * player's view in a shuffled order - the decoder on the
+                 * client's seat found the door only when the shuffle put
+                 * that seat's pass last (Murk: "several tries") */
 
-                if (temp_v0_8 != NULL)
+                if (!portGadgetUseDefer())
                 {
-                    temp_v0_8->obj->state |= 0x40;
+                    portGadgetUseNow();
                 }
             }
         }
@@ -4966,7 +4946,6 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
         }
     }
 
-#ifndef TARGET_N64
     /* Field tick done: this field's pose is `cur`; draw the blend. */
     if (portSmoothOn())
     {
@@ -4977,7 +4956,6 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
         s->stamp = g_GlobalTickCount;
         portHandPosePresent(handptr, s);
     }
-#endif
 }
 
 #undef WEAPON_1P_ANIM_TIME
@@ -5007,8 +4985,11 @@ void analyzeGEKey(void)
    	    HUDMESSAGEBOTTOM(langGet(getStringID(LGUN, GUN_STR_D8_ANALYZINGTHEGOLDENEYEKEY_LF))); //Analyzing the GoldenEye key...
     	g_CurrentPlayer->copiedgoldeneye = TRUE;
     	sndPlaySfx(g_musicSfxBufferPtr, KEY_ANALYSER_SFX, 0x0);
+    	if (!portCoopActive() || bondinvCoopHasGEKeySelf())   /* Co-Op: a teammate's key is not in this hand */
+    	{
     	currentPlayerEquipWeaponWrapper(GUNRIGHT, ITEM_GOLDENEYEKEY);
     	currentPlayerEquipWeaponWrapper(GUNLEFT, ITEM_UNARMED);
+    	}
   	}
   	else
   	{
@@ -5021,6 +5002,19 @@ void analyzeGEKey(void)
 
 s32 get_keyanalyzer_flag(void)
 {
+  if (portCoopActive())
+  {   /* Co-Op: copied by anyone on the team (the objective checks it) */
+    s32 i;
+
+    for (i = 0; i < getPlayerCount(); i++)
+    {
+      if (g_playerPointers[i] != NULL && g_playerPointers[i]->copiedgoldeneye)
+      {
+        return TRUE;
+      }
+    }
+    return FALSE;
+  }
   return g_CurrentPlayer->copiedgoldeneye;
 }
 
@@ -5365,6 +5359,24 @@ void gunTickGameplay(s32 triggerOn)
         g_CurrentPlayer->z_trigger_timer = 0;
     }
 
+    {   /* PORT: Capture the Flag - a flag's carrier has no trigger (game_modes.c) */
+        extern s32 portModeCtfCarrying(s32 seat);
+        extern s32 portModeCtfKnife(void);   /* prototype: the flag held as the knife strikes */
+
+        if (portModeCtfCarrying(get_cur_playernum()))
+        {
+            trigger_state.triggerOn[0] = portModeCtfKnife() ? trigger_state.triggerOn[0] : 0;
+            trigger_state.triggerOn[1] = 0;
+        }
+        {   /* nor has a hand on its way to or from the flag */
+            extern s32 portModeCtfNoTrigger(void);
+
+            if (portModeCtfNoTrigger())
+            {
+                trigger_state.triggerOn[0] = 0;
+            }
+        }
+    }
     gunTickHandState(0, trigger_state.triggerOn[0]); // Right hand
     gunTickHandState(1, trigger_state.triggerOn[1]); // Left hand
     used_to_load_1st_person_model_on_demand(0);
@@ -5380,6 +5392,11 @@ void gunTickGameplay(s32 triggerOn)
     {
         set_color_shading_from_tile(getCurrentPlayerProp(), &weapon_color);
         update_color_shading(&g_CurrentPlayer->tileColor, &weapon_color);
+    }
+    {   /* PORT: Capture the Flag - the flag in hand is its team's colour (game_modes.c) */
+        extern void portModeCtfGunShade(struct rgba_u8 *shade);
+
+        portModeCtfGunShade((struct rgba_u8 *) &g_CurrentPlayer->tileColor);
     }
 
     bondinvIncrementHeldTime(getCurrentPlayerWeaponId(GUNRIGHT), getCurrentPlayerWeaponId(GUNLEFT));
@@ -5450,7 +5467,6 @@ void gunSetTracerTarget(coord3d* pos)
 }
 
 
-#ifndef TARGET_N64
 /* Direct mouse aim: set by bondview2's aim block when this tick's turn_x/turn_y
  * carry a mouse-driven crosshair position, so the crosshair is placed there
  * outright instead of gliding through the CrosshairSpeed low-pass (which felt
@@ -5458,17 +5474,24 @@ void gunSetTracerTarget(coord3d* pos)
  * vanilla glide. */
 s32 g_portAimCrosshairSnap;
 
+/* Gyro aim (bondview2.c g_bondviewGyroSwivel): set around the aim-mode call.
+ * The offset (turn units, like turn_x/turn_y) is added to the crosshair AFTER
+ * the CrosshairSpeed filter, so the stick keeps its vanilla glide and the gyro
+ * moves the sight at once. crosshair_x/y_pos carry it (the gun slave, sway
+ * and the aim-entry seed all read them), so the next call takes last call's
+ * offset back out before filtering. A call without the flag (aim exit) leaves
+ * it in, and it glides out with the rest of the crosshair. */
+s32 g_portAimGyroOn;
+f32 g_portAimGyroOffX;
+f32 g_portAimGyroOffY;
+static f32 sPortAimGyroAppliedX[MAX_PLAYER_COUNT];
+static f32 sPortAimGyroAppliedY[MAX_PLAYER_COUNT];
+
 static s32 portAimLagKept(void)
 {
     static s32 keep = -1;
 
-    if (keep < 0)
-    {
-        extern char *getenv(const char *);
-        const char *e = getenv("GE_AIMLAG");
-        keep = (e != NULL && e[0] == '1');
-    }
-    return keep;
+    return portEnvIs1("GE_AIMLAG", &keep);
 }
 
 /**
@@ -5486,7 +5509,6 @@ static s32 portAimLagKept(void)
  */
 static void gunCrossLagStep(f32 *x, f32 *y, f32 d, f32 turn_x, f32 turn_y, f32 delta)
 {
-    extern float powf(float, float);
     f32 dn;
     f32 gain;
 
@@ -5501,7 +5523,6 @@ static void gunCrossLagStep(f32 *x, f32 *y, f32 d, f32 turn_x, f32 turn_y, f32 d
     *x = (*x * dn) + (turn_x * gain);
     *y = (*y * dn) + (turn_y * gain);
 }
-#endif
 
 void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncrossdamp, f32 gunaimdamp)
 {
@@ -5512,6 +5533,18 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
 
     screen_width = getPlayer_c_screenwidth();
     screen_height = getPlayer_c_screenheight();
+
+    { /* take last call's gyro offset back out, in last call's damping */
+        const s32 gp = get_cur_playernum() & MAX_PLAYER_MASK;
+
+        if (g_portAimGyroOn && (1.0f - g_CurrentPlayer->guncrossdamp) > 0.0f)
+        {
+            g_CurrentPlayer->crosshair_x_pos -= sPortAimGyroAppliedX[gp] / (1.0f - g_CurrentPlayer->guncrossdamp);
+            g_CurrentPlayer->crosshair_y_pos -= sPortAimGyroAppliedY[gp] / (1.0f - g_CurrentPlayer->guncrossdamp);
+        }
+        sPortAimGyroAppliedX[gp] = 0.0f;
+        sPortAimGyroAppliedY[gp] = 0.0f;
+    }
 
     if (guncrossdamp != g_CurrentPlayer->guncrossdamp)
     {
@@ -5527,21 +5560,18 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
         g_CurrentPlayer->gunaimdamp = gunaimdamp;
     }
 
-#ifndef TARGET_N64
     if (portTickHz() != 60)
     {
         gunCrossLagStep(&g_CurrentPlayer->crosshair_x_pos, &g_CurrentPlayer->crosshair_y_pos,
                         guncrossdamp, turn_x, turn_y, g_GlobalTimerDelta);
     }
     else
-#endif
     for (i = 0; i < g_ClockTimer; i++)
     {
         g_CurrentPlayer->crosshair_x_pos = (g_CurrentPlayer->crosshair_x_pos * guncrossdamp) + turn_x;
         g_CurrentPlayer->crosshair_y_pos = (g_CurrentPlayer->crosshair_y_pos * guncrossdamp) + turn_y;
     }
 
-#ifndef TARGET_N64
     if (g_portAimCrosshairSnap && (1.0f - guncrossdamp) > 0.0f && !portAimLagKept())
     {
         /* the filter's steady state for this turn: the crosshair lands on
@@ -5550,18 +5580,24 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
         g_CurrentPlayer->crosshair_x_pos = turn_x / (1.0f - guncrossdamp);
         g_CurrentPlayer->crosshair_y_pos = turn_y / (1.0f - guncrossdamp);
     }
-#endif
+    if (g_portAimGyroOn && (1.0f - guncrossdamp) > 0.0f)
+    { /* the gyro nudge, unfiltered, on top of the stick's glide */
+        const s32 gp = get_cur_playernum() & MAX_PLAYER_MASK;
+
+        g_CurrentPlayer->crosshair_x_pos += g_portAimGyroOffX / (1.0f - guncrossdamp);
+        g_CurrentPlayer->crosshair_y_pos += g_portAimGyroOffY / (1.0f - guncrossdamp);
+        sPortAimGyroAppliedX[gp] = g_portAimGyroOffX;
+        sPortAimGyroAppliedY[gp] = g_portAimGyroOffY;
+    }
 
     g_CurrentPlayer->crosshair_angle.f[0] = (g_CurrentPlayer->crosshair_x_pos * (1.0f - guncrossdamp) * screen_width * 0.5f) + (screen_width * 0.5f);
     g_CurrentPlayer->crosshair_angle.f[1] = (g_CurrentPlayer->crosshair_y_pos * (1.0f - guncrossdamp) * screen_height * 0.5f) + (screen_height * 0.5f);
 
-#ifndef TARGET_N64
     { /* Wide mouse aim (bondview2.c portAimReachX): the screen-edge clamp stretches
        * with the crosshair's reach. Only for the mouse-driven call (snap flag),
        * since widening the stick/aim-lock clamp would change stick and demo sim
        * state. */
-        extern f32 portAimReachX(void);
-        f32 reachx = g_portAimCrosshairSnap ? portAimReachX() : 1.0f;
+        f32 reachx = (g_portAimCrosshairSnap || g_portAimGyroOn) ? portAimReachX() : 1.0f;
         f32 cx = screen_width * 0.5f;
         f32 lo = cx - (cx - 3.0f) * reachx;
         f32 hi = cx + ((screen_width - 4.0f) - cx) * reachx;
@@ -5575,16 +5611,6 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
             g_CurrentPlayer->crosshair_angle.f[0] = hi;
         }
     }
-#else
-    if (g_CurrentPlayer->crosshair_angle.f[0] < 3.0f)
-    {
-        g_CurrentPlayer->crosshair_angle.f[0] = 3.0f;
-    }
-    else if ((screen_width - 4.0f) < g_CurrentPlayer->crosshair_angle.f[0])
-    {
-        g_CurrentPlayer->crosshair_angle.f[0] = screen_width - 4.0f;
-    }
-#endif
 
     if (g_CurrentPlayer->crosshair_angle.f[1] < 3.0f)
     {
@@ -5598,27 +5624,23 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
     g_CurrentPlayer->crosshair_angle.f[0] += getPlayer_c_screenleft();
     g_CurrentPlayer->crosshair_angle.f[1] += getPlayer_c_screentop();
 
-#ifndef TARGET_N64
     if (portTickHz() != 60)
     {
         gunCrossLagStep(&g_CurrentPlayer->gun_azimuth_angle, &g_CurrentPlayer->gun_azimuth_turning,
                         gunaimdamp, turn_x, turn_y, g_GlobalTimerDelta);
     }
     else
-#endif
     for (i = 0; i < g_ClockTimer; i++)
     {
         g_CurrentPlayer->gun_azimuth_angle = (g_CurrentPlayer->gun_azimuth_angle * gunaimdamp) + turn_x;
         g_CurrentPlayer->gun_azimuth_turning = (g_CurrentPlayer->gun_azimuth_turning * gunaimdamp) + turn_y;
     }
 
-#ifndef TARGET_N64
     { /* Direct mouse: derive the gun angle from the crosshair instead of
        * integrating it separately, since the two differently damped filters
        * drift apart while turning and shots would miss the crosshair. */
-        extern s32 g_portMouseDirect;
 
-        if (g_portMouseDirect && (1.0f - gunaimdamp) != 0.0f)
+        if ((g_portMouseDirect || g_portAimGyroOn) && (1.0f - gunaimdamp) != 0.0f)
         {
             f32 k = (1.0f - guncrossdamp) / (1.0f - gunaimdamp);
 
@@ -5626,7 +5648,6 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
             g_CurrentPlayer->gun_azimuth_turning = g_CurrentPlayer->crosshair_y_pos * k;
         }
     }
-#endif
 
     g_CurrentPlayer->field_FFC.x = (g_CurrentPlayer->gun_azimuth_angle * (1.0f - gunaimdamp) * screen_width * 0.5f) + (screen_width * 0.5f);
     g_CurrentPlayer->field_FFC.y = (g_CurrentPlayer->gun_azimuth_turning * (1.0f - gunaimdamp) * screen_height * 0.5f) + (screen_height * 0.5f);
@@ -5634,9 +5655,6 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
     g_CurrentPlayer->field_FFC.x += getPlayer_c_screenleft();
     g_CurrentPlayer->field_FFC.y += getPlayer_c_screentop();
 
-#ifdef TARGET_N64
-    transformAndNormalizeByLength2Dto3D(&g_CurrentPlayer->field_FFC, &coords, 1000.0f);
-#else
     { /* WIDESCREEN: field_FFC is pinned-2D coords (matches the drawn
        * crosshair); cross into perspective coords so the gun aims at the
        * pixel the crosshair sits on, not wider */
@@ -5645,7 +5663,6 @@ void caclulate_gun_crosshair_position_rotation(f32 turn_x, f32 turn_y, f32 guncr
         aim2d.y = g_CurrentPlayer->field_FFC.y;
         transformAndNormalizeByLength2Dto3D(&aim2d, &coords, 1000.0f);
     }
-#endif
     sub_GAME_7F067AB4(&coords);
 }
 
@@ -5732,10 +5749,8 @@ void sub_GAME_7F0680D4(coord3d * coord)
     tmp.y = g_CurrentPlayer->field_101C.m[2][1] * 1000.0f;
     tmp.z = g_CurrentPlayer->field_101C.m[2][2] * 1000.0f;
     transform3Dto2DCoords(&tmp, (coord3d* ) &g_CurrentPlayer->crosshair_angle);
-#ifndef TARGET_N64
     /* WIDESCREEN: crosshair_angle lives in pinned-2D coords */
     g_CurrentPlayer->crosshair_angle.x = bondviewAimPinX(g_CurrentPlayer->crosshair_angle.x);
-#endif
 
     g_CurrentPlayer->field_FFC.x = g_CurrentPlayer->crosshair_angle.x;
     g_CurrentPlayer->field_FFC.y = g_CurrentPlayer->crosshair_angle.y;
@@ -5756,16 +5771,12 @@ void sub_GAME_7F068190(coord3d *zeropos, coord3d *vec)
     zeropos->y = 0.0f;
     zeropos->z = 0.0f;
 
-#ifdef TARGET_N64
-    transformAndNormalizeByLength2Dto3D(&g_CurrentPlayer->crosshair_angle, vec, 1.0f);
-#else
     { /* WIDESCREEN: crosshair_angle is pinned-2D; unpin for the 3D ray */
         coord2d aim2d;
         aim2d.x = bondviewAimUnpinX(g_CurrentPlayer->crosshair_angle.x);
         aim2d.y = g_CurrentPlayer->crosshair_angle.y;
         transformAndNormalizeByLength2Dto3D(&aim2d, vec, 1.0f);
     }
-#endif
 }
 
 
@@ -5802,10 +5813,8 @@ void bullet_path_from_screen_center(coord3d* arg0, coord3d* result, enum GUNHAND
     arg0->y = 0.0f;
     arg0->z = 0.0f;
 
-#ifndef TARGET_N64
     /* WIDESCREEN: crosspos (crosshair + spread) is pinned-2D coords */
     crosspos.x = bondviewAimUnpinX(crosspos.x);
-#endif
 
     // Result is a normalized vector describing the path the bullet will follow
     // Can be used to compute x,y,z displacement off the center of the screen if done for a projectile
@@ -5874,9 +5883,11 @@ CasingRecord* casingCreate(ModelFileHeader* header, Mtxf* mtx)
 #define THROWPOS_PREV_OFFSET 0xB48
 #endif
 
-#define THROWMTX     ((Mtxf *) ((u8 *) g_CurrentPlayer + handoffset + THROWMTX_OFFSET))
-#define THROWPOS(k)  (((f32 *) ((u8 *) g_CurrentPlayer + handoffset + THROWPOS_OFFSET))[k])
-#define THROWPREV(k) (((f32 *) ((u8 *) g_CurrentPlayer + handoffset + THROWPOS_PREV_OFFSET))[k])
+/* PORT: the offsets above are N64 ones into struct player/hand, which hold
+ * pointers on 64-bit; by name (m[3] is the translation row, +0x30) */
+#define THROWMTX     (&g_CurrentPlayer->hands[handnum].throw_item_pos_related)
+#define THROWPOS(k)  (g_CurrentPlayer->hands[handnum].throw_item_pos_related.m[3][k])
+#define THROWPREV(k) (g_CurrentPlayer->hands[handnum].throw_item_pos_related_prev.m[3][k])
 
 extern const f32 g_CasingSwitchScale;
 extern const f32 g_PistolCasingHorizontalSpeed;
@@ -5940,7 +5951,7 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
     cartridge_header = get_ptr_item_statistics(weaponid)->ptr_cartridge_struct;
 
     // Do not create ejected casings in multiplayer.
-    if ((cartridge_header == NULL) || (getPlayerCount() >= 2))
+    if ((cartridge_header == NULL) || (portRegimeCount() >= 2))
     {
         return;
     }
@@ -5964,7 +5975,6 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
         matrix_4x4_copy(THROWMTX, &mtx);
     }
 
-#ifndef TARGET_N64
     { /* Weapon FOV: eject from where the gun is drawn, but never past a wall
        * the simulated gun is in front of; the floor moves with it so the fall
        * is unchanged */
@@ -5978,7 +5988,6 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
         mtx.m[3][1] = ejectpos.y;
         mtx.m[3][2] = ejectpos.z;
     }
-#endif
     casing = casingCreate(cartridge_header, &mtx);
 
     if (casing == NULL)
@@ -6131,9 +6140,6 @@ void sub_GAME_7F068190(coord3d *zeropos, coord3d *vec)
     zeropos->y = 0.0f;
     zeropos->z = 0.0f;
 
-#ifdef TARGET_N64
-    transformAndNormalizeByLength2Dto3D(&g_CurrentPlayer->crosshair_angle, vec, 1.0f);
-#else
     { /* WIDESCREEN: crosshair_angle is pinned-2D; unpin for the 3D ray (the
        * compiled US copy of this function lacked the port arm the non-US copy
        * had). Used by the aim camera, crosshair-on-chr detection and tank shell
@@ -6143,8 +6149,9 @@ void sub_GAME_7F068190(coord3d *zeropos, coord3d *vec)
         aim2d.y = g_CurrentPlayer->crosshair_angle.y;
         transformAndNormalizeByLength2Dto3D(&aim2d, vec, 1.0f);
     }
-#endif
 }
+
+#define PORT_SHOTFRAC(k) RANDOMFRAC()
 
 
 /*
@@ -6168,26 +6175,23 @@ void bullet_path_from_screen_center(coord3d* arg0, coord3d* result, enum GUNHAND
 
     scaledspread = (120.0f * inaccuracy) / viGetFovY();
 
-    randfactor = (RANDOMFRAC() - 0.5f) * RANDOMFRAC();
+    randfactor = (PORT_SHOTFRAC(0) - 0.5f) * PORT_SHOTFRAC(1);
     crosspos.x = g_CurrentPlayer->crosshair_angle.f[0] + randfactor * scaledspread * getPlayer_c_screenwidth() * g_GunScreenAspectRatio
         / (getPlayer_c_perspaspect() * 320.0f);
 
-    randfactor = (RANDOMFRAC() - 0.5f) * RANDOMFRAC();
+    randfactor = (PORT_SHOTFRAC(2) - 0.5f) * PORT_SHOTFRAC(3);
     crosspos.y =  g_CurrentPlayer->crosshair_angle.f[1] + randfactor * scaledspread * getPlayer_c_screenheight()
         / (PAL ? (f32)(SCREEN_HEIGHT_272) : (f32)(SCREEN_HEIGHT_240));
+#undef PORT_SHOTFRAC
 
     arg0->x = 0.0f;
     arg0->y = 0.0f;
     arg0->z = 0.0f;
 
-#ifndef TARGET_N64
     { /* WIDESCREEN: crosspos (crosshair plus spread) is in pinned 2D coords,
        * so convert it to perspective coords or shots land off horizontally in
        * proportion to the crosshair's distance from centre. Identity at 4:3, so
        * demos are unaffected. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
-        extern f32 g_bondviewSceneWideFactor; /* bondview2.c */
         static s32 dbg = -1;
         f32 pinned = crosspos.x;
 
@@ -6207,7 +6211,6 @@ void bullet_path_from_screen_center(coord3d* arg0, coord3d* result, enum GUNHAND
                    pinned, crosspos.x, g_bondviewSceneWideFactor, inaccuracy, viGetFovY());
         }
     }
-#endif
 
     // Result is a normalized vector describing the path the bullet will follow
     // Can be used to compute x,y,z displacement off the center of the screen if done for a projectile
@@ -6313,7 +6316,7 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
     cartridge_header = get_ptr_item_statistics(weaponid)->ptr_cartridge_struct;
 
     // Do not create ejected casings in multiplayer.
-    if ((cartridge_header == NULL) || (getPlayerCount() >= 2))
+    if ((cartridge_header == NULL) || (portRegimeCount() >= 2))
     {
         return;
     }
@@ -6337,7 +6340,6 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
         matrix_4x4_copy(THROWMTX, &mtx);
     }
 
-#ifndef TARGET_N64
     { /* Weapon FOV: eject from where the gun is drawn, but never past a wall
        * the simulated gun is in front of; the floor moves with it so the fall
        * is unchanged */
@@ -6351,7 +6353,6 @@ void sub_GAME_7F068508(GUNHAND handnum, f32 floor_y_pos)
         mtx.m[3][1] = ejectpos.y;
         mtx.m[3][2] = ejectpos.z;
     }
-#endif
     casing = casingCreate(cartridge_header, &mtx);
 
     if (casing == NULL)
@@ -6563,7 +6564,7 @@ void sub_GAME_7F068EC4(CasingRecord *casing, Gfx **gdl)
     ModelFileHeader *model_header = casing->header;
     RenderPosView   *model_matrices = dynAllocate(model_header->numMatrices * sizeof(RenderPosView));
     ModelHead        model;
-    ModelRenderData  render_data = *(ModelRenderData *)g_DefaultCasingModelRenderData;
+    ModelRenderData  render_data;
     Mtxf             casing_model_mtx;
     s32              axis_offset;
     s32              matrix_translation_in_range = TRUE;
@@ -6571,6 +6572,7 @@ void sub_GAME_7F068EC4(CasingRecord *casing, Gfx **gdl)
     f32              model_scale_or_min_translation;
     u8              *matrix_axis_ptr;
 
+    portRenderDataDefault(&render_data);
     modelCalculateRwDataLen(model_header);
     modelInit((Model *)&model, model_header, NULL);
 
@@ -6909,7 +6911,7 @@ Gfx *gunDrawHudString(Gfx *gdl, s8 *text, s32 x, s32 halign, s32 y, s32 valign, 
     if (outline) {
         gdl = textRenderOutlined(gdl, &x1, &y1, text, ptrFontBankGothicChars, ptrFontBankGothic, -1, 0x646464FF, (s32) viGetX(), viGetY(), 0, 0);
     } else {
-        gdl = textRender(gdl, &x1, &y1, text, ptrFontBankGothicChars, ptrFontBankGothic, 0xFF00B0, (s32) viGetX(), viGetY(), 0, 0);
+        gdl = textRender(gdl, &x1, &y1, text, ptrFontBankGothicChars, ptrFontBankGothic, WATCHCOL(0xFF00B0), (s32) viGetX(), viGetY(), 0, 0);
     }
 
     return gdl;
@@ -6931,11 +6933,13 @@ Gfx *gunDrawHudInteger(Gfx *gdl, s32 value, s32 x, s32 halign, s32 y, s32 valign
  * Draw magazine ammo number, ammo type icon, and total ammo number at the bottom right of the viewport.
  * Render an additional ammo counter at the bottom left of the viewport when dual wielding.
  */
-#ifndef TARGET_N64
 /* ammo_related[].IconImage holds raw 0x02000Cxx global image table addresses
  * (12-byte stride from the 9mm slot at 0x02000C84) that N64 rebased onto the
  * copied segment; on PC map the slot index onto the compiled-in entries
- * (image_bank.c order) instead of dereferencing the raw address. */
+ * (image_bank.c order) instead of dereferencing the raw address. The record
+ * is looked up in THIS cart's table layout first (port/src/global_images.c,
+ * which a cart that moved the ammo arrays needs); the stock stride map is
+ * the fallback. */
 u32 portAmmoIconPtr(u32 icon)
 {
     extern struct sImageTableEntry *ammo9mmimage, *rifleammoimage,
@@ -6954,6 +6958,16 @@ u32 portAmmoIconPtr(u32 icon)
     slots[10] = &remotemineammoimage; slots[11] = &timedmineammoimage;
     slots[12] = &proxmineammoimage;  slots[13] = &tankammoimage;
 
+    {
+        struct sImageTableEntry *e = portGlobalImageAt(icon);
+        for (idx = 0; e != NULL && idx < 14u; idx++)
+        {
+            if (e == *slots[idx])
+            {
+                return (u32) e;   /* an ammo icon record, where THIS cart keeps it */
+            }
+        }
+    }
     if (icon < 0x02000C84u)
     {
         return 0;
@@ -6965,9 +6979,7 @@ u32 portAmmoIconPtr(u32 icon)
     }
     return (u32) *slots[idx];
 }
-#endif
 
-#ifndef TARGET_N64
 /**
  * Mission timer: elapsed mission time as MM:SS:CC, shown at the bottom-left in
  * solo one line below the left-hand ammo row, in the same Gothic HUD font as
@@ -6987,11 +6999,14 @@ static Gfx *portDrawMissionTimer(Gfx *gdl, s32 x0)
     s32 i;
     s32 digitcell;
     s32 coloncell;
+    s32 dotcell;
     s32 h;
     s32 w;
 
     ticks = getMissiontimer();
-    sprintf(timerbuf, "%02d:%02d:%02d",
+    /* mm:ss.cc: a '.' before the hundredths (Murk 2026-11-01; was
+     * mm:ss:cc) */
+    sprintf(timerbuf, "%02d:%02d.%02d",
         ticks / 3600, (ticks / 60) % 60, ((ticks % 60) * 100) / 60);
 
     digitcell = 0;
@@ -7010,6 +7025,15 @@ static Gfx *portDrawMissionTimer(Gfx *gdl, s32 x0)
     h = w = 0;
     textMeasure(&h, &w, glyph, ptrFontBankGothicChars, ptrFontBankGothic, 0);
     coloncell = w;
+    glyph[0] = '.';
+    h = w = 0;
+    textMeasure(&h, &w, glyph, ptrFontBankGothicChars, ptrFontBankGothic, 0);
+    dotcell = w;
+    if (dotcell < coloncell)
+    {   /* the '.' glyph is a sliver: give it the colon's cell, or the digits
+         * either side of it crowd together */
+        dotcell = coloncell;
+    }
 
     x = x0; /* the left ammo digits' column, past the icon (see the call) */
 #if defined(VERSION_EU)
@@ -7026,7 +7050,7 @@ static Gfx *portDrawMissionTimer(Gfx *gdl, s32 x0)
     gdl = microcode_constructor(gdl);
     for (i = 0; timerbuf[i] != '\0'; i++)
     {
-        s32 cell = (timerbuf[i] == ':') ? coloncell : digitcell;
+        s32 cell = (timerbuf[i] == ':') ? coloncell : (timerbuf[i] == '.') ? dotcell : digitcell;
 
         glyph[0] = timerbuf[i];
         gdl = gunDrawHudString(gdl, (s8 *) glyph, x + (cell + 1) / 2, HUDHALIGN_MIDDLE, y, HUDVALIGN_MIDDLE, 1);
@@ -7052,10 +7076,28 @@ static Gfx *portDrawMissionTimer(Gfx *gdl, s32 x0)
  * is edge-anchored like that ammo in two-way splits only; a quadrant's HUD is
  * pinned about its own centre (see the rightx note below).
  */
+/* the name's gray (Murk 2026-12-15: darker than the counter's white digits, as the console game's
+ * capture; every view, split or not). GE_HUDNAMECOL=RRGGBBAA tunes it. */
+static u32 portMpNameColour(void)
+{
+    static u32 col = 0xA8A8A8FF;
+    static s32 read;
+
+    if (!read)
+    {
+        const char *e = getenv("GE_HUDNAMECOL");
+
+        read = 1;
+        if (e != NULL && e[0] != '\0')
+        {
+            col = (u32) strtoul(e, NULL, 16);
+        }
+    }
+    return col;
+}
+
 static Gfx *portDrawMpPlayerName(Gfx *gdl)
 {
-    extern s32 portMpShowNames(void);                       /* video.c; weak 0 headless */
-    extern const char *portProfilePlayerLabel(s32 player);  /* port_profiles.c; NULL = none */
     const char *name;
     char text[40];
     s32 th = 0;
@@ -7063,9 +7105,20 @@ static Gfx *portDrawMpPlayerName(Gfx *gdl)
     s32 x;
     s32 y;
 
-    if (getPlayerCount() < 2 || !portMpShowNames())
+    if (portRegimeCount() < 2)
     {
         return gdl;
+    }
+    if (!portMpShowNames())
+    {   /* ...except a Co-Op player left alone on screen, whose view is otherwise a
+         * solo game's (Murk: "When we go full screen, can we keep the player name
+         * in the corner too?" - one player remaining; player.c portSplitCell) */
+        s32 cx, cy, cw, ch;
+
+        if (!portCoopActive() || !portSplitCell(get_cur_playernum(), &cx, &cy, &cw, &ch) || cw != 2 || ch != 2)
+        {
+            return gdl;
+        }
     }
     name = portProfilePlayerLabel(get_cur_playernum());
     if (name != NULL)
@@ -7085,7 +7138,7 @@ static Gfx *portDrawMpPlayerName(Gfx *gdl)
     }
     else
     {
-        snprintf(text, sizeof(text), "Player %d\n", (int) get_cur_playernum() + 1);
+        snprintf(text, sizeof(text), "P%d\n", (int) get_cur_playernum() + 1);
     }
     {   /* The small font (BankGothic, the watch's own) has no lowercase, so
          * the name is drawn in capitals */
@@ -7102,13 +7155,95 @@ static Gfx *portDrawMpPlayerName(Gfx *gdl)
     textMeasure(&th, &tw, text, ptrFontBankGothicChars, ptrFontBankGothic, 0);
     x = (viGetViewLeft() + viGetViewWidth()) - 6 - tw;
     y = (viGetViewTop() + viGetViewHeight()) - 1 - th;
+    {   /* A VIEW THAT FILLS THE WINDOW (online Screen Single, a Co-Op player left alone) - Murk
+         * 2026-12-15, from a capture of the console game: the name sits ABOVE the ammo counter,
+         * its last character over the counter's last digit, and is shaded as the counter is
+         * (gunDrawHudString: the dark box behind, the outlined text). The right edge is the
+         * reserve count's with two digits, so the name does not move as the count changes; a
+         * three-digit count runs a digit past it. GE_HUDNAME="dx,dy" nudges it (tuning). A split's
+         * views (2P included) keep the row under the counter: the left-hand ammo of the view beside shares
+         * that corner. */
+        extern s16 bondviewGetCurrentPlayerViewportWidth(void);   /* bondview2.c */
+
+        /* by the view's own size, not a player count: online every seat is "in a 3+ match" */
+        if (bondviewGetCurrentPlayerViewportWidth() != VIEWPORT_WIDTH_4P
+            && viGetViewWidth() * 10 >= viGetX() * 9
+            && viGetViewHeight() * 2 > viGetY())   /* a view taller than half the window: a 1P view, Wide / Cinema letterbox included
+                                                    * (136 of 240); a split's half is 109 of 240 (a 2P split's went above too on
+                                                    * 2026-12-15; Murk 2026-12-17: back under the counter, as the 3P / 4P views) */
+        {
+            static s32 dx, dy, read;
+            const ITEM_IDS wr = getCurrentPlayerWeaponId(GUNRIGHT);
+            const s32 ammotype = (wr != ITEM_UNARMED) ? get_ammo_type_for_weapon(wr) : 0;
+            const u32 icon = (ammotype != 0) ? portAmmoIconPtr(ammo_related[ammotype].IconImage) : 0;
+            const s32 iconw = (icon != 0) ? ((u8 *) icon)[4] : 5;
+            s32 dh = 0, dw = 0;
+
+            if (!read)
+            {
+                const char *e = getenv("GE_HUDNAME");
+
+                read = 1;
+                if (e != NULL)
+                {
+                    sscanf(e, "%d,%d", &dx, &dy);
+                }
+            }
+            textMeasure(&dh, &dw, "88\n", ptrFontBankGothicChars, ptrFontBankGothic, 0);
+            if (hudLayoutWide())
+            {
+                PORT_HUD_ANCHOR(gdl, PORT_HUD_ANCHOR_RIGHT);
+            }
+            gdl = portHudScaleBegin(gdl, (f32) (viGetViewLeft() + viGetViewWidth()), (f32) (viGetViewTop() + viGetViewHeight()));
+            gdl = microcode_constructor(gdl);
+            {   /* gunDrawHudString's box and outline, with the text a gray (the capture's name is
+                 * darker than the counter's white digits; GE_HUDNAMECOL=RRGGBBAA tunes it). Half
+                 * of the last character past the counter's last digit (Murk: "the middle of the K
+                 * sits above the 0 in 40"). */
+                const u32 col = portMpNameColour();
+                char last[4];
+                s32 lh = 0, lw = 0;
+                s32 n = (s32) strlen(text);   /* ends in "\n" */
+                s32 x1, y1, x2, y2;
+
+                last[0] = (n >= 2) ? text[n - 2] : '0';
+                last[1] = '\n';
+                last[2] = '\0';
+                textMeasure(&lh, &lw, last, ptrFontBankGothicChars, ptrFontBankGothic, 0);
+                x2 = ((viGetViewLeft() + viGetViewWidth()) - 59) + ((iconw + 1) / 2) + 3 + dw + lw / 2 + dx;
+                x1 = x2 - tw;
+#if defined(VERSION_EU)
+                y2 = (viGetViewTop() + viGetViewHeight()) - 28 - th - 3 + dy;   /* half a line higher than at first (Murk 2026-12-18: it clipped into some ammo icons) */
+#else
+                y2 = (viGetViewTop() + viGetViewHeight()) - 18 - th - 3 + dy;   /* half a line higher than at first (Murk 2026-12-18: it clipped into some ammo icons) */
+#endif
+                y1 = y2 - th;
+                gdl = draw_blackbox_to_screen(gdl, &x1, &y1, &x2, &y2);
+                gdl = textRenderOutlined(gdl, &x1, &y1, (s8 *) text, ptrFontBankGothicChars, ptrFontBankGothic, col, 0x404040FF,
+                                         (s32) viGetX(), viGetY(), 0, 0);
+            }
+            gdl = combiner_bayer_lod_perspective(gdl);
+            gdl = portHudScaleEnd(gdl);
+            if (hudLayoutWide())
+            {
+                PORT_HUD_ANCHOR_OFF(gdl);
+            }
+            return gdl;
+        }
+    }
     if (hudLayoutWide())
     {
         PORT_HUD_ANCHOR(gdl, PORT_HUD_ANCHOR_RIGHT);
     }
     gdl = portHudScaleBegin(gdl, (f32) (viGetViewLeft() + viGetViewWidth()), (f32) (viGetViewTop() + viGetViewHeight()));
     gdl = microcode_constructor(gdl);
-    gdl = textRenderOutlined(gdl, &x, &y, (s8 *) text, ptrFontBankGothicChars, ptrFontBankGothic, -1, 0x646464FF,
+    {   /* a split's views: the same box, gray and outline as the single view's name above */
+        s32 x2 = x + tw;
+        s32 y2 = y + th;
+
+        gdl = draw_blackbox_to_screen(gdl, &x, &y, &x2, &y2);
+    }
+    gdl = textRenderOutlined(gdl, &x, &y, (s8 *) text, ptrFontBankGothicChars, ptrFontBankGothic, portMpNameColour(), 0x404040FF,
                              (s32) viGetX(), viGetY(), 0, 0);
     gdl = combiner_bayer_lod_perspective(gdl);
     gdl = portHudScaleEnd(gdl);
@@ -7126,14 +7261,12 @@ static Gfx *portDrawMpPlayerName(Gfx *gdl)
  */
 s32 portMissionTimerShown(void)
 {
-    extern s32 portMissionTimer(void); /* video.c: midas.ini [display] mission_timer; weak 1 headless */
 
     return portMissionTimer()
         && (g_CurrentPlayer->gunammooff & ~GUNAMMOREASON_OPTION) == 0
         && g_CurrentPlayer->mpmenuon == 0
-        && getPlayerCount() == 1;
+        && portRegimeCount() == 1;
 }
-#endif
 
 Gfx *generate_ammo_total_microcode(Gfx *gdl)
 {
@@ -7156,12 +7289,19 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
             weapon_left = getCurrentPlayerWeaponId(GUNLEFT);
             weapon_right = getCurrentPlayerWeaponId(GUNRIGHT);
 
-            if (getPlayerCount() < 3)
+            /* PORT: a view as wide as the window (solo, 2P, an online Screen
+             * Single view of a 3+ match, a wide-top 3P's player 1) lays the
+             * counters out as solo and 2P do; only a quadrant takes the
+             * quadrant values. By the view's own width, not a player count
+             * (Discord 2026-11-19: P1's ammo sat mid-screen in those). */
+            extern s16 bondviewGetCurrentPlayerViewportWidth(void);   /* bondview2.c */
+            const s32 fullw = (bondviewGetCurrentPlayerViewportWidth() != VIEWPORT_WIDTH_4P);
+
+            if (fullw)
             {
                 leftx = 59;
                 rightx = 59;
             }
-#ifndef TARGET_N64
             else
             {   /* Use the same layout in every quadrant: Rare nudged the HUD per column
              * for CRT overscan, which just looks misaligned on PC, so every
@@ -7170,19 +7310,11 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                 leftx = 43;
                 rightx = 109;
             }
-#else
-            else if (get_cur_playernum() & 1)
-            {
-                leftx = 43;
-                rightx = 127;
-            }
-            else
-            {
-                leftx = 59;
-                rightx = 109;
-            }
-#endif
 
+            if (portCoopHudScaleOn())
+            {   /* Co-Op 2P: the right-hand counter, larger, where solo has it across the window */
+                PORT_HUD_SCALE(gdl, PORT_COOP_HUD_SCALE, portCoopHudPivotX(1), viGetViewTop() + viGetViewHeight());
+            }
             if (weapon_right != ITEM_UNARMED)
             {
                 ammotype = get_ammo_type_for_weapon(weapon_right);
@@ -7193,28 +7325,22 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     && !bondwalkItemCheckBitflags(weapon_right, WEAPONSTATBITFLAG_HIDE_AMMO_DISPLAY))
                 {
                     imageoffset_r = ammo_related[ammotype].IconImage;
-#ifndef TARGET_N64
                     imageoffset_r = portAmmoIconPtr(imageoffset_r);
-#endif
                     textwidth_r = 5;
-#ifndef TARGET_N64
                     if (hudLayoutWide())
                     {   /* HUD Centering 16:9: right-hand ammo hugs the window's
                          * right edge. In 3P/4P that applies only with HUD
                          * Layout = Wide, where it keeps Rare's quadrant
                          * position and slides with the quadrant's left edge;
-                         * 4:3 keeps it in the band. */
-                        PORT_HUD_ANCHOR(gdl, (getPlayerCount() < 3) ? PORT_HUD_ANCHOR_RIGHT : PORT_HUD_ANCHOR_LEFT);
+                         * 4:3 keeps it in the band. A full-width view
+                         * (fullw, above) hugs the edge as 2P does. */
+                        PORT_HUD_ANCHOR(gdl, fullw ? PORT_HUD_ANCHOR_RIGHT : PORT_HUD_ANCHOR_LEFT);
                     }
                     /* HUD Scale: laid out from the view's bottom-right corner */
                     gdl = portHudScaleBegin(gdl, (f32) (viGetViewLeft() + viGetViewWidth()), (f32) (viGetViewTop() + viGetViewHeight()));
-#endif
 
                     if (imageoffset_r != 0)
                     {
-#ifdef TARGET_N64
-                        imageoffset_r += globalbank_rdram_offset;
-#endif
                         gdl = set_rgba_redirect_generate_microcode(gdl, (u8 *)imageoffset_r, (getPlayer_c_screenleft() + getPlayer_c_screenwidth()) - (f32)rightx, -1.0f,
 #if defined(VERSION_EU)
                             (viGetViewTop() + viGetViewHeight()) - 30, 0,
@@ -7263,16 +7389,54 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     }
 
                     gdl = combiner_bayer_lod_perspective(gdl);
-#ifndef TARGET_N64
                     gdl = portHudScaleEnd(gdl);
                     if (hudAnchorsToEdges())
                     {
                         PORT_HUD_ANCHOR_OFF(gdl);
                     }
-#endif
                 }
             }
 
+            {   /* PORT: Capture the Flag - the carrier's flag, where the right hand's ammo icon goes
+                 * (Murk 2026-12-13: "Just draw it where the ammo icon goes"; Flag Tag's token has no
+                 * first-person model and no ammo). A pole and its cloth in the flag's team colour,
+                 * each over a dark edge, laid out as the icon is. */
+                extern s32 portModeCtfFlagRgb(u32 *rgb);
+                extern Gfx *microcode_constructor_related_to_menus(Gfx *gdl, s32 ulx, s32 uly, s32 lrx, s32 lry, u32 color);
+                u32 rgb = 0;
+
+                if (portModeCtfFlagRgb(&rgb))
+                {
+                    /* Allow Weapons has a gun and its count there: left of the magazine's digits */
+                    const s32 fx0 = (viGetViewLeft() + viGetViewWidth()) - rightx - (portModeFlagWeapon() ? 52 : 6);
+                    /* never past the view's left edge: a quarter view's came to -1, which wraps into a bar
+                     * across the whole view */
+                    const s32 fx = (fx0 < viGetViewLeft() + 8) ? viGetViewLeft() + 8 : fx0;
+                    const s32 fy = (viGetViewTop() + viGetViewHeight()) - 34;
+                    const u32 col = (rgb << 8) | 0xFF;
+
+                    if (hudLayoutWide())
+                    {
+                        PORT_HUD_ANCHOR(gdl, fullw ? PORT_HUD_ANCHOR_RIGHT : PORT_HUD_ANCHOR_LEFT);
+                    }
+                    gdl = portHudScaleBegin(gdl, (f32) (viGetViewLeft() + viGetViewWidth()), (f32) (viGetViewTop() + viGetViewHeight()));
+                    gdl = microcode_constructor(gdl);
+                    gdl = microcode_constructor_related_to_menus(gdl, fx - 1, fy - 1, fx + 3, fy + 17, 0x000000A0);     /* pole's edge */
+                    gdl = microcode_constructor_related_to_menus(gdl, fx + 3, fy - 1, fx + 14, fy + 9, 0x000000A0);     /* cloth's edge */
+                    gdl = microcode_constructor_related_to_menus(gdl, fx, fy, fx + 2, fy + 16, col);
+                    gdl = microcode_constructor_related_to_menus(gdl, fx + 2, fy, fx + 13, fy + 8, col);
+                    gdl = combiner_bayer_lod_perspective(gdl);
+                    gdl = portHudScaleEnd(gdl);
+                    if (hudAnchorsToEdges())
+                    {
+                        PORT_HUD_ANCHOR_OFF(gdl);
+                    }
+                }
+            }
+            if (portCoopHudScaleOn())
+            {   /* ...the left-hand counter, gadget name and timer likewise */
+                PORT_HUD_SCALE(gdl, PORT_COOP_HUD_SCALE, portCoopHudPivotX(0), viGetViewTop() + viGetViewHeight());
+            }
             if (weapon_left != ITEM_UNARMED)
             {
                 ammotype = get_ammo_type_for_weapon(weapon_left);
@@ -7283,11 +7447,8 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     && !bondwalkItemCheckBitflags(weapon_left, WEAPONSTATBITFLAG_HIDE_AMMO_DISPLAY))
                 {
                     imageoffset_l = ammo_related[ammotype].IconImage;
-#ifndef TARGET_N64
                     imageoffset_l = portAmmoIconPtr(imageoffset_l);
-#endif
                     textwidth_l = 5;
-#ifndef TARGET_N64
                     if (hudLayoutWide())
                     {   /* HUD Centering 16:9: left-hand (dual-wield) ammo hugs
                          * the window's left edge; 3P/4P only under HUD Layout
@@ -7296,13 +7457,9 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     }
                     /* HUD Scale: laid out from the view's bottom-left corner */
                     gdl = portHudScaleBegin(gdl, (f32) viGetViewLeft(), (f32) (viGetViewTop() + viGetViewHeight()));
-#endif
 
                     if (imageoffset_l != 0)
                     {
-#ifdef TARGET_N64
-                        imageoffset_l += globalbank_rdram_offset;
-#endif
                         gdl = set_rgba_redirect_generate_microcode(gdl, (u8 *)imageoffset_l, getPlayer_c_screenleft() + (f32)leftx, -1.0f,
 #if defined(VERSION_EU)
                             (viGetViewTop() + viGetViewHeight()) - 30, 1,
@@ -7351,24 +7508,20 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     }
 
                     gdl = combiner_bayer_lod_perspective(gdl);
-#ifndef TARGET_N64
                     gdl = portHudScaleEnd(gdl);
                     if (hudAnchorsToEdges())
                     {
                         PORT_HUD_ANCHOR_OFF(gdl);
                     }
-#endif
                 }
             }
 
-#ifndef TARGET_N64
             if (portGadgetHudNameShown())
             { /* Gadget name in the left-hand ammo slot: a whitelisted gadget in the
                * right hand (joy_port.c portJoyPortGadgetHudName) has no ammo
                * counter, so its name is drawn there with the ammo's font, row,
                * outline and gating (hudmsgBottomRender lifts the pickup message
                * clear of it). */
-                extern const char *portJoyPortGadgetHudName(void);
                 const char *name = portJoyPortGadgetHudName();
 
                 if (hudAnchorsToEdges())
@@ -7390,9 +7543,7 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     PORT_HUD_ANCHOR_OFF(gdl);
                 }
             }
-#endif
 
-#ifndef TARGET_N64
             if (portMissionTimerShown())
             {   /* Mission timer (Extended Option, solo only): starts where the
                  * left-hand magazine digits start (icon's right edge plus their
@@ -7402,32 +7553,34 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                 s32 iconw = (textwidth_l > 5) ? textwidth_l : 24;
                 gdl = portDrawMissionTimer(gdl, (viGetViewLeft() + leftx) + (iconw / 2) + 3);
             }
-#endif
         }
     }
-#ifndef TARGET_N64
     else if (portMissionTimerShown())
     {   /* Ammo On Screen off hides the counter, not the timer: draw it alone
          * at the solo left column (leftx 59) with the nominal 24 px icon. */
         gdl = portDrawMissionTimer(gdl, (viGetViewLeft() + 59) + (24 / 2) + 3);
     }
-#endif
 
-#ifndef TARGET_N64
     /* The name isn't part of the ammo counter, so the counter's hide reasons
      * (Ammo On Screen option, hit blink) don't apply; it still hides with the
      * MP menu and locked-controls cutscenes. */
     if (g_CurrentPlayer->mpmenuon == 0
         && (g_CurrentPlayer->gunammooff & ~(GUNAMMOREASON_OPTION | GUNAMMOREASON_DAMAGE)) == 0)
     {
+        if (portCoopHudScaleOn())
+        {   /* the label sits under the right-hand counter: the same pivot */
+            PORT_HUD_SCALE(gdl, PORT_COOP_HUD_SCALE, portCoopHudPivotX(1), viGetViewTop() + viGetViewHeight());
+        }
         gdl = portDrawMpPlayerName(gdl);
     }
-#endif
+    if (portCoopHudScaleOn())
+    {
+        PORT_HUD_SCALE_OFF(gdl);
+    }
 
     return gdl;
 }
 
-#ifndef TARGET_N64
 /**
  * 1 while generate_ammo_total_microcode draws a gadget name in the
  * left-hand ammo slot - hudmsgBottomRender (bondview2.c) treats it like a
@@ -7435,8 +7588,6 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
  */
 s32 portGadgetHudNameShown(void)
 {
-    extern const char *portJoyPortGadgetHudName(void);
-
     return g_CurrentPlayer->gunammooff == 0
         && g_CurrentPlayer->mpmenuon == 0
         && getCurrentPlayerWeaponId(GUNLEFT) == ITEM_UNARMED
@@ -7444,7 +7595,6 @@ s32 portGadgetHudNameShown(void)
         && g_CurrentPlayer->hands[0].weapon_action_state != GUN_ANIM_STATE_SWITCH_HOLD
         && portJoyPortGadgetHudName() != NULL;
 }
-#endif
 
 
 /**
@@ -7474,18 +7624,13 @@ Gfx *gunDrawWatchAmmoDisplay(Gfx *gdl)
             && !bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_HIDE_AMMO_DISPLAY))
         {
             imageoffset = ammo_related[ammotype].IconImage;
-#ifndef TARGET_N64
             imageoffset = portAmmoIconPtr(imageoffset);
-#endif
             textwidth = 5;
 
             get_ptr_item_statistics(item);
 
             if (imageoffset != 0)
             {
-#ifdef TARGET_N64
-                imageoffset += globalbank_rdram_offset;
-#endif
 
                 // Draw the ammo icon
 #if defined(VERSION_EU)
@@ -7555,7 +7700,6 @@ void gunSetSightVisible(s32 reason, bool visible)
 }
 
 
-#ifndef TARGET_N64
 /**
  * PD-style always-on crosshair (midas.ini [display] always_crosshair): like
  * Perfect Dark's "Show Target", a small target is drawn at the aim point
@@ -7659,7 +7803,6 @@ static s32 portXhairPrecise(void)
 
     if (env < 0)
     {
-        extern char *getenv(const char *);
         const char *e = getenv("GE_XHAIRQUANT");
 
         env = (e != NULL && e[0] != '0') ? 0 : 1;
@@ -7669,15 +7812,12 @@ static s32 portXhairPrecise(void)
 
 static void portDrawTargetPlus(s32 *gdl)
 {
-    extern f32 portAimReachX(void);
-    extern f32 g_bondviewSceneWideFactor;
     Gfx *g = (Gfx *) *gdl;
     f32 reachx = portAimReachX();
     f32 fx = g_CurrentPlayer->crosshair_angle.f[0];
     f32 fy = g_CurrentPlayer->crosshair_angle.f[1];
     f32 xs = 1.0f; /* screen-square px -> native x units (SPAN: 1 / wide) */
-    extern s32 portPlayerCrosshairColor(s32 player); /* video.c: the player's own with 2+ players */
-    s32 chcol = portPlayerCrosshairColor(get_cur_playernum()); /* midas.ini crosshair_color (or the player's), -1 = vanilla */
+    s32 chcol = portSeatCrosshairColor(get_cur_playernum()); /* midas.ini crosshair_color (or the player's), -1 = vanilla */
     const s32 precise = portXhairPrecise();
     s32 i;
 
@@ -7689,6 +7829,10 @@ static void portDrawTargetPlus(s32 *gdl)
     }
     g = portHudScaleBegin(g, fx, fy);   /* HUD Scale: about the aim point */
 
+    if (portCoopHudScaleOn())
+    {   /* Co-Op 2P: the plus grows about the aim point (G_HUDSCALE_EXT) */
+        PORT_HUD_SCALE(g, PORT_COOP_HUD_SCALE, fx, fy);
+    }
     gDPPipeSync(g++);
     gDPSetCycleType(g++, G_CYC_1CYCLE);
     gDPSetRenderMode(g++, G_RM_XLU_SURF, G_RM_XLU_SURF2);
@@ -7752,8 +7896,6 @@ static void portDrawTargetPlus(s32 *gdl)
         }
         if (precise && x0q >= 0 && y0q >= 0 && x1q > x0q)
         {
-            extern Gfx *portRectPreciseTag(Gfx *gdl, f32 ulx, f32 uly, f32 lrx, f32 lry,
-                                           s32 iulx, s32 iuly, s32 ilrx, s32 ilry); /* bondwalk2.c */
             const f32 yf = (fy + (f32) dy) * 4.0f;
 
             g = portRectPreciseTag(g, (fx + (f32) dx * xs) * 4.0f, yf, (fx + (f32) (dx + 1) * xs) * 4.0f, yf + 4.0f,
@@ -7764,23 +7906,31 @@ static void portDrawTargetPlus(s32 *gdl)
 
     gDPPipeSync(g++);
     g = portHudScaleEnd(g);
+    if (portCoopHudScaleOn())
+    {
+        PORT_HUD_SCALE_OFF(g);
+    }
     if (reachx > 1.001f)
     {
         PORT_HUD_ANCHOR_OFF(g);
     }
     *gdl = (s32) g;
 }
-#endif
 
-void gunDrawSight(s32 *gdl) {
+/* PORT: sp54's address goes out as a Gfx ** (texSelect, the sight draws), so it
+ * must be pointer-wide or those 8-byte stores run into the next local. */
+void gunDrawSight(intptr_t *gdl) {
 
-    s32 sp54;
+    intptr_t sp54;
     f32 xypos[2];
     f32 halfedxy[2];
 
-#ifndef TARGET_N64
+    if (portMultiRegime() && (g_stopPlayFlag || g_gameOverFlag))
+    {   /* PORT: the match is over - aim held through its end kept the sight up over the score card
+         * (Murk 2026-12-16) */
+        return;
+    }
     {
-        extern s32 portAlwaysCrosshair(void); /* video.c: midas.ini [display] always_crosshair; weak 0 headless */
 
         if (g_CurrentPlayer->gunsightmode == GUNSIGHTREASON_NOTAIMING
             && g_CurrentPlayer->mpmenuon == FALSE
@@ -7791,14 +7941,10 @@ void gunDrawSight(s32 *gdl) {
             return;
         }
     }
-#endif
     if ((g_CurrentPlayer->gunsightmode == 0) && (g_CurrentPlayer->mpmenuon == FALSE)) {
         sp54 = *gdl;
-#ifndef TARGET_N64
         { /* GE_XHAIRDBG: name the crosshair's IMAGE so the renderer's draw
            * lines can be matched to it by address. Printed once. */
-            extern char *getenv(const char *);
-            extern int printf(const char *, ...);
             static s32 said;
 
             if (!said && getenv("GE_XHAIRDBG") != NULL)
@@ -7810,15 +7956,11 @@ void gunDrawSight(s32 *gdl) {
                        (unsigned) crosshairimage->format, (unsigned) crosshairimage->depth);
             }
         }
-#endif
-#ifndef TARGET_N64
         {   /* Per-player sight colour: a player whose colour differs from the
              * pool's draws from a copy tinted for it (port_textures.c), by
              * repointing the sight's SETTIMG at that copy. */
-            extern s32 portPlayerCrosshairColor(s32 player);
-            extern const void *portTexCrosshairCopyFor(s32 rgb);
             Gfx *from = (Gfx *) sp54;
-            const s32 want = portPlayerCrosshairColor(get_cur_playernum());
+            const s32 want = portSeatCrosshairColor(get_cur_playernum());
 
             texSelect(&sp54, crosshairimage, 4, 0, 0);
             if (want != portCrosshairColor())
@@ -7836,30 +7978,24 @@ void gunDrawSight(s32 *gdl) {
                 }
             }
         }
-#else
-        texSelect(&sp54, crosshairimage, 4, 0, 0);
-#endif
 
         xypos[0] = g_CurrentPlayer->crosshair_angle.f[0];
         xypos[1] = g_CurrentPlayer->crosshair_angle.f[1];
         halfedxy[0] = 16.0f;
         halfedxy[1] = 16.0f;
-
-#ifdef TARGET_N64 /* PORT: Ratio is HUD Centering on PC - the sight is never squeezed */
-        if (get_screen_ratio() == SCREEN_RATIO_16_9) {
-            halfedxy[0] = halfedxy[0] * 0.75f;
+        if (portCoopHudScaleOn())
+        {   /* Co-Op 2P: the sight grows about the aim point with the rest of the HUD */
+            halfedxy[0] *= PORT_COOP_HUD_SCALE;
+            halfedxy[1] *= PORT_COOP_HUD_SCALE;
         }
-#endif
+
 #ifdef VERSION_EU
         halfedxy[1] = halfedxy[1] * g_GunSightAspectRatio;
 #endif
-#ifndef TARGET_N64
         { /* Wide mouse aim (bondview2.c portAimReachX): outside the 4:3 band
            * the pinned texrect mapping can't draw the sight, so draw it in the
            * window mapping (PORT_HUD_ANCHOR_SPAN) at the unpinned x with the
            * half-width divided by the wide factor. Skipped when the reach is 1. */
-            extern f32 portAimReachX(void);
-            extern f32 g_bondviewSceneWideFactor;
             f32 reachx = portAimReachX();
 
             if (reachx > 1.001f)
@@ -7878,7 +8014,6 @@ void gunDrawSight(s32 *gdl) {
             /* CROSSHAIR COLOUR: bondwalk2.c owns the tint-or-vanilla
              * decision for every crosshair sprite in the game. */
             {
-                extern s32 g_portRectPrecise; /* bondwalk2.c: sub-10.2 sight */
 
                 g_portRectPrecise = portXhairPrecise();
                 portDisplayCrosshairImage((Gfx **) &sp54, xypos, halfedxy, 0x20, 0x20, 0x6E,
@@ -7897,9 +8032,6 @@ void gunDrawSight(s32 *gdl) {
                 sp54 = (s32) agdl;
             }
         }
-#else
-        display_image_at_position(&sp54, &xypos, &halfedxy, 0x20, 0x20, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0x6E, (crosshairimage->level > 0), 0);
-#endif
         *gdl = sp54;
     }
 }
@@ -7927,6 +8059,18 @@ void inc_cur_civilian_casualties(void)
 
 s32 get_civilian_casualties(void)
 {
+    if (portCoopActive())
+    {   /* CO-OP: the team's count, so "lose no more than N scientists" allows
+         * N in all, not N each */
+        s32 total = 0;
+        s32 p;
+
+        for (p = 0; p < getPlayerCount(); p++)
+        {
+            total += g_playerPlayerData[p].killed_civilians;
+        }
+        return total;
+    }
     return g_playerPerm->killed_civilians;
 }
 
@@ -7942,7 +8086,8 @@ void increment_num_kills_display_text_in_MP(void)
     g_playerPerm->kill_count += 1;
     g_CurrentPlayer->kills_this_life += 1;
 
-    if (getPlayerCount() < 2) { return; }
+    if (!portMultiRegime()) { return; }
+    if (portCoopActive()) { return; }   /* Co-Op: no "kill count" message (Murk: "remove the kill counter from coop") */
 
     mission_time = getMissiontimer();
     sprintf(&buffer, aSD, langGet(getStringID(LGUN, GUN_STR_DA_KILLCOUNT)), g_playerPerm->kill_count); // "kill count"
@@ -8012,7 +8157,7 @@ void increment_num_deaths(void)
 {
 	char buffer[256];
     g_CurrentPlayer->deathcount = (s32) (g_CurrentPlayer->deathcount + 1);
-    if (getPlayerCount() >= 2)
+    if (portRegimeCount() >= 2)
     {
         if (g_CurrentPlayer->deathcount == 1)
         {
@@ -8042,7 +8187,7 @@ void increment_num_suicides_display_MP(void) {
     s32 currentTime;
 
     g_CurrentPlayer->num_suicides += 1;
-    if (getPlayerCount() >= 2) {
+    if (portRegimeCount() >= 2) {
 
         currentTime = getMissiontimer();
 
@@ -8142,3 +8287,81 @@ const f32 g_CasingMaxMatrixTranslation = 30000.0f;
 #if VERSION_EU
 const f32 g_GunSightAspectRatio = 25.0f / 21.0f;
 #endif
+
+/**
+ * PAD EXTRAS (input_pc.c): how a gun feels on the trigger, for DualSense
+ * adaptive triggers and impulse-trigger rumble. 0 none (hands, knives, thrown
+ * weapons, gadgets), 1 semi-auto, 2 single shot, 3 automatic, 4 heavy.
+ */
+s32 portWeaponFeel(s32 item)
+{
+    switch (item)
+    {
+    case ITEM_WPPK: case ITEM_WPPKSIL: case ITEM_TT33: case ITEM_RUGER:
+    case ITEM_SILVERWPPK: case ITEM_GOLDWPPK: case ITEM_FLAREPISTOL:
+        return 1;
+    case ITEM_GOLDENGUN: case ITEM_SNIPERRIFLE: case ITEM_TASER:
+        return 2;
+    case ITEM_SKORPION: case ITEM_AK47: case ITEM_UZI: case ITEM_MP5K: case ITEM_MP5KSIL:
+    case ITEM_SPECTRE: case ITEM_M16: case ITEM_FNP90: case ITEM_LASER: case ITEM_WATCHLASER:
+        return 3;
+    case ITEM_SHOTGUN: case ITEM_AUTOSHOT: case ITEM_GRENADELAUNCH: case ITEM_ROCKETLAUNCH: case ITEM_TANKSHELLS:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+/* --- gadget use per pass (Co-Op) ----------------------------------------
+ * The datathief / door decoder / bomb defuser / floppy / tape "use" (the
+ * GUN_ANIM_STATE_USE_ITEM branch) picks its object with propFindForInteract,
+ * which walks the on-screen list of the render pass that built it. Solo, the
+ * move tick and the single pass agree. With two or more players the move
+ * ticks run before the passes and the list is the last pass's from the frame
+ * before - another player's view whenever the shuffle put that player last.
+ * The use is made in the user's own pass instead (lv.c, beside the use
+ * button's interact). GE_GADGETNOW=1: the old immediate use, for an A/B. */
+static s8 s_PortGadgetPending[MAX_PLAYER_COUNT];
+
+s32 portGadgetUseDefer(void)
+{
+    static s32 now = -1;
+    const s32 pn = get_cur_playernum();
+
+    if (now < 0)
+    {
+        const char *e = getenv("GE_GADGETNOW");
+
+        now = (e != NULL && e[0] == '1') ? 1 : 0;
+    }
+    if (now || portRegimeCount() < 2 || pn < 0 || pn >= MAX_PLAYER_COUNT)
+    {
+        return 0;
+    }
+    s_PortGadgetPending[pn] = 1;
+    return 1;
+}
+
+void portGadgetUseNow(void)
+{
+    PropRecord *prop = propFindForInteract();
+
+    if (prop != NULL)
+    {
+        prop->obj->state |= 0x40;
+        /* CO-OP: the level script then asks about this player */
+        chrCoopNoteGadgetUse((ObjectRecord *) prop->obj);
+    }
+}
+
+/* lv.c lvlRender: this player's pass, after propsTick built its list */
+void portGadgetUsePass(void)
+{
+    const s32 pn = get_cur_playernum();
+
+    if (pn >= 0 && pn < MAX_PLAYER_COUNT && s_PortGadgetPending[pn])
+    {
+        s_PortGadgetPending[pn] = 0;
+        portGadgetUseNow();
+    }
+}

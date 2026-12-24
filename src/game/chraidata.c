@@ -801,7 +801,9 @@ u8 m_RemoveSelf[] = {
 
 /*D:8003744C */
 /* global ai lists (glists) */
-AIListRecord g_GlobalAILists[] = {
+/* PORT: room for a cart's longer table (GoldenEye Tower Project adds id 253);
+ * cartconst.c serves the cart's lists over it at every load */
+AIListRecord g_GlobalAILists[64] = {
     {m_AimAtBond               , GAILIST_AIM_AT_BOND},
     {m_DeadAI                  , GAILIST_DEAD_AI},
     {m_StandardGuard           , GAILIST_STANDARD_GUARD},
@@ -824,8 +826,12 @@ AIListRecord g_GlobalAILists[] = {
 };
 
 
-/*D:800374E4 Also happens to be the same indices as levelID */
-char *setup_text_pointers[] = {
+/* PORT: room for a cart's longer list (Tournament Edition: 109 level ids at
+ * 0x80054910, every MP setup renamed - romdata_tables.c cdataSetupNames);
+ * port_setup_name_count is the live count prop.c's setup load is bounded by
+ * (stock: LEVELID_MAX + 2, the `slti 59` in the setup loader). */
+s32 port_setup_name_count = LEVELID_MAX + 2;
+char *setup_text_pointers[128] = {
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, "UsetupsevbunkerZ",
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,"UsetupsiloZ",
     "UsetupsevbunkerZ","UsetupstatueZ","UsetupcontrolZ","UsetuparchZ","UsetuptraZ",
@@ -836,6 +842,7 @@ char *setup_text_pointers[] = {
     "UsetupoatZ","UsetupearZ","UsetupleeZ","UsetuplipZ","UsetuplenZ","UsetupwaxZ",
     "UsetuppamZ", NULL, NULL
 };
+
 
 
 

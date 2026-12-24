@@ -1,8 +1,6 @@
 #include <ultra64.h>
 #include <math.h>
-#ifndef TARGET_N64
 #include <stdio.h> /* MP bring-up spawn log */
-#endif
 #include <bondtypes.h>
 #include <boss.h>
 #include <fr.h>
@@ -160,6 +158,7 @@
 #define FLOAT_TEN_B 10.00f
 
 #include "bondview_internal.h"
+#include "port_game.h"
 
 
 // bss
@@ -296,6 +295,7 @@ f32 camera_transition_timer = 0;
 s32 intro_camera_index = 1;
 //D:800364AC
 struct SetupIntroSwirl *g_IntroSwirl = NULL;
+s32 g_PortIntroSwirlCount = 0; /* swirl records in a row at g_IntroSwirl (bondview_r.c) */
 //D:800364B0
 s32 is_timer_active = 1;
 //D:800364B4
@@ -534,7 +534,12 @@ struct firing_anim_struct firing_animation_groups[][6] = {
      {&D_80030660[4], 0, 0.5, 0.0, -1.0},
      {&D_80030660[5], 0, 0.5, 0.0, -1.0},
      {&D_80030660[8], 0, 0.5, 0.0, -1.0},
-     {&D_80030660[8], 0, 0.5, 0.0, -1.0},
+     /* PORT: Rare's table has [8] (aim, running left) here too - every other
+      * group has [9] (aim, running right) in this slot, the one playerTick
+      * picks for speedsideways < 0, so a dual-wielding MP opponent strafing
+      * that way played the run-left animation and moonwalked. Vanilla data,
+      * a copy-paste slip; the N64 build keeps it. */
+     {&D_80030660[9], 0, 0.5, 0.0, -1.0},
      {crouched_doubles_firing_animation_group1, 0, 0.1, 37.0, 47.0}}
  };
 
@@ -729,7 +734,6 @@ void transform3Dto2DCoords(coord3d *in, coord2d *out)
     out->x = (g_CurrentPlayer->c_screenleft + g_CurrentPlayer->c_halfwidth) - (in->x * inv_z * g_CurrentPlayer->c_recipscalex);
 }
 
-#ifndef TARGET_N64
 /* WIDESCREEN aim mapping: the wide 3D projection spreads x across the whole
  * window while the pinned 2D layer (crosshair, HUD) compresses it into the
  * centred 4:3 band, and crosshair_angle/field_FFC stay in PINNED coords, so any
@@ -751,7 +755,6 @@ f32 bondviewAimPinX(f32 x) /* perspective coord -> same window pixel in pinned 2
         + 0.5f * (f32) bondviewGetCurrentPlayerViewportWidth();
     return cx + (x - cx) * g_bondviewSceneWideFactor;
 }
-#endif
 
 void transform3Dto2DWithZScaling(coord3d *in, coord3d *out)
 {
@@ -875,13 +878,11 @@ s32 sub_GAME_7F078414(void) {
 void currentPlayerSetViewToWorldMtxf(Mtxf *matrix) {
     g_CurrentPlayer->field_10EC = g_CurrentPlayer->viewtoworldmtxf;
     g_CurrentPlayer->viewtoworldmtxf = matrix;
-#ifndef TARGET_N64
     /* STEREO PANNING: the one place the view->world matrix is installed, so
      * the one place the sfx listener can be snapshotted from the camera the
      * player is actually looking through. propobj.c copies it out - this
      * matrix lives in the per-frame dynAllocateMatrix pool. */
     portSndSetListener(matrix);
-#endif
 }
 
 Mtxf *currentPlayerGetViewToWorldMtxf(void) {
@@ -1258,7 +1259,6 @@ bool camIsPosInScreenBox(coord3d *pos, f32 margin, bbox2d *box)
 
 
 //split here makes sense to have the pd split make sense
-#ifndef TARGET_N64
 #include "stan.h"
 
 /**
@@ -1279,7 +1279,7 @@ bool camIsPosInScreenBox(coord3d *pos, f32 margin, bbox2d *box)
  * The room tests are skipped at a match's first spawn (the table isn't valid
  * yet). If no pad qualifies, any pad is chosen at random.
  */
-static u8 sPortStartpadVis[4][0x10];
+static u8 sPortStartpadVis[MAX_PLAYER_COUNT][0x10];
 
 /** lv.c, per player after bgRoomVisibilityRelated: refresh that player's row. */
 void portStartpadVisibilityUpdate(void)
@@ -1406,7 +1406,6 @@ static s32 portMpSafestSpawn(s32 me)
     }
     return randomGetNext() % startpadcount;
 }
-#endif
 
 s32 bondviewGetRandomSpawnPadIndex(void)
 {
@@ -1426,22 +1425,28 @@ s32 bondviewGetRandomSpawnPadIndex(void)
     player_num = get_cur_playernum();
     player_count = getPlayerCount();
     enemy_nearby = TRUE;
+    if (get_is_ramrom_flag() == 0)
+    {   /* PORT: Capture the Flag spawns a team at its own flag (game_modes.c) */
+        extern s32 portModeSpawnPad(s32 seat);
+        const s32 own = portModeSpawnPad(player_num);
+
+        if (own >= 0)
+        {
+            return own;
+        }
+    }
 #ifdef DEBUG
     osSyncPrintf("choosing a start pad for player %d\n", player_num);
 #endif
-#ifndef TARGET_N64
     { /* RANDOM SPAWNS (Multiplayer Options): with the option on, AX's safest
        * spawn (portMpSafestSpawn, above) replaces Rare's in-turn pad walk,
        * except during demo playback, which must pick pads the vanilla way. */
-        extern s32 portMpRandomSpawns(void); /* video.c; weak 0 headless */
-        extern s32 get_is_ramrom_flag(void);
 
-        if (player_count >= 2 && startpadcount > 0 && portMpRandomSpawns() && get_is_ramrom_flag() == 0)
+        if (portRegimeCount() >= 2 && !portCoopActive() && startpadcount > 0 && portMpRandomSpawns() && get_is_ramrom_flag() == 0)   /* a deathmatch rule: never Co-Op */
         {   /* AX's safest spawn (above) in place of Rare's walk */
             return portMpSafestSpawn(player_num);
         }
     }
-#endif
 
     // loop pads until no enemy is within 1000 units
     for (attempt_num = 0; enemy_nearby && (attempt_num < startpadcount);)

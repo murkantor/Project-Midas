@@ -32,7 +32,6 @@ void alCSeqNew(ALCSeq *seq, u8 *ptr)
 {
     u32         i,tmpOff,flagTmp;
 
-#ifndef TARGET_N64
     /* PORT: the midi header is big-endian and read here as whole u32s, so swap
      * it in place exactly once. A real division is always <= 0xFFFF, so a huge
      * value means it is still unswapped (this keeps alCSeqNewMarker's re-entry
@@ -70,7 +69,6 @@ void alCSeqNew(ALCSeq *seq, u8 *ptr)
             }
         }
     }
-#endif
 
     /* load the seqence pointed to by ptr   */
     seq->base = (ALCMidiHdr*)ptr;

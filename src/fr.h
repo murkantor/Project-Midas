@@ -218,6 +218,9 @@ void viSet800232A0(s32 arg0);
 Gfx *viClearZBufCurrentPlayer(Gfx *gdl);
 Gfx *viSetupCurrentPlayerView(Gfx *gdl);
 void viGetZRange(f32 *zrange);
+/* PORT: prototypes for fr.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+u16 viGetPerspNorm(void);
+
 #endif
 
 

@@ -8,17 +8,16 @@ license, reproduced here as its terms require.
   Fast3D renderer (port/fast3d)      MIT         every build
   Khronos platform header            MIT-style   every build
     (port/fast3d/glad)
-  SDL2                               zlib        every build (SDL2.dll /
-                                                 libSDL2)
+  SDL3                               zlib        every build (SDL3.dll /
+                                                 libSDL3)
   SDL_GameControllerDB               zlib        every release
     (tools/gamecontrollerdb.txt)
   SpectNetIDE (Z80 opcode comments   MIT         every build
     in src/game/spectrum_hw.h)
   inflate.c by Mark Adler            public      every build (src/inflate,
                                      domain      src/game/zlib.c)
-  ENet                               MIT         netplay builds
-  Perfect Dark decompilation         MIT         netplay builds (via the
-                                                 Perfect Dark netplay fork)
+  stb_truetype by Sean Barrett       public      every build
+    (port/external/stb)              domain
   gzip 1.2.4 (tools/gzipsrc)         GPL-2.0+    build tools only, not shipped
   puff (tools/extractor)             zlib        build tools only, not shipped
   armips (tools/armips.cpp)          MIT         build tools only, not shipped
@@ -77,10 +76,10 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 MATERIALS OR THE USE OR OTHER DEALINGS IN THE MATERIALS.
 
 
-SDL2
+SDL3
 ----
 Simple DirectMedia Layer
-Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
+Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
 
 This software is provided 'as-is', without any express or implied
 warranty. In no event will the authors be held liable for any damages
@@ -152,32 +151,6 @@ inflate.c -- Not copyrighted 1992 by Mark Adler
 The decompressors in src/inflate/inflate.c and src/game/zlib.c are derived
 from that public domain inflate.c by Mark Adler, not from the GPL parts of
 gzip.
-
-
-ENet
-----
-MIT License
-
-Copyright (c) 2018 Lee Salzman, Vladyslav Hrytsenko, Dominik Madarász,
-Stanislav Denisov
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 
 Perfect Dark decompilation

@@ -3,6 +3,8 @@
 #include <PR/os.h>
 #include <PR/region.h>
 #include "rmon.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include <string.h>
 // data
 //D:8004EAC0
 s32 D_8004EAC0 = 0;

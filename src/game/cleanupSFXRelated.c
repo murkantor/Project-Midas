@@ -3,12 +3,9 @@
 #include <PR/libaudio.h>
 #include "bondview.h"
 
-#ifndef TARGET_N64
 #include <stdio.h>
-#endif
 
 void cleanupSFXRelated(void) {
-#ifndef TARGET_N64
     /* Always-on diagnostic: what the tank handles held at unload */
     if (g_TankSfxState[0] != 0 || g_TankSfxState[1] != 0)
     {
@@ -16,7 +13,6 @@ void cleanupSFXRelated(void) {
                 (void *) g_TankSfxState[0], g_TankSfxState[0] ? (int) sndGetPlayingState(g_TankSfxState[0]) : -1,
                 (void *) g_TankSfxState[1], g_TankSfxState[1] ? (int) sndGetPlayingState(g_TankSfxState[1]) : -1);
     }
-#endif
     if (g_TankSfxState[0] != 0)
     {
         if (sndGetPlayingState(g_TankSfxState[0]) != AL_STOPPED)

@@ -11,6 +11,9 @@
 #include "game/bondview.h"
 #include "game/viewport.h"
 #include "game/dyn.h"
+#include "port_game.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+extern double atof(const char *); /* libc; the hosted <stdlib.h> clashes with game headers */
 #ifdef ENABLE_USB
 #include "usb.h"
 #endif
@@ -215,9 +218,17 @@ void viInitBuffers(void)
     zbufDeallocate();
 
     for (i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT * 2; i++)
-    {
-        p1[i] = 0;
-        p2[i] = 0;
+    {   /* PORT: only a byte that is not zero is written - a framebuffer
+         * nothing has drawn into (a headless server: never) keeps its pages
+         * untouched, no RAM for them (2026-11-20). Both end the same: zero. */
+        if (p1[i] != 0)
+        {
+            p1[i] = 0;
+        }
+        if (p2[i] != 0)
+        {
+            p2[i] = 0;
+        }
     }
 }
 
@@ -706,17 +717,34 @@ Gfx *viSetupCurrentPlayerView(Gfx *gdl)
 
     // Create both a floating-point matrix for the CPU side and a fixed-point matrix for the RSP.
     g_viProjectionMatrix = dynAllocateMatrix();
-#ifndef TARGET_N64
     { /* GE_GLFARX=n (diag): scale ONLY the projection far plane - zrange (portal/room
        * culls, fog params) stays vanilla - to isolate GL far-plane clipping */
-        extern char *getenv(const char *);
         static f32 glfarx = -1.0f;
         if (glfarx < 0.0f) { const char *e = getenv("GE_GLFARX"); glfarx = (e != NULL) ? (f32) atof(e) : 1.0f; if (glfarx < 1.0f) glfarx = 1.0f; }
-        guPerspectiveF(g_viProjectionMatrixF, &g_viPerspNorm, g_ViBackData->fovy, g_ViBackData->aspect, g_ViBackData->znear, g_ViBackData->zfar * glfarx, 1.0f);
+#define specmenuFarScale() 1.0f
+        extern s32 portOrthoActive(void);
+        extern void portOrthoProjection(f32 mf[4][4], f32 aspect, f32 scale);
+        extern f32 D_800364CC;   /* bondview.c: the world scale the camera uses */
+
+        if (portOrthoActive())
+        {   /* GE_ORTHO (harness_ortho.c): a top-down map capture's box */
+            static s32 vplogged;
+
+            if (!vplogged)
+            {   /* the 3D's rectangle in the game's screen, for the capture's mapping */
+                vplogged = 1;
+                printf("ge: ortho: view %dx%d at %d,%d in a %dx%d screen (buf %dx%d), game aspect %.4f\n",
+                       (int) g_ViBackData->viewx, (int) g_ViBackData->viewy, (int) g_ViBackData->viewleft,
+                       (int) g_ViBackData->viewtop, (int) viGetX(), (int) viGetY(), (int) g_ViBackData->bufx,
+                       (int) g_ViBackData->bufy, (double) g_ViBackData->aspect);
+            }
+            portOrthoProjection(g_viProjectionMatrixF, g_ViBackData->aspect, D_800364CC);
+            g_viPerspNorm = 0xFFFF;
+        }
+        else
+        guPerspectiveF(g_viProjectionMatrixF, &g_viPerspNorm, g_ViBackData->fovy, g_ViBackData->aspect, g_ViBackData->znear,
+                       g_ViBackData->zfar * glfarx * specmenuFarScale(), 1.0f);
     }
-#else
-    guPerspectiveF(g_viProjectionMatrixF, &g_viPerspNorm, g_ViBackData->fovy, g_ViBackData->aspect, g_ViBackData->znear, g_ViBackData->zfar, 1.0f);
-#endif
     guMtxF2L(g_viProjectionMatrixF, g_viProjectionMatrix);
 
     /** 
@@ -764,22 +792,27 @@ Gfx *viFillScreen(Gfx *gdl)
     return gdl;
 }
 
+extern s32 portViewPlayerCount(void);   /* player.c: 1 while a Co-Op cutscene is full screen */
+
 Gfx *viSetupScreensForNumPlayers(Gfx *gdl)
 {
+    s32 first = get_player_position_in_shuffled(get_cur_playernum()) == 0;
+    s32 solo = portViewPlayerCount() == 1;
+
     gDPSetCycleType(gdl++, G_CYC_FILL);
     gDPSetScissor(gdl++, G_SC_NON_INTERLACE, 0, 0, viGetX(), viGetY());
     gDPSetFillColor(gdl++, ((GPACK_RGBA5551(0,0,0,1) << 16) | GPACK_RGBA5551(0,0,0,1)));
 
     if (viGetViewTop() > 0)
     {
-        if (get_player_position_in_shuffled(get_cur_playernum()) == 0)
+        if (first)
         {
             gDPFillRectangle(gdl++, 0, 0, (viGetX() - 1), (viGetViewTop() - 1));
             gDPPipeSync(gdl++);
         }
     }
 
-    if (getPlayerCount() == 1)
+    if (solo)
     {
         if ((viGetViewTop() + viGetViewHeight()) < viGetY())
         {
@@ -787,9 +820,14 @@ Gfx *viSetupScreensForNumPlayers(Gfx *gdl)
             gDPPipeSync(gdl++);
         }
     }
+    else if (portPlayerWindowsActive())
+    {
+        /* Player Windows (video.c): each view goes to a window of its own, so
+         * the dividers and the empty 3P quadrant are never on screen */
+    }
     else
     {
-        if (get_player_position_in_shuffled(get_cur_playernum()) == 0)
+        if (first)
         {
             if ((viGetViewTop() + viGetViewHeight() + viGetViewHeight()) < viGetY())
             {
@@ -800,15 +838,18 @@ Gfx *viSetupScreensForNumPlayers(Gfx *gdl)
             gDPFillRectangle(gdl++, 0, ((SCREEN_HEIGHT / 2) - 1), (viGetX() - 1), (SCREEN_HEIGHT / 2));
             gDPPipeSync(gdl++);
 
-            if (getPlayerCount() >= 3)
+            if (portViewPlayerCount() >= 3)
             {
                 /* PC WIDESCREEN: the vertical divider must track the live
-                 * view width (viGetX == SCREEN_WIDTH on N64) */
-                gDPFillRectangle(gdl++, ((viGetX() / 2) - 1), 0, (viGetX() / 2), (viGetY() - 1));
+                 * view width (viGetX == SCREEN_WIDTH on N64). A wide-top 3P
+                 * (player.c portSplitCell) has it under the top view only. */
+                const s32 widetop = portViewPlayerCount() == 3 && portMp3pWideTop();
+
+                gDPFillRectangle(gdl++, ((viGetX() / 2) - 1), widetop ? (SCREEN_HEIGHT / 2) : 0, (viGetX() / 2), (viGetY() - 1));
                 gDPPipeSync(gdl++);
             }
 
-            if (getPlayerCount() == 3)
+            if (portViewPlayerCount() == 3 && !portMp3pWideTop())   /* wide-top: no empty quadrant */
             {
                 gDPFillRectangle(gdl++, ((viGetX() / 2) + 1), ((SCREEN_HEIGHT / 2) + 1), (viGetX() - 1), (viGetY() - 1));
                 gDPPipeSync(gdl++);
@@ -954,14 +995,12 @@ void viGetZRange(f32 *zrange)
 
 Gfx *viSetFillColor(Gfx *gdl, s32 r, s32 g, s32 b)
 {
-#ifndef TARGET_N64
     /* The sky backdrop fill rect loses precision in the RGBA5551 fill colour,
      * so on PC it shows as a visible line against the exact-colour cloud/water
      * fans. Pass the exact 8-bit colour to the renderer in a tagged NOOP that
      * must sit directly before the SETFILLCOLOR. */
     gImmp1(gdl++, G_NOOP,
            0x46000000u | (((u32) r & 0xFF) << 16) | (((u32) g & 0xFF) << 8) | ((u32) b & 0xFF));
-#endif
 
     if (g_viColorOutputMode != COLORMODE_32BIT)
     {

@@ -4,11 +4,15 @@
 #include "vtxstore.h"
 #include "propobj.h"
 #include "model.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "chrai.h"
+#include "lv.h"
+#include "player.h"
 
 // unsure if these structs are defined as something else, elsewhere
 struct unk_09B7A0_struct_parent {
     Vertex* unk00;
-    s32 unk04;
+    uintptr_t unk04;   /* PORT: the owning object's address (vtxstore_allocate arg2) */
     s32 unk08;
     s16 unk0C;
     s16 unk0E;
@@ -75,7 +79,7 @@ void sub_GAME_7F09B820(void)
 
     tmp = 0x5DC;
 
-    if (getPlayerCount() >= 2)
+    if (portRegimeCount() >= 2)
     {
         dword_CODE_bss_8007A0D0 = 0xBB8;
         dword_CODE_bss_8007A0D4 = 0x50;
@@ -107,7 +111,7 @@ void sub_GAME_7F09B820(void)
     dword_CODE_bss_8007A0D8 *= 2;
     dword_CODE_bss_8007A0DC *= 2;
 
-    tmp = 0x14;
+    tmp = sizeof(struct unk_09B7A0_struct_parent); /* 0x14 on N64; wider with 8-byte pointers */
     dword_CODE_bss_8007A0E8 = mempAllocBytesInBank(dword_CODE_bss_8007A0D4 * tmp, MEMPOOL_STAGE);
     dword_CODE_bss_8007A0E0 = mempAllocBytesInBank(dword_CODE_bss_8007A0D0 * 0x10, MEMPOOL_STAGE);
     dword_CODE_bss_8007A0EC = mempAllocBytesInBank(dword_CODE_bss_8007A0DC * tmp, MEMPOOL_STAGE);
@@ -176,9 +180,7 @@ void vtxstoreFixRefs(Vertex* find, Vertex* replacement)
 
                     if (find == rwdata->DisplayListCollisions.Vertices)
                     {
-#ifndef TARGET_N64
                         { extern void portPartCacheVerticesFreed(const void *vtx); portPartCacheVerticesFreed(find); }
-#endif
                         rwdata->DisplayListCollisions.Vertices = replacement;
                     }
                     break;
@@ -290,7 +292,7 @@ void sub_GAME_7F09BBBC(void)
 * PD name: vtxstore_allocate
 * Description: Allocation for batches within the storage space
 */
-s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3) 
+Vertex *vtxstore_allocate(s32 arg0, s32 type, uintptr_t arg2, s32 arg3)
 {
     s16* var_t3;
     s16 temp_t2;
@@ -303,18 +305,6 @@ s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
     struct unk_09B7A0_struct_parent* var_t0;
 
     switch (type) {
-#ifdef TARGET_N64
-        case 0xCCCC:
-            var_t0 = dword_CODE_bss_8007A0E8;
-            var_t3 = &word_CODE_bss_8007A0F0;
-            var_a2 = ((s16 *)&dword_CODE_bss_8007A0D4)[1];
-            break;
-        case 0xB0B:
-            var_t0 = dword_CODE_bss_8007A0EC;
-            var_t3 = &word_CODE_bss_8007A0F2;
-            var_a2 = ((s16 *)&dword_CODE_bss_8007A0DC)[1];
-            break;
-#else
         /* PORT: halfword [1] of an s32 is the value on big-endian but zero on
          * little-endian, which made the record limit read 0 and destroyed props
          * shrink instead of crumpling; read the value properly. */
@@ -328,7 +318,6 @@ s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
             var_t3 = &word_CODE_bss_8007A0F2;
             var_a2 = (s16) dword_CODE_bss_8007A0DC;
             break;
-#endif
         default:
             return 0;
     }
@@ -384,7 +373,7 @@ s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
         } else {
             *var_t3 -= temp_t2;
         }
-        return (s32)var_t0[var_a1].unk00;
+        return var_t0[var_a1].unk00;
     }
     return 0;
 }
@@ -396,9 +385,7 @@ s32 vtxstore_allocate(s32 arg0, s32 type, s32 arg2, s32 arg3)
 * Description: Either deforming a vertex or frees a vertex (deallocation)
 */
 void sub_GAME_7F09C044(Vertex* arg0) {
-#ifndef TARGET_N64
     { extern void portPartCacheVerticesFreed(const void *vtx); portPartCacheVerticesFreed(arg0); } /* GPU-retained parts keyed on this buffer (roc_hooks.c) */
-#endif
     s16* var_t2;
     struct unk_09B7A0_struct_parent* var_a3;
     s16 var_a1;

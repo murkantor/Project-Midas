@@ -2,7 +2,15 @@
 #include "math_asinacos.h"
 #include "math_asinfacosf.h"
 
-f32 acosf(f32 cosinef)
+/* PORT: not exported, see PORT_NOEXPORT in src/str.c (this acosf/asinf
+ * replaced libm's for every shared library in the process) */
+#if defined(__ELF__)
+#define PORT_NOEXPORT __attribute__((visibility("hidden")))
+#else
+#define PORT_NOEXPORT
+#endif
+
+PORT_NOEXPORT f32 acosf(f32 cosinef)
 {
     s16 cosines;
 
@@ -17,7 +25,7 @@ f32 acosf(f32 cosinef)
     return (acos(cosines) * M_PI_F) / 65535.0f;
 }
 
-f32 asinf(f32 sinef)
+PORT_NOEXPORT f32 asinf(f32 sinef)
 {
     s16 sines;
 

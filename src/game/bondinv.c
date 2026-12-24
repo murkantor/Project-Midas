@@ -10,6 +10,45 @@
 #include "lv.h"
 #include <bondtypes.h>
 
+/* CO-OP MISSION ITEMS (docs/port/coop.md; Murk: "if the object is in one
+ * player's inventory the other player can use it (like the key in Runway to
+ * access the plane)").
+ *
+ * Nothing is copied between inventories where a check can ask instead: the
+ * door key test, "has the prop" (objectives, AI collected-object) and the
+ * GoldenEye key test look through EVERY player's inventory, so a key or
+ * document works for the team wherever it sits. Two things cannot be asked
+ * for and are handed round instead:
+ * - gadgets held by item id (ITEM_BOMBCASE..ITEM_KEYBOLT: decoder, camera,
+ *   safe cracker...), which a player has to equip to use - a pickup gives one
+ *   to every player;
+ * - what a player holds when they die: respawning empties the inventory, so
+ *   their props and gadgets go back in after it (bondinvCoopKeep/Restore).
+ * The setup's item names (PROPDEF_RENAME) are parsed under one player, so in
+ * Co-Op they live on one team list. */
+static s32 s_CoopSharing;                       /* a hand-round or team ask in progress */
+static textoverride *s_CoopTextOverrides;       /* the team's item names */
+
+#define COOP_KEEP_MAX 30
+static PropRecord *s_CoopKeptProps[COOP_KEEP_MAX];
+static s32 s_CoopKeptPropCount;
+static s8 s_CoopKeptItems[COOP_KEEP_MAX];
+static s32 s_CoopKeptItemCount;
+
+static s32 bondinvCoopTeamItem(ITEM_IDS item)
+{
+    return (item >= ITEM_BOMBCASE) && (item <= ITEM_KEYBOLT);
+}
+
+/** lv.c, at every stage load */
+void bondinvCoopStageReset(void)
+{
+    s_CoopTextOverrides = NULL;
+    s_CoopSharing = 0;
+    s_CoopKeptPropCount = 0;
+    s_CoopKeptItemCount = 0;
+}
+
 void bondinvReinitInv(void)
 {
     s32 i;
@@ -22,6 +61,56 @@ void bondinvReinitInv(void)
     g_CurrentPlayer->ptr_inventory_first_in_cycle = NULL;
     g_CurrentPlayer->textoverrides                = NULL;
     g_CurrentPlayer->equipcuritem                 = ITEM_UNARMED;
+}
+
+/** Co-Op respawn (bondview2.c mp_respawn_handler): note the current player's
+ * props and team gadgets before bondinvReinitInv empties the inventory... */
+void bondinvCoopKeep(void)
+{
+    InvItem *first = g_CurrentPlayer->ptr_inventory_first_in_cycle;
+    InvItem *item  = first;
+
+    s_CoopKeptPropCount = 0;
+    s_CoopKeptItemCount = 0;
+
+    while (item)
+    {
+        if (item->type == INV_ITEM_PROP && s_CoopKeptPropCount < COOP_KEEP_MAX)
+        {
+            s_CoopKeptProps[s_CoopKeptPropCount++] = item->type_inv_item.type_prop.prop;
+        }
+        else if (item->type == INV_ITEM_WEAPON && bondinvCoopTeamItem(item->type_inv_item.type_weap.weapon)
+                 && s_CoopKeptItemCount < COOP_KEEP_MAX)
+        {
+            s_CoopKeptItems[s_CoopKeptItemCount++] = item->type_inv_item.type_weap.weapon;
+        }
+
+        item = item->next;
+
+        if (item == first)
+        {
+            break;
+        }
+    }
+}
+
+/** ...and put them back after it. */
+void bondinvCoopRestore(void)
+{
+    s32 i;
+
+    for (i = 0; i < s_CoopKeptPropCount; i++)
+    {
+        bondinvAddPropToInv(s_CoopKeptProps[i]);
+    }
+    s_CoopSharing = 1;   /* the team has these already */
+    for (i = 0; i < s_CoopKeptItemCount; i++)
+    {
+        bondinvAddInvItem(s_CoopKeptItems[i]);
+    }
+    s_CoopSharing = 0;
+    s_CoopKeptPropCount = 0;
+    s_CoopKeptItemCount = 0;
 }
 
 /**
@@ -821,9 +910,37 @@ bool bondinvHasGoldenGun(void)
     return bondinvHasInvItem(ITEM_GOLDENGUN);
 }
 
+/** Co-Op: the GoldenEye key in THIS player's own inventory */
+bool bondinvCoopHasGEKeySelf(void)
+{
+    bool has;
+
+    s_CoopSharing = 1;
+    has = bondinvHasGEKey();
+    s_CoopSharing = 0;
+    return has;
+}
+
 bool bondinvHasPropInInv(PropRecord *prop)
 {
     InvItem *item = g_CurrentPlayer->ptr_inventory_first_in_cycle;
+
+    if (portCoopActive() && !s_CoopSharing)
+    {   /* objectives and the AI ask about the team */
+        const s32 self = get_cur_playernum();
+        s32 i;
+        bool has = FALSE;
+
+        s_CoopSharing = 1;
+        for (i = 0; i < getPlayerCount() && !has; i++)
+        {
+            set_cur_player(i);
+            has = bondinvHasPropInInv(prop);
+        }
+        set_cur_player(self);
+        s_CoopSharing = 0;
+        return has;
+    }
 
     while (item)
     {

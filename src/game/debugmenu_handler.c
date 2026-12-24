@@ -3,13 +3,16 @@
 #include "initgamedata.h"
 #include <boss.h>
 #include <fr.h>
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bondinv.h"
+#include "bondview.h"
+#include "debugmenu.h"
+#include "gun.h"
+#include "player.h"
+#include "cartconst.h" /* CART_K: constants this cart's code holds (cartconst.c) */
 
 #ifndef DEBUG
-    #ifdef TARGET_N64
-        #define osSyncPrintf()
-    #else
         #define osSyncPrintf(...) /* PC: gcc requires variadic for arg'd calls */
-    #endif
 #endif
 #if defined(LEFTOVERDEBUG)
 
@@ -1091,6 +1094,12 @@ s32 get_debug_enable_agent_levels_flag(void) {
 }
 
 s32 get_debug_enable_all_levels_flag(void) {
+    /* a cart whose flag function returns a constant (`li v0, 1`: every level
+     * open) instead of the debug flag - cartconst.c */
+    if (CARTK(CK_ALL_LEVELS_FLAG) != CK_NONE)
+    {
+        return CARTK(CK_ALL_LEVELS_FLAG);
+    }
 #if defined(LEFTOVERDEBUG)
     return debug_enable_all_levels_flag;
 #else

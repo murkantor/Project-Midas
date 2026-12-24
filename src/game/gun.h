@@ -206,11 +206,7 @@ typedef struct WeaponStats
  * whole-gun recoil kick never played. Always index it by big-endian byte
  * position.
  */
-#ifdef TARGET_N64
-#define GUNSTAT_B44(stats, i) ((stats)->b44[(i)])
-#else
 #define GUNSTAT_B44(stats, i) ((s8)((u32)(stats)->RecoilSpeed >> (24 - 8 * (i))))
-#endif
 
 typedef struct AmmoStats {
     /**
@@ -329,7 +325,7 @@ u16 *get_ptr_short_watch_text_for_item(ITEM_IDS item);
 
 s32 bondwalkItemHasAmmo(ITEM_IDS item);
 
-void gunDrawSight(s32 *gdl);
+void gunDrawSight(intptr_t *gdl);
 
 WeaponStats *get_ptr_item_statistics(ITEM_IDS item);
 
@@ -344,6 +340,18 @@ void gunSetSightVisible(s32 reason, s32 visible);
 s32 get_max_ammo_for_type(s32);
 void give_cur_player_ammo(s32, s32);
 s8 bondwalkItemGetAutomaticFiringRate(ITEM_IDS item);
+
+/* Fire-cycle cadence, docs/port/fire-rate-cadence.md. GUN_FIRE_CADENCE is the
+ * console sim tick in fields (the ~3.1 measured across the shipped demos, and
+ * the 3.0 already pinned for guard aim and Bond's throws); GUN_FIRE_MIN_CYCLE
+ * is the floor the shot cycle gets when a weapon authors no timing of its own,
+ * in fields - 4 is the figure the watch-laser fix established, which spans the
+ * console's ~6-field two-tick shot cycle once the state hops are counted. */
+#define GUN_FIRE_CADENCE   3
+#define GUN_FIRE_MIN_CYCLE 4
+s32 portGunFireCadence(void);
+s32 portGunCycleFloor(void);
+
 void inc_cur_civilian_casualties(void);
 void increment_num_kills_display_text_in_MP(void);
 f32 gunItemGetDestructionAmount(ITEM_IDS item);
@@ -404,10 +412,25 @@ Gfx *set_enviro_fog_for_items_in_solo_watch_menu(Gfx *gdl, ITEM_IDS itemid, Mtxf
 void gunRenderCasings(Gfx **gdl);
 void gunRenderFirstPersonGunModels(Gfx **gdl);
 Gfx *generate_ammo_total_microcode(Gfx *gdl);
-#ifndef TARGET_N64
 s32 portGadgetHudNameShown(void); /* gadget name drawn in the left-hand ammo slot (joy_port whitelist) */
 s32 portMissionTimerShown(void); /* solo mission timer under that slot - lifts the bottom-left message too */
 s32 gunWeaponFovLaunch(s32 handnum, coord3d *spawnpos, coord3d *aimdir); /* gunfire.c: Weapon FOV, a projectile leaves the drawn gun */
-#endif
+
+/* PORT: prototypes for gun.c / gunfire.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+ModelFileHeader *get_ptr_itemheader_in_hand(GUNHAND hand);
+u8 *getPlayerWeaponBufferForHand(GUNHAND hand);
+Gfx *sub_GAME_7F061E18(Gfx *gdl, BeamRecord *flash, s32 arg2);
+f32 get_vertical_position_solo_watch_menu_main_page_for_item(ITEM_IDS item);
+f32 get_lateral_position_solo_watch_menu_main_page_for_item(ITEM_IDS item);
+f32 get_depth_on_solo_watch_menu_page_for_item(ITEM_IDS item);
+f32 get_xrotation_solo_watch_menu_for_item(ITEM_IDS item);
+f32 get_yrotation_solo_watch_menu_for_item(ITEM_IDS item);
+u16 *get_ptr_first_title_line_item(ITEM_IDS item);
+u16 *get_ptr_second_title_line_item(ITEM_IDS item);
+u16 *get_ptr_long_watch_text_for_item(ITEM_IDS item);
+f32 get_horizontal_offset_on_solo_watch_menu_for_item(ITEM_IDS item);
+f32 get_vertical_offset_on_solo_watch_menu_for_item(ITEM_IDS item);
+f32 get_depth_offset_solo_watch_menu_inventory_page_for_item(ITEM_IDS item);
+Gfx *gunDrawWatchAmmoDisplay(Gfx *gdl);
 
 #endif

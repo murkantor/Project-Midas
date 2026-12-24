@@ -20,6 +20,11 @@
 #include "mp_music.h"
 #include "file.h"
 #include "assets/obseg/text/LmpmenuE.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bg.h"
+#include "fr.h"
+#include "port_game.h"
+#include "game_internal.h"
 
 #ifdef REFRESH_PAL
 #define MPMENU_YOFF 8   /* PAL: every text row sits 8 pixels lower */
@@ -335,8 +340,6 @@ void mpwatchSetStopPlayFlag(void)
 }
 
 
-
-#ifndef TARGET_N64
 #include <string.h> /* memset */
 #include "port_mpstats.h"
 
@@ -353,15 +356,23 @@ s32 get_points_for_mp_player(s32 playernum);
  * themselves stay the kill score, because the kill limit (lv.c) and the score
  * screen read get_points_for_mp_player directly. */
 /* the scoreboard's sides: teams in any scenario, else Rare's holder flag */
-#ifndef TARGET_N64
 #define MPMENU_SIDE(p) portMpColourSide(p)
-#else
-#define MPMENU_SIDE(p) g_playerPlayerData[p].have_token_or_goldengun
-#endif
+
+/* another player's row color on the score screen: their own team's (four teams); Rare's
+ * two holder sides (Flag Tag, the Golden Gun) keep same / other */
+static s32 mpmenuSideColour(s32 p, s32 same, s32 other, s32 cur)
+{
+    static const s32 normal[PORT_MP_TEAMS] = { RED_NORMAL, BLUE_NORMAL, TEAMGREEN_NORMAL, GOLD_NORMAL };
+
+    if (portMpTeamsOn())
+    {
+        return normal[portMpTeamOf(p) & (PORT_MP_TEAMS - 1)];
+    }
+    return (MPMENU_SIDE(p) == MPMENU_SIDE(cur)) ? same : other;
+}
 
 static s32 portMpRankScore(s32 playernum)
 {
-    extern s32 portMpLives(void);
     const s32 points = get_points_for_mp_player(playernum);
     const s32 sc = get_scenario();
     s32 j;
@@ -387,13 +398,13 @@ static s32 portMpRankScore(s32 playernum)
 
 static void portMpStatsGather(s32 player_count, s32 duration, const struct AwardMetrics *metrics)
 {
-    struct PortMpMatchLine lines[4];
-    s32 scores[4];
+    struct PortMpMatchLine lines[MAX_PLAYER_COUNT];
+    s32 scores[MAX_PLAYER_COUNT];
     s32 best = 0;
     s32 i;
     s32 j;
 
-    for (i = 0; i < player_count && i < 4; i++)
+    for (i = 0; i < player_count && i < MAX_PLAYER_COUNT; i++)
     {
         scores[i] = portMpRankScore(i);
         if (i == 0 || scores[i] > best)
@@ -401,7 +412,7 @@ static void portMpStatsGather(s32 player_count, s32 duration, const struct Award
             best = scores[i];
         }
     }
-    for (i = 0; i < player_count && i < 4; i++)
+    for (i = 0; i < player_count && i < MAX_PLAYER_COUNT; i++)
     {
         struct PortMpMatchLine *m = &lines[i];
         const struct player_data *pd = &g_playerPlayerData[i];
@@ -431,6 +442,44 @@ static void portMpStatsGather(s32 player_count, s32 duration, const struct Award
     }
     portMpStatsRecord(lines, player_count, duration / 60);
 }
+
+#if MAX_PLAYER_COUNT > 4
+/* 8-player online: Rare's mpFind* compare four values; above four players
+ * the same pick (max or min, a coin flip on a tie) runs over every seat.
+ * Four or fewer keep Rare's calls (and their random draws) exactly. */
+static s32 portAwardPick(s32 n, const struct AwardMetrics *m, u32 off, s32 isfloat, s32 wantmax)
+{
+    s32 best = 0;
+    s32 i;
+
+    for (i = 1; i < n; i++)
+    {
+        const u8 *a = (const u8 *) &m[i] + off;
+        const u8 *b = (const u8 *) &m[best] + off;
+        const f64 va = isfloat ? (f64) *(const f32 *) a : (f64) *(const s32 *) a;
+        const f64 vb = isfloat ? (f64) *(const f32 *) b : (f64) *(const s32 *) b;
+
+        if (wantmax ? (va > vb) : (va < vb))
+        {
+            best = i;
+        }
+        else if (va == vb && (randomGetNext() & 1))
+        {
+            best = i;
+        }
+    }
+    return best;
+}
+/* player_count 1: a one-seat online deathmatch (docs/port/netplay-oneseat.md) -
+ * Rare's mpFind* always weigh seat 1 against seat 0, here an unset metrics[1]:
+ * the only player takes every award it qualifies for, with no random draw */
+#define PORT_AWARD(fn, wantmax, isfloat, field) \
+    ((player_count < 2) ? 0 : (player_count > 4) \
+        ? portAwardPick(player_count, metrics, (u32) ((uintptr_t) &metrics[0].field - (uintptr_t) &metrics[0]), isfloat, wantmax) \
+        : fn(player_count, metrics[0].field, metrics[1].field, metrics[2].field, metrics[3].field))
+#else
+#define PORT_AWARD(fn, wantmax, isfloat, field) \
+    fn(player_count, metrics[0].field, metrics[1].field, metrics[2].field, metrics[3].field)
 #endif
 
 void mpCalculateAwards(bool gameoverdelay)
@@ -443,7 +492,7 @@ void mpCalculateAwards(bool gameoverdelay)
     s32 prev_player_num;
     s32 duration;
 
-    struct AwardMetrics metrics[4];
+    struct AwardMetrics metrics[MAX_PLAYER_COUNT];
 
     player_count = getPlayerCount();
     duration = getMissiontimer();
@@ -522,86 +571,86 @@ void mpCalculateAwards(bool gameoverdelay)
     set_cur_player(prev_player_num);
 
     // Choose which players are eligible for which awards
-    i = mpFindMaxInt(player_count, metrics[0].num_suicides, metrics[1].num_suicides, metrics[2].num_suicides, metrics[3].num_suicides);
+    i = PORT_AWARD(mpFindMaxInt, 1, 0, num_suicides);
 
     if (metrics[i].num_suicides > 0)
     {
         metrics[i].awards |= AWARD_MOSTSUICIDAL;
     }
 
-    i = mpFindMinInt(player_count, metrics[0].num_shots, metrics[1].num_shots, metrics[2].num_shots, metrics[3].num_shots);
+    i = PORT_AWARD(mpFindMinInt, 0, 0, num_shots);
 
     if (metrics[i].num_shots < 100)
     {
         metrics[i].awards |= AWARD_WHONEEDSAMMO;
     }
 
-    i = mpFindMinFloat(player_count, metrics[0].body_armor_pickups, metrics[1].body_armor_pickups, metrics[2].body_armor_pickups, metrics[3].body_armor_pickups);
+    i = PORT_AWARD(mpFindMinFloat, 0, 1, body_armor_pickups);
 
     if (metrics[i].body_armor_pickups <= 2.0f)
     {
         metrics[i].awards |= AWARD_WHERESTHEARMOUR;
     }
 
-    i = mpFindMaxFloat(player_count, metrics[0].body_armor_pickups, metrics[1].body_armor_pickups, metrics[2].body_armor_pickups, metrics[3].body_armor_pickups);
+    i = PORT_AWARD(mpFindMaxFloat, 1, 1, body_armor_pickups);
 
     if (metrics[i].body_armor_pickups > 6.0f)
     {
         metrics[i].awards |= AWARD_ACNEGATIVE10;
     }
 
-    i = mpFindMaxInt(player_count, metrics[0].num_headshots, metrics[1].num_headshots, metrics[2].num_headshots, metrics[3].num_headshots);
+    i = PORT_AWARD(mpFindMaxInt, 1, 0, num_headshots);
 
     if (metrics[i].num_headshots > 0)
     {
         metrics[i].awards |= AWARD_MARKSMANSHIP;
     }
 
-    i = mpFindMaxFloat(player_count, metrics[0].ks_ratio, metrics[1].ks_ratio, metrics[2].ks_ratio, metrics[3].ks_ratio);
+    i = PORT_AWARD(mpFindMaxFloat, 1, 1, ks_ratio);
 
     if (metrics[i].ks_ratio > 0.0f)
     {
         metrics[i].awards |= AWARD_MOSTPROFESSIONAL;
     }
 
-    i = mpFindMaxFloat(player_count, metrics[0].kd_ratio, metrics[1].kd_ratio, metrics[2].kd_ratio, metrics[3].kd_ratio);
+    i = PORT_AWARD(mpFindMaxFloat, 1, 1, kd_ratio);
 
     if (metrics[i].kd_ratio > 0.0f)
     {
         metrics[i].awards |= AWARD_MOSTDEADLY;
     }
 
-    i = mpFindMinFloat(player_count, metrics[0].kd_ratio, metrics[1].kd_ratio, metrics[2].kd_ratio, metrics[3].kd_ratio);
+    i = PORT_AWARD(mpFindMinFloat, 0, 1, kd_ratio);
     metrics[i].awards |= AWARD_MOSTHARMLESS;
 
-    i = mpFindMinInt(player_count, metrics[0].time_other_players_on_screen, metrics[1].time_other_players_on_screen, metrics[2].time_other_players_on_screen, metrics[3].time_other_players_on_screen);
+    i = PORT_AWARD(mpFindMinInt, 0, 0, time_other_players_on_screen);
     metrics[i].awards |= AWARD_MOSTCOWARDLY;
 
-    i = mpFindMaxFloat(player_count, metrics[0].avg_km_per_hour, metrics[1].avg_km_per_hour, metrics[2].avg_km_per_hour, metrics[3].avg_km_per_hour);
+    i = PORT_AWARD(mpFindMaxFloat, 1, 1, avg_km_per_hour);
 
     if (metrics[i].avg_km_per_hour > 10.0f)
     {
         metrics[i].awards |= AWARD_MOSTFRANTIC;
     }
 
-    i = mpFindMinInt(player_count, metrics[0].damage_to_backside, metrics[1].damage_to_backside, metrics[2].damage_to_backside, metrics[3].damage_to_backside);
+    i = PORT_AWARD(mpFindMinInt, 0, 0, damage_to_backside);
     metrics[i].awards |= AWARD_MOSTHONORABLE;
 
-    i = mpFindMaxInt(player_count, metrics[0].damage_to_backside, metrics[1].damage_to_backside, metrics[2].damage_to_backside, metrics[3].damage_to_backside);
+    i = PORT_AWARD(mpFindMaxInt, 1, 0, damage_to_backside);
 
     if (metrics[i].damage_to_backside > 0 && (metrics[i].awards & AWARD_MOSTHONORABLE) == 0)
     {
         metrics[i].awards |= AWARD_MOSTDISHONORABLE;
     }
 
-    i = mpFindMaxInt(player_count, metrics[0].longest_inning, metrics[1].longest_inning, metrics[2].longest_inning, metrics[3].longest_inning);
+    i = PORT_AWARD(mpFindMaxInt, 1, 0, longest_inning);
 
     if (metrics[i].longest_inning > 0)
     {
         metrics[i].awards |= AWARD_LONGESTINNINGS;
     }
 
-    i = mpFindMinInt(player_count, metrics[0].shortest_inning, metrics[1].shortest_inning, metrics[2].shortest_inning, metrics[3].shortest_inning);
+    i = PORT_AWARD(mpFindMinInt, 0, 0, shortest_inning);
 
     if (metrics[i].shortest_inning > 0)
     {
@@ -624,9 +673,7 @@ void mpCalculateAwards(bool gameoverdelay)
         }
     }
 
-#ifndef TARGET_N64
     portMpStatsGather(player_count, duration, metrics);
-#endif
 
     // For each player, choose which two awards to actually give them.
     // Note that the first award checked is quad kill, but after that the awards
@@ -675,14 +722,12 @@ void mpCalculateAwards(bool gameoverdelay)
 }
 
 
-#ifndef TARGET_N64
 /* Player 1 ends the match (midas.ini [display] p1_ends_match, default on): player
  * 1's START (only START; A and B still confirm for the presser alone) marks
  * every player finished, so one idle player can't pin the others on the
  * endscreen. Off restores the vanilla all-must-press rule. */
 static s32 mpwatchP1ForcesExit(s32 player_num)
 {
-    extern s32 portMpP1EndsMatch(void); /* video.c; weak 1 headless */
 
     return (player_num == 0) && g_gameOverFlag && portMpP1EndsMatch()
         && joyGetButtonsPressedThisFrame(player_num, START_BUTTON);
@@ -697,7 +742,7 @@ static void mpwatchFinishAllPlayers(s32 player_count)
         g_playerPointers[i]->mpmenumode = MENU_FINISHED;
     }
 }
-#endif
+
 
 void mpwatchMenuTick(void)
 {
@@ -711,13 +756,10 @@ void mpwatchMenuTick(void)
     player_count = getPlayerCount();
     x_centered = joyGetStickXInRange(player_num, -2, 1);
 
-#ifndef TARGET_N64
     { /* Port binds in the MP pause menu: like the frontend menus and solo
        * watch, the Port `use` bind counts as A and either inventory bind as B,
        * so Port-bind players can confirm and back out.
      * Only while this player's menu is up, so an in-play use tap still reaches the door. */
-        extern s32 portJoyPortUseMenuPressed(s32 pad);
-        extern s32 portJoyPortBackMenuPressed(s32 pad);
 
         if (g_CurrentPlayer->mpmenuon)
         {
@@ -729,9 +771,27 @@ void mpwatchMenuTick(void)
             {
                 portJoyInjectPressed((s8) player_num, B_BUTTON);
             }
+            {   /* watch_prev / watch_next (and up / down) = the D-pad edges, as
+                 * the solo watch does (options.c portWatchMouseTick): the Quit
+                 * confirm, the page arrows and Co-Op's CANCEL / PAUSE / ABORT
+                 * read the D-pad press, so the keyboard could not leave a match */
+                const s32 lr = portJoyPortWatchStep();
+                const s32 ud = portJoyPortWatchStepUpDown();
+
+                if (lr > 0) portJoyInjectPressed((s8) player_num, R_JPAD);
+                else if (lr < 0) portJoyInjectPressed((s8) player_num, L_JPAD);
+                if (ud > 0) portJoyInjectPressed((s8) player_num, D_JPAD);
+                else if (ud < 0) portJoyInjectPressed((s8) player_num, U_JPAD);
+            }
         }
     }
-#endif
+
+    if (portCoopActive())
+    {
+        portCoopWatchTick(player_num);   /* Co-Op's own two pages, above */
+        portCoopWatchArmStep(player_num);
+        return;
+    }
 
     // The player in shuffled position 0 drives down g_gameOverFlag which is both a flag and a timer.
     if (!get_player_position_in_shuffled(player_num) && (g_gameOverFlag >= 2))
@@ -744,13 +804,18 @@ void mpwatchMenuTick(void)
         }
     }
 
-    if (player_count != 1)
+    /* portRegimeCount, not player_count: a one-seat online deathmatch has
+     * getPlayerCount() == 1 but is a multiplayer match (no solo watch), so
+     * the plain count skipped this whole block - START opened nothing and
+     * the match could not be left (Murk 2026-11-08). Offline it is the same. */
+    if (portRegimeCount() != 1)
     {
         // If a player has their pause menu up when they die and the game isn't over, turn their menu off. 
         if ((g_CurrentPlayer->bonddead) && (!g_gameOverFlag))
         {
             g_CurrentPlayer->mpmenuon = FALSE;
             g_CurrentPlayer->healthdisplaytime = 0;
+            portCoopWatchArmStep(player_num);   /* the Modern Watch's arm goes back down (0 = nothing) */
             return;
         }
 
@@ -784,6 +849,18 @@ void mpwatchMenuTick(void)
             if (g_playerPerm->longest_inning < (getMissiontimer() - g_CurrentPlayer->lifestarttime60))
             {
                 g_playerPerm->longest_inning = getMissiontimer() - g_CurrentPlayer->lifestarttime60;
+            }
+
+            if (portModernWatchActive())
+            {   /* MODERN WATCH (proto 69, the host's Watch rule): Co-Op's watch
+                 * and its pages, the player list first. A remote seat's copy
+                 * only moves its arm (its cmd's menu bit, proto 49): its owner
+                 * runs the menu */
+                {
+                    portCoopWatchTick(player_num);
+                }
+                portCoopWatchArmStep(player_num);
+                return;
             }
 
             if (g_CurrentPlayer->mpmenuon != FALSE)
@@ -831,7 +908,6 @@ void mpwatchMenuTick(void)
                         g_CurrentPlayer->mpmenuon = TRUE;
                         g_CurrentPlayer->mpmenumode = MENU_SCORES;
                     }
-#ifndef TARGET_N64
                     /* P1 confirmed first and is now waiting on the others -
                      * a second START ends it for everyone. */
                     else if (mpwatchP1ForcesExit(player_num))
@@ -840,7 +916,6 @@ void mpwatchMenuTick(void)
                         mpwatchFinishAllPlayers(player_count);
                         bossSetLoadedStage(LEVELID_TITLE);
                     }
-#endif
                 }
                 else if (((joyGetButtonsPressedThisFrame(player_num, A_BUTTON | START_BUTTON)) && ((((g_CurrentPlayer->mpmenumode != MENU_EXIT)) && (g_CurrentPlayer->mpmenumode != MENU_EXIT_CONFIRM)) || ((g_CurrentPlayer->mpmenumode == MENU_EXIT_CONFIRM) && (g_CurrentPlayer->mpquitconfirm != 1)))) || (joyGetButtonsPressedThisFrame(player_num, B_BUTTON)))
                 {
@@ -851,12 +926,10 @@ void mpwatchMenuTick(void)
                         menu_count = 0;
                         g_CurrentPlayer->mpmenumode = MENU_FINISHED;
 
-#ifndef TARGET_N64
                         if (mpwatchP1ForcesExit(player_num))
                         {
                             mpwatchFinishAllPlayers(player_count);
                         }
-#endif
 
                         for (i = 0; i < player_count; i++)
                         {
@@ -896,9 +969,11 @@ void mpwatchMenuTick(void)
                         mpwatchPlayBeep();
                         g_CurrentPlayer->mpmenuon = FALSE;
                         g_CurrentPlayer->healthdisplaytime = 0;
-#ifndef TARGET_N64
                         portMpStatsAbandoned();   /* the stats count it as played and abandoned, never won */
-#endif
+                        if (portCoopActive())
+                        {
+                            mission_failed_or_aborted = TRUE;   /* Co-Op: quitting aborts the mission */
+                        }
                         mpCalculateAwards(FALSE);
                     }
                 }
@@ -997,7 +1072,6 @@ const char ascii_pnum_KILLS[] = "%s%d %s";
 const char ascii_pnum_LOSSES[] = "%s%d %s";
 
 
-#ifndef TARGET_N64
 /* TEAMS IN ANY SCENARIO (front.c portMpTeamsOn): every player scores their
  * team's total. Kills score Rare's team way (an enemy +1, a team-mate or
  * yourself -1); Flag Tag adds the team's flag time; You Only Live Twice takes
@@ -1007,6 +1081,7 @@ static s32 portMpTeamPoints(s32 playernum)
 {
     const s32 team = portMpTeamOf(playernum);
     const s32 player_count = getPlayerCount();
+    const s32 seat_total = portSeatTotal();   /* the kill rows of a departed higher seat still count */
     s32 points = 0;
     s32 i, j;
 
@@ -1030,7 +1105,7 @@ static s32 portMpTeamPoints(s32 playernum)
                 break;
 
             default:
-                for (j = 0; j < player_count; j++)
+                for (j = 0; j < seat_total; j++)
                 {
                     if (portMpTeamOf(j) != team)
                     {
@@ -1050,7 +1125,6 @@ static s32 portMpTeamPoints(s32 playernum)
     }
     return points;
 }
-#endif
 
 s32 get_points_for_mp_player(s32 playernum)
 {
@@ -1060,6 +1134,7 @@ s32 get_points_for_mp_player(s32 playernum)
     s32 j;
     s32 points;
 
+
     // The have_token_or_goldengun field is also treated as a team identifier.
     team_or_token = g_playerPlayerData[playernum].have_token_or_goldengun;
 
@@ -1067,16 +1142,28 @@ s32 get_points_for_mp_player(s32 playernum)
 
     points = 0;
 
-#ifndef TARGET_N64
+    if (portModeActive())
+    {
+        return portModePoints(playernum);   /* King of the Hill / Pad Intentions: the hills / pads, never kills (game_modes.c) */
+    }
     if (portMpTeamsOn())
     {
         return portMpTeamPoints(playernum);
     }
-#endif
+    {   /* ONLINE: the kill rows walk every loaded seat (player.c portSeatTotal) -
+         * a kill on a seat that since left, or its kills on you, left the score
+         * when the shown count fell below it. Offline it is player_count. */
+        player_count = portSeatTotal();
+    }
 
     switch (get_scenario())
     {
         case SCENARIO_NORMAL:
+        case SCENARIO_HOTSEAT:   /* PORT: scored as Normal */
+        case SCENARIO_SWOPNPOP:  /* PORT: scored as Normal */
+        case SCENARIO_KOTH:      /* PORT (game_modes.c) */
+        case SCENARIO_PADS:
+        case SCENARIO_CTF:       /* PORT (game_modes.c) */
         case SCENARIO_MWTGG:
         case SCENARIO_LTK:
             for (i = 0; i < player_count; i++)
@@ -1091,7 +1178,7 @@ s32 get_points_for_mp_player(s32 playernum)
                 }
             }
 
-            points += g_playerPlayerData[playernum].killed_gg_owner_count * (player_count - 2);
+            points += g_playerPlayerData[playernum].killed_gg_owner_count * (getPlayerCount() - 2);   /* Rare's weight: the players */
             break;
 
         case SCENARIO_YOLT:
@@ -1136,8 +1223,8 @@ void write_playerrank_to_buffer(char *buffer, s32 playernum)
 {
     s32 scenario;
     s32 count;
-    s32 scores[4];
-    s32 players[4];
+    s32 scores[MAX_PLAYER_COUNT];
+    s32 players[MAX_PLAYER_COUNT];
     s32 tmp;
     s32 i;
     s32 j;
@@ -1147,11 +1234,7 @@ void write_playerrank_to_buffer(char *buffer, s32 playernum)
 
     for (i = 0; i < count; i++)
     {
-#ifndef TARGET_N64
         scores[i] = portMpRankScore(i);   /* Lives: the last standing ranks 1st */
-#else
-        scores[i] = get_points_for_mp_player(i);
-#endif
         players[i] = i;
     }
 
@@ -1187,12 +1270,10 @@ void write_playerrank_to_buffer(char *buffer, s32 playernum)
             break;
         }
     }
-#ifndef TARGET_N64
     if (portMpTeamsOn() && j > 1)
     {
         j = 1;   /* two sides: the losing side is 2nd, in any scenario */
     }
-#endif
 
     switch (j)
     {
@@ -1307,14 +1388,10 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
      * "Rank: 1st" (9 chars + null = 10) straight in - the 4-byte buffer
      * overflowed on every call (multiplayer watch-menu kills/losses/ points
      * screens). */
-#ifdef TARGET_N64
-    char rankbuffer[16];
-#else
     char rankbuffer[48];   /* a profile's name stands where "P1" stood (portProfilePlayerLabel below) */
-#endif
     s32 two_player_x_offset;
     char *text;
-    s32 scores[4];
+    s32 scores[MAX_PLAYER_COUNT];
     s32 i;
     TEXTCOLORS current_colour;
     TEXTCOLORS same_team_colour;
@@ -1339,16 +1416,25 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
     player_count = getPlayerCount();
     self_paused = 0;
  
-    if (player_count == 1)
+    if (portSoloRegime())   /* a 1-seat online Co-Op draws its Co-Op watch page */
     {
         return gdl;
     }
- 
+
+    text = (char *) ascii_MP_watch_menu_BLANK;   /* PORT: a mode the switch below does not list draws nothing */
+
     if (g_CurrentPlayer->mpmenuon)
     {
         gdl = microcode_constructor(gdl);
+        if (portModernWatchActive())
+        {
+            gdl = portCoopWatchDraw(gdl);
+            return combiner_bayer_lod_perspective(gdl);
+        }
     
-        if (player_count == 2)
+        /* 1: a one-seat online deathmatch (net.c netLiveSeatCount) - one
+         * full-width view, centred as 2P's (offline 1 never gets here) */
+        if (player_count <= 2 || portCoopFullViews())
         {
             two_player_x_offset = 80;
         }
@@ -1523,20 +1609,31 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
             {
                 scenario = get_scenario();
                 text = (char *) langGet(getStringID(LMPMENU, MPMENU_STR_1B_SCORES)); /* SCORES */
+                if (scenario == SCENARIO_TLD)
+                {
+                    text = "TIME HELD\n";   /* PORT */
+                }
                 textMeasure(&textheight, &textwidth, text, ptrFontBankGothicChars, ptrFontBankGothic, 0);
                 x = ((viGetViewLeft() + two_player_x_offset) - (textwidth >> 1)) + 80;
                 y = (viGetViewTop() - (textheight >> 1)) + (53 + MPMENU_YOFF);
-                viewleft = viGetX(); 
+                if (scenario == SCENARIO_TLD)
+                {   /* PORT (Murk 2026-12-17: "TIME HELD should be above the first number not below Rank"):
+                     * a row over the first time, as the times are a row apart */
+                    y = viGetViewTop() + (70 - 16 + MPMENU_YOFF);
+                }
+                viewleft = viGetX();
                 h1 = viGetY();
                 gdl = textRender(gdl, &x, &y, text, ptrFontBankGothicChars, ptrFontBankGothic, 0x00ff00b0, viewleft, h1, 0, 0);
- 
-#ifndef TARGET_N64
+
                 if (portMpColourSide(curplayernum) >= 0)
-#else
-                if (((((scenario == SCENARIO_2v2) || (scenario == SCENARIO_3v1)) || (scenario == SCENARIO_2v1)) || (scenario == SCENARIO_TLD)) || (scenario == SCENARIO_MWTGG))
-#endif
                 {
-                    if (MPMENU_SIDE(curplayernum) == 0)
+                    if (MPMENU_SIDE(curplayernum) >= 2)
+                    {   /* PORT: green, gold (the others' rows: mpmenuSideColour) */
+                        current_colour = (MPMENU_SIDE(curplayernum) == 2) ? TEAMGREEN_HIGHLIGHT : GOLD_HIGHLIGHT;
+                        same_team_colour = (MPMENU_SIDE(curplayernum) == 2) ? TEAMGREEN_NORMAL : GOLD_NORMAL;
+                        other_team_colour = RED_NORMAL;
+                    }
+                    else if (MPMENU_SIDE(curplayernum) == 0)
                     {
                         current_colour = RED_HIGHLIGHT;
                         same_team_colour = RED_NORMAL;
@@ -1567,7 +1664,7 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     }
                     else
                     {
-                        q = MPMENU_SIDE(0) == MPMENU_SIDE(curplayernum) ? same_team_colour : other_team_colour;
+                        q = mpmenuSideColour(0, same_team_colour, other_team_colour, curplayernum);
                         colour = q;
                     }
  
@@ -1575,9 +1672,15 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     viewleft = viGetViewLeft();
                     x2 = viGetViewTop();
 
-                    curplayernum == 1 ? (colour = current_colour) : (q = MPMENU_SIDE(1) == MPMENU_SIDE(curplayernum) ? same_team_colour : other_team_colour, colour = q);
+                    curplayernum == 1 ? (colour = current_colour) : (q = mpmenuSideColour(1, same_team_colour, other_team_colour, curplayernum), colour = q);
 
                     gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 80, x2 + (86 + MPMENU_YOFF), scores[1], colour);
+                }
+                else if (player_count == 1)
+                {   /* ONE SEAT (docs/port/netplay-oneseat.md): your own score,
+                     * centred - the 3-4P grid read seats 1-2's scores[], never
+                     * set, and sprintf'd the garbage past its buffer (SIGABRT) */
+                    gdl = display_text_for_playerdata_on_MP_menu(gdl, (viGetViewLeft() + two_player_x_offset) + 80, viGetViewTop() + (70 + MPMENU_YOFF), scores[0], current_colour);
                 }
                 else
                 {
@@ -1590,7 +1693,7 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     }
                     else
                     {
-                        q = MPMENU_SIDE(0) == MPMENU_SIDE(curplayernum) ? same_team_colour : other_team_colour;
+                        q = mpmenuSideColour(0, same_team_colour, other_team_colour, curplayernum);
                         colour = q;
                     }
  
@@ -1604,7 +1707,7 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     }
                     else
                     {
-                        q = MPMENU_SIDE(1) == MPMENU_SIDE(curplayernum) ? same_team_colour : other_team_colour;
+                        q = mpmenuSideColour(1, same_team_colour, other_team_colour, curplayernum);
                         colour = q;
                     }
  
@@ -1618,18 +1721,18 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     }
                     else
                     {
-                        q = MPMENU_SIDE(2) == MPMENU_SIDE(curplayernum) ? same_team_colour : other_team_colour;
+                        q = mpmenuSideColour(2, same_team_colour, other_team_colour, curplayernum);
                         colour = q;
                     }
  
                     gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 64, x2 + (86 + MPMENU_YOFF), scores[2], colour);
  
-                    if (player_count == 4)
+                    if (player_count >= 4)
                     {
                         viewleft = viGetViewLeft();
                         x2 = viGetViewTop();
 
-                        curplayernum == 3 ? (colour = current_colour) : (q = MPMENU_SIDE(3) == MPMENU_SIDE(curplayernum) ? same_team_colour : other_team_colour, colour = q);
+                        curplayernum == 3 ? (colour = current_colour) : (q = mpmenuSideColour(3, same_team_colour, other_team_colour, curplayernum), colour = q);
                         gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 96, x2 + (86 + MPMENU_YOFF), scores[3], colour);
                     }
                 }
@@ -1662,10 +1765,8 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
             // Must remain a comma expression for matching
             h2 = (s32) langGet(getStringID(LMPMENU, MPMENU_STR_1D_KILLS)), /* KILLS */
                 sprintf(rankbuffer, ascii_pnum_KILLS, (char *) q, curplayernum + 1, (char *) h2); /* -> "P<n> KILLS" */
-#ifndef TARGET_N64
             {   /* PORT: the profile's name is shown instead of P1 to P4 in game
                  * - port_profiles.c; NULL = none */
-                extern const char *portProfilePlayerLabel(s32 player);
                 const char *pname = portProfilePlayerLabel(curplayernum);
 
                 if (pname != NULL)
@@ -1673,7 +1774,6 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     snprintf(rankbuffer, sizeof(rankbuffer), "%s %s", pname, (char *) h2);
                 }
             }
-#endif
  
             textMeasure(&textheight, &textwidth, rankbuffer, ptrFontBankGothicChars, ptrFontBankGothic, 0);
             x = ((viGetViewLeft() + two_player_x_offset) - (textwidth >> 1)) + 80;
@@ -1695,6 +1795,10 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 80, h1 + (86 + MPMENU_YOFF), g_playerPlayerData[curplayernum].kill_counts[1], GREEN_NORMAL);
                 }
             }
+            else if (player_count == 1)
+            {   /* ONE SEAT (docs/port/netplay-oneseat.md): nobody else to list -
+                 * the 3-4P grid would show the absent seats 1-2 */
+            }
             else
             {
                 if (curplayernum != 0)
@@ -1712,7 +1816,7 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     viewleft = viGetViewLeft(); h1 = viGetViewTop();
                     gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 64, h1 + (86 + MPMENU_YOFF), g_playerPlayerData[curplayernum].kill_counts[2], GREEN_NORMAL);
                 }
-                if ((player_count == 4) && (curplayernum != 3))
+                if ((player_count >= 4) && (curplayernum != 3))
                 {
                     viewleft = viGetViewLeft(); h1 = viGetViewTop();
                     gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 96, h1 + (86 + MPMENU_YOFF), g_playerPlayerData[curplayernum].kill_counts[3], GREEN_NORMAL);
@@ -1744,10 +1848,8 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
             // Must remain a comma expression for matching.
             h2 = (s32) langGet(getStringID(LMPMENU, MPMENU_STR_1E_LOSSES)), /* LOSSES */
                 sprintf(rankbuffer, ascii_pnum_LOSSES, (char *) q, curplayernum + 1, (char *) h2); /* -> "P<n> LOSSES" */
-#ifndef TARGET_N64
             {   /* PORT: the profile's name is shown instead of P1 to P4 in game
                  * - port_profiles.c; NULL = none */
-                extern const char *portProfilePlayerLabel(s32 player);
                 const char *pname = portProfilePlayerLabel(curplayernum);
 
                 if (pname != NULL)
@@ -1755,7 +1857,6 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     snprintf(rankbuffer, sizeof(rankbuffer), "%s %s", pname, (char *) h2);
                 }
             }
-#endif
  
             textMeasure(&textheight, &textwidth, rankbuffer, ptrFontBankGothicChars, ptrFontBankGothic, 0);
             x = ((viGetViewLeft() + two_player_x_offset) - (textwidth >> 1)) + 80;
@@ -1790,6 +1891,10 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     h1 = viGetViewTop();
                     gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 80, h1 + (86 + MPMENU_YOFF), g_playerPlayerData[1].kill_counts[curplayernum], RED_HIGHLIGHT);
                 }
+            }
+            else if (player_count == 1)
+            {   /* ONE SEAT (docs/port/netplay-oneseat.md): nobody else to list -
+                 * the 3-4P grid would show the absent seats 1-2 */
             }
             else
             {
@@ -1832,7 +1937,7 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                     gdl = display_text_for_playerdata_on_MP_menu(gdl, (viewleft + two_player_x_offset) + 64, h1 + (86 + MPMENU_YOFF), g_playerPlayerData[2].kill_counts[curplayernum], RED_HIGHLIGHT);
                 }
 
-                if (player_count == 4)
+                if (player_count >= 4)
                 {
                     if (curplayernum != 3)
                     {
@@ -1853,19 +1958,6 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
         {
             fav_x_offset = two_player_x_offset;
 
-#ifdef TARGET_N64
-            if (player_count >= 3)
-            {
-                if (curplayernum & 1)
-                {
-                    fav_x_offset = two_player_x_offset - 7;
-                }
-                else
-                {
-                    fav_x_offset = two_player_x_offset + 7;
-                }
-            }
-#endif
             /* PORT: no per-column +/-7 - Weapon of Choice sits centred in every
              * quadrant alike (gunfire.c, "same layout in every quadrant") */
  
@@ -1958,20 +2050,20 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
         }
         gdl = combiner_bayer_lod_perspective(gdl);
     }
+    else if (portCoopActive() && g_pausedFlag)
+    {
+        return portCoopPausedBanner(gdl);
+    }
     else if (((((g_CurrentPlayer->bonddead) && (g_CurrentPlayer->deathanimfinished)) && (g_CurrentPlayer->redbloodfinished)) && (!g_stopPlayFlag)) && (!g_gameOverFlag))
     {
         total_kills_against_current = 0;
  
-        for (m = 0; m < player_count; m++)
+        for (m = 0; m < portSeatTotal(); m++)   /* a departed higher seat's kills too (player.c) */
         {
             total_kills_against_current += g_playerPlayerData[m].kill_counts[curplayernum];
         }
  
-#ifndef TARGET_N64
         if ((portMpLives() == 0) || (total_kills_against_current < portMpLives()))
-#else
-        if ((get_scenario() != SCENARIO_YOLT) || (total_kills_against_current < 2))
-#endif
         {
             gdl = bgScissorCurrentPlayerViewDefault(gdl);
             gdl = microcode_constructor(gdl);

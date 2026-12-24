@@ -25,35 +25,37 @@
  * replaces them. It converts in place in the writable ROM arena, once per file.
  */
 #include <stdio.h>
+#include "port_util.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <ultra64.h>
 #include "bondtypes.h"
+#include "bg.h"
 
 /* port_console.c: same output as the fprintf(stderr, ...) this replaced,
  * plus a silent copy in the tilde console ring (spec section 7). */
 extern void portConLogf(const char *fmt, ...);
 
-static u32 bg_be32(const u8 *p)
-{
-    return ((u32) p[0] << 24) | ((u32) p[1] << 16) | ((u32) p[2] << 8) | (u32) p[3];
-}
+#if UINTPTR_MAX > 0xFFFFFFFFu
+static void romfileBgWiden(u8 *data, u32 size, u32 roomOff, u32 visOff, u32 portalTableOff, const char *name);
+#endif
 
-static void bg_swap4(u8 *p)
-{
-    u8 t = p[0]; p[0] = p[3]; p[3] = t;
-    t = p[1]; p[1] = p[2]; p[2] = t;
-}
-
-static void bg_swap4run(u8 *p, u32 words)
-{
-    while (words--) {
-        bg_swap4(p);
-        p += 4;
-    }
-}
-
-#define BG_MAX_CONVERTED 64
+#define BG_MAX_CONVERTED 256   /* a file not recorded here is byte-swapped again at its next load; carts with about 104 levels exist (romdata_tables.c) */
 static const u8 *bg_converted[BG_MAX_CONVERTED];
 static s32 bg_convertedCount;
+
+/* SOFT RESET INTO ANOTHER CART (romdata.c romdataReload): the list holds
+ * addresses inside the OLD cart's image, and the new one may land at the same
+ * addresses with unconverted bytes. Never for a same-cart reset - that image
+ * stays converted. */
+void portBgSoftReset(void)
+{
+    extern void portWidenForgetBg(void); /* romfile_widen.c: the old image's 64-bit room/portal blocks */
+
+    bg_convertedCount = 0;
+    portWidenForgetBg();
+}
 
 /* Convert a served bg file's front matter to host layout, in place. Returns 1
  * (idempotent - a second call on the same file is a no-op). */
@@ -74,9 +76,9 @@ s32 romfileBgConvert(u8 *data, u32 size, const char *name)
     }
 
     /* header offsets are still big-endian here; strip the 0x0F segment tag */
-    roomOff = bg_be32(data + 4) & 0x00FFFFFFu;
-    portalTableOff = bg_be32(data + 8) & 0x00FFFFFFu;
-    visOff = bg_be32(data + 0xc) & 0x00FFFFFFu;
+    roomOff = portBe32(data + 4) & 0x00FFFFFFu;
+    portalTableOff = portBe32(data + 8) & 0x00FFFFFFu;
+    visOff = portBe32(data + 0xc) & 0x00FFFFFFu;
 
     /* the room binaries begin right after the portal region; find their start
      * from the smallest room-table binary offset (read BE, before the swap) so
@@ -86,7 +88,7 @@ s32 romfileBgConvert(u8 *data, u32 size, const char *name)
         for (o = roomOff; o + 24 <= visOff; o += 24) {
             u32 k;
             for (k = 0; k < 3; k++) {          /* point / pri / sec binary offsets */
-                u32 b = bg_be32(data + o + k * 4) & 0x00FFFFFFu;
+                u32 b = portBe32(data + o + k * 4) & 0x00FFFFFFu;
                 if (b != 0 && b < binStart) {
                     binStart = b;
                 }
@@ -95,12 +97,12 @@ s32 romfileBgConvert(u8 *data, u32 size, const char *name)
     }
 
     /* bg_header: 5 x W4 */
-    bg_swap4run(data, 5);
+    portSwap4Run(data, 5);
 
     /* room_data_table [roomOff, visOff): every field is W4 (3 offsets + f32
      * x/y/z), so the whole span swaps as W4 words */
     if (roomOff <= visOff && visOff <= size) {
-        bg_swap4run(data + roomOff, (visOff - roomOff) / 4u);
+        portSwap4Run(data + roomOff, (visOff - roomOff) / 4u);
         rooms = (visOff - roomOff) / 24u;
     }
 
@@ -109,7 +111,7 @@ s32 romfileBgConvert(u8 *data, u32 size, const char *name)
      * s32 arg (W4). Trailing padding swaps harmlessly (zero). */
     if (visOff <= portalTableOff && portalTableOff <= size) {
         for (o = visOff; o + 8 <= portalTableOff; o += 8) {
-            bg_swap4(data + o + 4);
+            portSwap4Run(data + o + 4, 1);
             vis++;
         }
     }
@@ -121,11 +123,11 @@ s32 romfileBgConvert(u8 *data, u32 size, const char *name)
     portalRegion = size;
     if (portalTableOff <= size) {
         for (o = portalTableOff; o + 8 <= size; o += 8) {
-            if (bg_be32(data + o) == 0) {
+            if (portBe32(data + o) == 0) {
                 portalRegion = o + 8; /* portals begin after the NULL entry */
                 break;
             }
-            bg_swap4(data + o);                    /* offset_portal */
+            portSwap4Run(data + o, 1);                    /* offset_portal */
         }
     }
 
@@ -151,7 +153,7 @@ s32 romfileBgConvert(u8 *data, u32 size, const char *name)
             if (o + span > binStart) {
                 break;
             }
-            bg_swap4run(data + o + 4, n * 3u);
+            portSwap4Run(data + o + 4, n * 3u);
             o += span;
             portals++;
         }
@@ -159,8 +161,70 @@ s32 romfileBgConvert(u8 *data, u32 size, const char *name)
 
     if (bg_convertedCount < BG_MAX_CONVERTED) {
         bg_converted[bg_convertedCount++] = data;
+    } else {
+        portConLogf("ge: romdata: bg %s: the converted list is full (%d) - this file will be converted twice if loaded again\n",
+                name ? name : "?", BG_MAX_CONVERTED);
     }
     portConLogf("ge: romdata: bg %-20s converted (%u rooms, %u vis cmds, %u portals)\n",
             name ? name : "?", rooms, vis, portals);
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    romfileBgWiden(data, size, roomOff, visOff, portalTableOff, name);
+#endif
     return 1;
 }
+
+/* ==== 64-bit: host-layout room and portal tables ======================= */
+
+#include "port_widen.h"
+#if PORT_WIDEN
+/* bg.c reads the room table as bg_room_data[] and the portal table as
+ * bg_portal_data_entry[], both with pointer members, so on 64-bit they cannot
+ * overlay the converted image (24 -> 40 and 8 -> 16 bytes). Copy both into a
+ * pinned host-layout block and point the header words at the copies: the
+ * values inside stay the file's 0x0F offsets, which BG_SEG_TO_PTR resolves as
+ * before, and a word at or above 0x400000 passes through it as a pointer,
+ * which is how bg.c already finds compiled-in tables. The block is keyed by
+ * the image so a stage reload reuses it (the in-place offset_portal rebase in
+ * load_bg_file is then a no-op on the already-real pointers). */
+static void romfileBgWiden(u8 *data, u32 size, u32 roomOff, u32 visOff, u32 portalTableOff, const char *name)
+{
+    u32 rooms = (roomOff <= visOff && visOff <= size) ? (visOff - roomOff) / 24u : 0;
+    u32 portals = 0, o, i, total;
+    u8 *block;
+    bg_room_data *hr;
+    bg_portal_data_entry *hp;
+    u32 w;
+    static s32 announced;
+
+    for (o = portalTableOff; o + 8 <= size; o += 8) {
+        portals++;
+        memcpy(&w, data + o, 4);
+        if (w == 0) {
+            break; /* the NULL terminator is part of the table */
+        }
+    }
+    if (rooms == 0 || portals == 0) {
+        portConLogf("ge: romdata: bg %s: no room or portal table to rebuild - cannot run\n", name ? name : "?");
+        exit(1);
+    }
+    total = rooms * sizeof(bg_room_data) + 16 + portals * sizeof(bg_portal_data_entry);
+    block = (u8 *) portWidenAlloc(PORT_WIDEN_TAG_BG, (u32) (uintptr_t) data, total, "bg tables");
+    hr = (bg_room_data *) block;
+    for (i = 0; i < rooms; i++) {
+        portWidenCopy(&hr[i], data + roomOff + i * 24, &kLayout_bg_room_data, 24);
+    }
+    hp = (bg_portal_data_entry *) (block + ((rooms * sizeof(bg_room_data) + 15u) & ~15u));
+    for (i = 0; i < portals; i++) {
+        portWidenCopy(&hp[i], data + portalTableOff + i * 8, &kLayout_bg_portal_data_entry, 8);
+    }
+    w = (u32) (uintptr_t) hr;
+    memcpy(data + 4, &w, 4);
+    w = (u32) (uintptr_t) hp;
+    memcpy(data + 8, &w, 4);
+    if (!announced) {
+        announced = 1;
+        portConLogf("ge: romdata: 64-bit: bg room/portal tables are rebuilt in host layout (first: %s, %u rooms, %u portals)\n",
+                name ? name : "?", rooms, portals);
+    }
+}
+#endif

@@ -18,15 +18,9 @@
  * MSB-first bitfield position (top nibble, >>12) but GCC packs LSB-first, so
  * the compiled-in stan data holds it in the low nibble. One macro handles both
  * packings; the N64 arm expands to the original expression. */
-#ifdef TARGET_N64
-#define STAN_PTCOUNT(tailhalf) (((tailhalf) >> 12) & 0xf)
-/* nibble of mid.half by its IDO shift (special=12, r=8, g=4, b=0) */
-#define STAN_MID_NIB(half, ido_shift) (((half) >> (ido_shift)) & 0xF)
-#else
 #define STAN_PTCOUNT(tailhalf) ((tailhalf) & 0xf)
 /* GCC packs the bitfields LSB-first: every nibble position mirrors */
 #define STAN_MID_NIB(half, ido_shift) (((half) >> (12 - (ido_shift))) & 0xF)
-#endif
 
 #define STAN_TAIL_POINT_COUNT(tile) (tile->tail.half & 0xF)/*canonically getsides()*/
 #define STAN_TAIL_C(tile) ((tile->tail.half >> 0x04) & 0xF)
@@ -118,4 +112,7 @@ struct StandTilePoint *stanMatchTileName(char *id);
 s32 isPointInsideTriStandTileUnscaled_Maybe(struct StandTile *tile, f32 p_x, f32 p_z);
 s32 sub_GAME_7F0B21B0(StandTile **tileStack, f32 target_x, f32 target_z, f32 radius, s32 *rooms, s32 *count_rtn, s32 bufMax);
 StandTile *stanFindTileBelowPos(coord3d *pos, u8 *rooms, f32 *yRtn);
+/* PORT: prototypes for stan.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+bool stanTileHasZeroArea(StandTile *tile);
+
 #endif

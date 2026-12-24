@@ -268,9 +268,6 @@ void rspGfxTaskStart(Gfx *firstGdl, Gfx *gdl, s32 arg2, OSMesg rspReplyMsg)
     osWritebackDCacheAll();
 
     /* start graphic task */
-#ifdef TARGET_N64
-    osSendMesg(sched_cmdQ, (OSMesg)sctask, OS_MESG_BLOCK);
-#else
     /* PC (docs/port/phase2-decisions.md D8): the scheduler thread never
      * runs; submit the task directly. This send is the entire graphics
      * pipeline's entry - dropping it silently loses every frame. */
@@ -278,7 +275,6 @@ void rspGfxTaskStart(Gfx *firstGdl, Gfx *gdl, s32 arg2, OSMesg rspReplyMsg)
         extern void schedSubmitTask(OSScTask *t);
         schedSubmitTask(sctask);
     }
-#endif
     
     // Toggles the g_gfxTaskSettingsList to point to altnerate tasks.
     // Depends on first assignment taking place (g_gfxTaskSettingsList = g_gfxTaskSettings[0]).

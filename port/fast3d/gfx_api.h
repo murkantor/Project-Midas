@@ -73,4 +73,44 @@ void gfx_set_framebuffer(int fb, float noise_scale) ;
 void gfx_reset_framebuffer(void);
 void gfx_copy_framebuffer(int fb_dst, int fb_src, int left, int top, int use_back);
 
+/* GE per-player windows (split-screen MP, docs/port/mp-player-options.md):
+ * players 2..N get a window of their own; player 1 keeps the main window.
+ * Window code is in gfx_sdl3.cpp, the frame split in gfx_pc.cpp. Positions
+ * are saved but Wayland cannot place windows, so they may be ignored there. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct GfxPlayerWindowGeom { int32_t x, y, w, h, display; uint8_t fullscreen; uint8_t valid; };
+/* count 0/1 = no extra windows; 2..4 = windows for players 2..count (index =
+ * player number - 1, index 0 unused). initial[] may be NULL; invalid/offscreen
+ * geometry => default size, cascaded next to the main window. Callable from
+ * the sim/main thread at any time; window creation/destruction happens on the
+ * main thread inside handle_events. A re-apply shows windows closed with the
+ * close button again; it never moves a window that already exists. */
+void gfx_player_windows_set(int count, const struct GfxPlayerWindowGeom *initial /* [4] */);
+int  gfx_player_windows_count(void);     /* the count last requested */
+int  gfx_player_windows_active(void);    /* the count whose windows exist and are shown (0 or 2..4); any thread */
+/* current geometry of window `player` (1..3), windowed coordinates even while
+ * fullscreen; returns 0 if none */
+int  gfx_player_window_get_geometry(int player, struct GfxPlayerWindowGeom *out);
+/* called on the SIM thread right before each frame is submitted (video.c
+ * before gfx_run / the render-thread enqueue): the native-space (320x240
+ * coords, same space as viSetViewPosition) rect of each player's view for THIS
+ * frame. count 0 => clone the whole frame to every window. The renderer
+ * carries the rects with the frame (the render thread runs behind the sim). */
+void gfx_player_view_rects_set(int count, const int32_t rects[4][4] /* x,y,w,h per player */);
+/* per-window client size for the game side's per-window aspect pin (player 0 =
+ * main window; a player without a window gets the main window's) */
+void gfx_player_window_dims(int player, uint32_t *w, uint32_t *h);
+/* focus: 1 if ANY of the game's windows has keyboard focus (main thread);
+ * owns_id: 1 if an SDL window id is one of the game's windows (any thread) */
+int  gfx_player_windows_focused(void);
+int  gfx_player_window_owns_id(uint32_t window_id);
+/* the SDL_Window* of player 0 (main) or 1..3, NULL if none (any thread); for
+ * SDL_SetWindowRelativeMouseMode on every window (input_pc.c) */
+void *gfx_player_window_handle(int player);
+#ifdef __cplusplus
+}
+#endif
+
 #endif

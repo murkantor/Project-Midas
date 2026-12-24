@@ -1,20 +1,8 @@
-#ifndef TARGET_N64
 /* PC port: this repo-local header shadows the toolchain's <stddef.h> via -I
  * include; defer to the real one so ptrdiff_t/size_t/offsetof exist. This
  * must happen BEFORE defining _STDDEF_H_ - gcc's stddef.h honours that very
  * guard and would otherwise emit nothing. */
 #include_next <stddef.h>
-#else
-
-#ifndef _STDDEF_H_
-#define _STDDEF_H_
-
-//#define NULL ((void *)0)
-
-//typedef unsigned long size_t;
-
-#endif
-#endif /* TARGET_N64 */
 
 
 #if 0

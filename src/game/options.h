@@ -127,7 +127,7 @@ SCREEN_RATIO_OPTION get_screen_ratio(void);
 
 void set_screen_ratio(SCREEN_RATIO_OPTION ratio_option);
 
-#ifndef TARGET_N64
+#include "port_gbiex.h"   /* G_HUDSCALE_EXT */
 /* PORT: the watch-menu "Ratio" option is "HUD Centering" on PC: 4:3 pins the
  * HUD to the centred band, Wide pushes the edge elements out to the window
  * edges via a one-sided EXT aspect anchor (gfx_pc.cpp gfx_ge_hud_anchor).
@@ -165,6 +165,22 @@ void portHudSlideTick(void);
         (gdl)++; \
     } while (0)
 #define PORT_HUD_ANCHOR_OFF(gdl) PORT_HUD_ANCHOR(gdl, 0)
+/* G_HUDSCALE_EXT (0x4d, gfx_pc.cpp): the 2D rects that follow are drawn `scale`
+ * times larger about the native point (px, py), so an element grows from its
+ * own corner. Co-Op 2P scales the ammo counter, the player label, the pickup
+ * message and the crosshair (Murk asked for larger HUD elements except the top
+ * text boxes and the pause menu; 4x was too big, 2x is solo size for a view
+ * half the window's height). ALWAYS close with
+ * PORT_HUD_SCALE_OFF; a frame starts unscaled. */
+#define PORT_COOP_HUD_SCALE 2.0f
+#define PORT_HUD_SCALE(gdl, scale, px, py) do { \
+        (gdl)->words.w0 = PORT_GBIEX_W0(G_HUDSCALE_EXT) | ((u32) ((scale) * 256.0f) & 0xFFFF); \
+        (gdl)->words.w1 = (((u32) ((s32) (px) * 4) & 0xFFFF) << 16) | ((u32) ((s32) (py) * 4) & 0xFFFF); \
+        (gdl)++; \
+    } while (0)
+#define PORT_HUD_SCALE_OFF(gdl) PORT_HUD_SCALE(gdl, 1.0f, 0, 0)
+s32 portCoopHudScaleOn(void);   /* player.c: Co-Op 2P outside a cutscene */
+s32 portCoopHudPivotX(s32 right); /* player.c: where a scaled corner element grows from, in x */
 s32 hudAnchorsToEdges(void);
 s32 healthAnchorsToEdges(void);   /* the health / armour arcs' own (midas.ini health_wide) */
 s32 hudLayoutWide(void);          /* the radar's anchor: HUD Layout Wide, any player count */
@@ -173,7 +189,6 @@ s32 portHealthIsWide(void);
 s32 portHudScaleOn(void);
 Gfx *portHudScaleBegin(Gfx *gdl, f32 x, f32 y);
 Gfx *portHudScaleEnd(Gfx *gdl);
-#endif
 
 s32 cur_player_get_autoaim(void);
 u32 cur_player_get_lookahead(void);

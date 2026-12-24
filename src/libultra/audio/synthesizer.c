@@ -124,12 +124,19 @@ void alSynNew(ALSynth *drvr, ALSynConfig *c)
     /*
      * build the parameter update list
      */
-    params = alHeapAlloc(hp, c->maxUpdates, sizeof(ALParam));
-    drvr->paramList = 0;
-    for (i = 0; i < c->maxUpdates; i++) {
-        paramPtr= &params[i];
-        paramPtr->next = drvr->paramList;
-        drvr->paramList = paramPtr;
+    /* PORT: every update type must fit a pool slot. Rare padded ALParam to the
+     * 28 bytes of ALStartParamAlt, but with 8-byte pointers the latter is 40
+     * and ALParam 32, so size the slots for the widest. */
+    {
+        size_t stride = sizeof(ALStartParamAlt) > sizeof(ALParam) ? sizeof(ALStartParamAlt) : sizeof(ALParam);
+        u8 *pool = alHeapAlloc(hp, c->maxUpdates, (s32) stride);
+        params = (ALParam *) pool;
+        drvr->paramList = 0;
+        for (i = 0; i < c->maxUpdates; i++) {
+            paramPtr = (ALParam *) (pool + (size_t) i * stride);
+            paramPtr->next = drvr->paramList;
+            drvr->paramList = paramPtr;
+        }
     }
     
     drvr->heap = hp;

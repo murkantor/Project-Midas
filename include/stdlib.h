@@ -1,30 +1,7 @@
-#ifndef TARGET_N64
 /* PC port: this repo-local header shadows the toolchain's <stdlib.h> via -I
  * include; defer to the real one (its div_t typedefs conflict with hosted
  * C++'s <cstdlib>). Must precede the guard define, as with stddef.h. */
 #include_next <stdlib.h>
-#else
-
-#ifndef _STDLIB_H_
-#define _STDLIB_H_
-
-typedef struct lldiv_t
-{
-    long long quot;
-    long long rem;
-} lldiv_t;
-
-typedef struct ldiv_t
-{
-    long quot;
-    long rem;
-} ldiv_t;
-
-lldiv_t lldiv(long long, long long);
-ldiv_t  ldiv(long, long);
-
-#endif
-#endif /* TARGET_N64 */
 
 
 #if 0

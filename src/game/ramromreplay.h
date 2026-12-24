@@ -36,10 +36,8 @@ void iterate_ramrom_entries_handle_camera_out(void);
 void stop_demo_playback(void);
 s32 get_is_reamrom_flag(void);
 u32 check_ramrom_flags(void);
-#ifndef TARGET_N64
 void portPlayRamromDemo(s32 index);
 s32 portRamromPendingSpeedframes(void);
-#endif
 
 #endif
 

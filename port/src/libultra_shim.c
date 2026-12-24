@@ -10,7 +10,7 @@
  *    untouched, which is what boss.c's `while (osRecvMesg(NOBLOCK) == 0)`
  *    drain and joy.c's inverted-polarity polls depend on.
  *  - OS_MESG_BLOCK does not block: it calls portPumpEvents() (weak no-op
- *    here; the fake scheduler provides the real pump) a bounded number of
+ *    in port_weak_defaults.c; the fake scheduler provides the real pump) a bounded number of
  *    times, re-checking the queue after each, then gives up with -1.
  *  - The shim MANUFACTURES the completion messages hardware used to post:
  *    osPiStartDma, osContStartReadData/Query, osSetTimer. That keeps GE's
@@ -18,10 +18,11 @@
  *  - Threads are state-only (nothing ever runs them); VI/SP/DP/cache/TLB
  *    calls record state or do nothing.
  *
- * Status: compile/link-surface verified; runtime behavior lands with the
- * fake scheduler (implementation order item 4).
+ * The pump is pcsched.c's. Also here: the EEPROM save file, osGetTime, and
+ * the virtual controller bank the game reads its pads through.
  */
 #include <string.h>
+#include "port_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -35,8 +36,14 @@
  * exactly what gcc's stdarg.h macros expand to. */
 
 #include <ultra64.h>
+#include "port_video.h"
+#include "port_sched.h"
+#include "port_host.h"
+#include "port_audio.h"
+#include "port_console.h" /* portConIsOpen */
 #include "libultra/io/controller.h" /* OSPifRam + the __osCont/__osSi internal API */
 #include "port_libultra.h"
+#include "joy.h"        /* JOY_SEATS: the virtual pad bank */
 #include "game/file.h"  /* save_data / smallSave: EEPROM import from big-endian saves */
 
 /* port_console.c: same output as the fprintf(stderr, ...) this replaced,
@@ -57,764 +64,8 @@ OSPifRam __osPfsPifRam;              /* PIF-ram mirror; stays zeroed on PC */
  * completions without risking an infinite stall. */
 #define PORT_MQ_PUMP_TRIES 3
 
-/**
- * Weak default: no events to pump until the fake scheduler links its strong
- * definition. With the no-op, BLOCK recv on an empty queue returns -1
- * immediately — honest "nothing will ever arrive" for the phase-2 scaffold.
- */
-/* no window, no message box: a headless build has said it on stderr already */
-__attribute__((weak)) void portShowErrorBox(const char *title, const char *text)
-{
-    (void) title;
-    (void) text;
-}
-
-__attribute__((weak)) void portPumpEvents(void)
-{
-}
-
-/**
- * Weak defaults for the game's widescreen hooks (headless / no video):
- * factor 1.0 = authentic 4:3, scene flag ignored. video.c overrides both.
- */
-__attribute__((weak)) f32 portWideFactor(void)
-{
-    return 1.0f;
-}
-
-__attribute__((weak)) void portSetSceneWide(s32 wide)
-{
-    (void)wide;
-}
-
-__attribute__((weak)) void portSetSceneMp(s32 mp)
-{
-    (void)mp;
-}
-
-__attribute__((weak)) int portHitchMs(void)   /* hitchlog.c: renderer builds only */
-{
-    return 0;
-}
-
-__attribute__((weak)) void portHitchSetMs(int ms)
-{
-    (void) ms;
-}
-
-__attribute__((weak)) s32 portInputPadLookYP1(void)   /* input_pc.c: no pads headless */
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portWatchStatic(void)   /* video.c: [display] watch_static, vanilla on */
-{
-    return 1;
-}
-
-__attribute__((weak)) s32 portFastPause(void)   /* video.c: [display] fast_pause, vanilla off */
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portArmorHud(void)   /* video.c: [display] armor_hud, vanilla off */
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portWeaponFov(void)   /* video.c: [display] weapon_fov, vanilla off (Match View) */
-{
-    return 0;
-}
-
-__attribute__((weak)) void portConsoleSpace(s32 *w, s32 *h)   /* video.c: the console's 2D space */
-{
-    *w = 640;
-    *h = 480;
-}
-
-__attribute__((weak)) void portSetScenePillar(s32 on)   /* video.c: the MP pillarbox frame flag */
-{
-    (void) on;
-}
-
-__attribute__((weak)) f32 portFrameWideFactor(void)
-{
-    return 1.0f;
-}
-
-/** Weak default: no per-viewport MP pin headless (quadrants keep the old
- *  anamorphic/identity aim math); video.c overrides. */
-__attribute__((weak)) s32 portMpPinActive(void)
-{
-    return 0;
-}
-
-/** Weak default: no stick X/Y overlay headless; input_pc.c overrides. */
-__attribute__((weak)) s32 portInputShowInput(void)
-{
-    return 0;
-}
-
-/** Weak default: no mouse headless; input_pc.c overrides (per-tick transfer
- *  of the accumulated poll motion - joy.c joyConsumeSamplesWrapper). */
-__attribute__((weak)) void portInputMouseTickConsume(void)
-{
-}
-
-/** Weak default: pak on every pad headless; input_pc.c overrides per player. */
-__attribute__((weak)) s32 portInputPakPresent(s32 slot)
-{
-    (void) slot;
-    return 1;
-}
-
-/** Weak default: retail LODs headless; video.c overrides from midas.ini. */
-__attribute__((weak)) s32 portHighLod(void)
-{
-    return 0;
-}
-
-/** Weak default: no FPS/TPS overlay headless; video.c overrides. */
-__attribute__((weak)) s32 portVideoShowFps(void)
-{
-    return 0;
-}
-
-/** Weak default: nothing extra unlocked headless; video.c overrides from midas.ini. */
-__attribute__((weak)) s32 portUnlockAll(void)
-{
-    return 0;
-}
-
-/** Weak default: pause pillarbox on (the shipped look); video.c overrides. */
-/** Weak default: no mouse headless, so Auto-Aim is never blocked; video.c overrides. */
-__attribute__((weak)) s32 portMouseBlocksAutoAim(s32 player)
-{
-    (void) player;
-    return 0;
-}
-
-/** Weak defaults: every Classic Mode part on headless, as with no ini; video.c overrides. */
-__attribute__((weak)) s32 portClassicPart(s32 i)
-{
-    (void) i;
-    return 1;
-}
-
-__attribute__((weak)) s32 portClassicHitches(void)
-{
-    return 1;
-}
-
-/** Weak default: no classic pillars headless; video.c overrides. */
-__attribute__((weak)) s32 portClassicPillars(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portPausePillars(void)
-{
-    return 1;
-}
-
-/** Weak default: N64-size HUD headless (no window to measure); video.c overrides. */
-__attribute__((weak)) s32 portHudScaleActive(void)
-{
-    return 0;
-}
-
-/** Weak default: no always-on crosshair (vanilla look); video.c overrides. */
-__attribute__((weak)) s32 portAlwaysCrosshair(void)
-{
-    return 0;
-}
-
-/** Weak default: mission timer on (the port default); video.c overrides. */
-__attribute__((weak)) s32 portMissionTimer(void)
-{
-    return 1;
-}
-
-/** Weak default: drop-shadow strength 100% of vanilla (headless); video.c overrides. */
-__attribute__((weak)) s32 portShadowAlphaPct(void)
-{
-    return 100;
-}
-
-/** Weak default: stereo panning of positional sfx on (the port default);
- * video.c overrides. Headless builds still evaluate it - the null audio
- * path just never renders the pan. */
-__attribute__((weak)) s32 portStereoPan(void)
-{
-    return 1;
-}
-
-/** Weak default: no aim lock (vanilla aiming); video.c overrides. */
-__attribute__((weak)) s32 portAimLock(void)
-{
-    return 0;
-}
-
-/** Weak defaults: multiplayer's own aim lock off, Rare's MP "Aim" row on its
- * default (3 = sight on, auto-aim on); video.c overrides both. */
-__attribute__((weak)) s32 portMpAimLock(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portMpSightAdjust(void)
-{
-    return 3;
-}
-
-/** Weak default: no keyboard, so no key is holding the stick; video.c overrides. */
-__attribute__((weak)) s32 portVideoKbdStickDown(void)
-{
-    return 0;
-}
-
-/** Weak default: no player names in the viewports; video.c overrides. */
-__attribute__((weak)) s32 portMpShowNames(void)
-{
-    return 0;
-}
-
-/** Weak defaults: the vanilla MP spawn (no weapon, pads in turn); video.c overrides. */
-__attribute__((weak)) s32 portMpSpawnWeapon(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portMpRandomSpawns(void)
-{
-    return 0;
-}
-
-/** Weak default: armour pickups kept; video.c overrides. */
-__attribute__((weak)) s32 portMpNoArmorActive(void)
-{
-    return 0;
-}
-
-/** Weak default: LTK Health off; video.c overrides. */
-__attribute__((weak)) s32 portMpLtkHealthActive(void)
-{
-    return 0;
-}
-
-/** Weak default: friendly fire on; video.c overrides. */
-__attribute__((weak)) s32 portMpFriendlyFireOff(void)
-{
-    return 0;
-}
-
-/** Weak default: Rare's six live explosions; video.c overrides. */
-__attribute__((weak)) s32 portExplosionCap(void)
-{
-    return 6;
-}
-
-/** Weak default: head roll kept (vanilla camera); video.c overrides. */
-__attribute__((weak)) s32 portNoHeadRoll(void)
-{
-    return 0;
-}
-
-/** Weak default: P1's START ends the MP match (the port default); video.c overrides. */
-__attribute__((weak)) s32 portMpP1EndsMatch(void)
-{
-    return 1;
-}
-
-/** Weak defaults: no live option bridge headless (port_options.c rows read
- * "n/a"); video.c overrides for the [display] keys. */
-__attribute__((weak)) s32 portVideoOptionGet(const char *key, s32 *out)
-{
-    (void) key;
-    (void) out;
-    return 0;
-}
-
-__attribute__((weak)) s32 portVideoOptionSet(const char *key, s32 value)
-{
-    (void) key;
-    (void) value;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputOptionGet(const char *key, s32 *out)
-{
-    (void) key;
-    (void) out;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputOptionSet(const char *key, s32 value)
-{
-    (void) key;
-    (void) value;
-    return 0;
-}
-
-extern s32 portConIsOpen(void); /* port_console.c - always linked */
-
-/** Weak defaults: no SDL headless, so there are no input devices to pick
- * between - the watch's Controller page offers mouse and keyboard only and
- * every bind reads "n/a". input_pc.c overrides all five. */
-__attribute__((weak)) s32 portInputDeviceCount(void)
-{
-    return 1;
-}
-
-__attribute__((weak)) const char *portInputDeviceLabel(s32 dev)
-{
-    (void) dev;
-    return "Mouse and Keyboard\n";
-}
-
-__attribute__((weak)) s32 portInputDeviceIsRaphnet(s32 dev)
-{
-    (void) dev;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputDeviceBindText(s32 dev, const char *name, char *buf, s32 len)
-{
-    (void) dev;
-    (void) name;
-    (void) buf;
-    (void) len;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputDeviceIniKey(s32 dev, const char *name, char *buf, s32 len)
-{
-    (void) dev;
-    (void) name;
-    (void) buf;
-    (void) len;
-    return 0;
-}
-
-/** Weak default: no keyboard headless, so Escape is never pressed;
- * input_pc.c overrides. Read by front.c (menu back) and bondview2.c (watch). */
-__attribute__((weak)) s32 portEscPressed(void)
-{
-    return 0;
-}
-
-/** Weak default: no keyboard headless, so the classic mode key never fires;
- * video.c overrides. Read by bondview2.c. */
-__attribute__((weak)) s32 portVideoClassicTogglePressed(void)
-{
-    return 0;
-}
-
-/** Weak defaults: no keyboard headless, so Return never holds START; video.c
- * overrides. Consumed by joy.c, read by the solo watch toggles (spec 6). */
-__attribute__((weak)) void portReturnStartTickConsume(void)
-{
-}
-
-__attribute__((weak)) s32 portReturnStartThisTick(void)
-{
-    return 0;
-}
-
-/** Weak defaults: no midas.ini key bridge headless (the console's `set`/`get`
- * for the bind half of the key space); video.c overrides. */
-__attribute__((weak)) s32 portVideoIniSetKey(const char *key, const char *value)
-{
-    (void) key;
-    (void) value;
-    return 0;
-}
-
-__attribute__((weak)) s32 portVideoIniGetKey(const char *key, char *buf, s32 n)
-{
-    (void) key;
-    (void) buf;
-    (void) n;
-    return 0;
-}
-
-/** Weak defaults for the menu overhaul's video.c half when running headless: no
-  * window or resolution list ("locked" is the row's no-choice state),
- * no keyboard or mouse (key capture never takes anything), and no midas.ini (every
- * setting reads video.c's compiled-in default). */
-__attribute__((weak)) s32 portVideoResCount(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portVideoResGet(s32 i, s32 *w, s32 *h)
-{
-    (void) i;
-    (void) w;
-    (void) h;
-    return 0;
-}
-
-__attribute__((weak)) s32 portVideoResCurrent(void)
-{
-    return -1;
-}
-
-__attribute__((weak)) s32 portVideoResLocked(void)
-{
-    return 1;
-}
-
-__attribute__((weak)) s32 portVideoResApply(s32 i)
-{
-    (void) i;
-    return 0;
-}
-
-__attribute__((weak)) void portVideoBindCaptureBegin(void)
-{
-}
-
-__attribute__((weak)) void portVideoBindCaptureCancel(void)
-{
-}
-
-__attribute__((weak)) s32 portVideoBindCaptureTake(char *out, s32 len)
-{
-    (void) out;
-    (void) len;
-    return 0;
-}
-
-__attribute__((weak)) s32 portVideoDeleteEdge(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) void portBindCooldownStart(void)
-{
-}
-
-__attribute__((weak)) s32 portMouseClickPressed(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portMouseMenuPos(f32 *gx, f32 *gy, f32 left, f32 top, f32 width, f32 height)
-{
-    (void) gx;
-    (void) gy;
-    (void) left;
-    (void) top;
-    (void) width;
-    (void) height;
-    return 0;
-}
-
-__attribute__((weak)) s32 portVideoLookDigital(s32 *x, s32 *y)
-{
-    if (x != NULL) *x = 0;
-    if (y != NULL) *y = 0;
-    return 0;
-}
-
-__attribute__((weak)) s32 portMpCheatSetting(s32 which)
-{
-    (void) which;
-    return 0;
-}
-
-__attribute__((weak)) s32 portPlayerOptCfg(s32 which)
-{
-    (void) which;
-    return -1;   /* no global set: the file's own values stand */
-}
-
-__attribute__((weak)) void portPlayerOptsAdopt(const s32 *vals, s32 fromload)
-{
-    (void) vals;
-    (void) fromload;
-}
-
-__attribute__((weak)) s32 portVideoClassicSavedGet(s32 *v)
-{
-    (void) v;
-    return 0;
-}
-
-__attribute__((weak)) void portVideoClassicSavedSet(const s32 *v)
-{
-    (void) v;
-}
-
-/** Weak defaults for input_pc.c's device, style, layout, capture and assign
-  * calls, matching what input_pc.c gives a machine with no pads:
- * player 1 on the keyboard's empty slot, style auto, no layouts, and nothing to
- * capture or assign. */
-__attribute__((weak)) s32 portInputPadIsN64(s32 slot)
-{
-    (void) slot;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputSecondPadIndex(s32 playernum, s32 fam)
-{
-    (void) playernum;
-    (void) fam;
-    return -1;
-}
-
-__attribute__((weak)) s32 portInputDigitalMove(s32 slot, s32 *dx, s32 *dy)
-{
-    (void) slot;
-    if (dx != NULL) *dx = 0;
-    if (dy != NULL) *dy = 0;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputStyleGet(s32 slot)
-{
-    (void) slot;
-    return -1;
-}
-
-__attribute__((weak)) s32 portInputStyleRaw(s32 slot)
-{
-    (void) slot;
-    return -1;
-}
-
-__attribute__((weak)) const char *portInputStyleName(s32 code)
-{
-    (void) code;
-    return "auto";
-}
-
-__attribute__((weak)) s32 portInputStyleCode(const char *name)
-{
-    (void) name;
-    return -1;
-}
-
-__attribute__((weak)) s32 portInputSlotDevice(s32 slot)
-{
-    (void) slot;
-    return -1;
-}
-
-__attribute__((weak)) s32 portInputDeviceSlot(s32 dev)
-{
-    (void) dev;
-    return -1;
-}
-
-__attribute__((weak)) s32 portInputDeviceStyleGet(s32 dev)
-{
-    (void) dev;
-    return -1;
-}
-
-__attribute__((weak)) void portInputDeviceStyleSet(s32 dev, s32 style)
-{
-    (void) dev;
-    (void) style;
-}
-
-__attribute__((weak)) s32 portInputDeviceModeIsN64(s32 dev)
-{
-    (void) dev;
-    return 0;
-}
-
-__attribute__((weak)) void portInputDeviceModeSet(s32 dev, s32 isN64)
-{
-    (void) dev;
-    (void) isN64;
-}
-
-__attribute__((weak)) s32 portInputP1ViewPad(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputSlotAnyButtonDown(s32 slot)
-{
-    (void) slot;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputAnyHeld(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portVideoHfovWideTrueTenths(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputLayoutCount(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) const char *portInputLayoutName(s32 i)
-{
-    (void) i;
-    return "";
-}
-
-__attribute__((weak)) s32 portInputLayoutIsUser(s32 i)
-{
-    (void) i;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputLayoutApply(s32 dev, s32 i)
-{
-    (void) dev;
-    (void) i;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputLayoutFitsSlot(s32 slot, s32 i)
-{
-    (void) slot;
-    (void) i;
-    return 0;
-}
-
-__attribute__((weak)) const char *portInputLayoutActive(s32 dev)
-{
-    (void) dev;
-    return "";
-}
-
-__attribute__((weak)) void portInputLayoutReconcileMode(s32 dev)
-{
-    (void) dev;
-}
-
-__attribute__((weak)) s32 portInputLayoutSaveCurrent(s32 dev, const char *name)
-{
-    (void) dev;
-    (void) name;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputLayoutDelete(s32 i)
-{
-    (void) i;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputPadBindSet(s32 dev, const char *name, const char *token)
-{
-    (void) dev;
-    (void) name;
-    (void) token;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputPadCaptureBegin(s32 dev)
-{
-    (void) dev;
-    return 0;   /* "it has no device to listen to" */
-}
-
-__attribute__((weak)) s32 portInputPadCaptureTick(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputPadCaptureTake(char *out, s32 len)
-{
-    if (out != NULL && len > 0) out[0] = '\0';
-    return 0;
-}
-
-__attribute__((weak)) void portInputPadCaptureCancel(void)
-{
-}
-
-__attribute__((weak)) s32 portInputPadCaptureHoldLong(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputAssignBegin(s32 slot)
-{
-    (void) slot;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputAssignBeginEx(s32 slot, s32 excludeMask)
-{
-    (void) slot;
-    (void) excludeMask;
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputAssignActive(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputAssignTick(void)
-{
-    return 0;
-}
-
-__attribute__((weak)) s32 portInputAssignTake(void)
-{
-    return -1;
-}
-
-__attribute__((weak)) void portInputAssignCancel(void)
-{
-}
-
-/** Weak default: no midas.ini writer headless; video.c overrides. */
-__attribute__((weak)) s32 portIniWriteStrs(const char *section, const char *const *keys, const char *const *vals, s32 n)
-{
-    (void) section;
-    (void) keys;
-    (void) vals;
-    (void) n;
-    return 0;
-}
-
-/** Weak default for the midas.ini fov (GE_DEFAULT_FOV); video.c overrides. */
-/* CROSSHAIR COLOUR: headless has no midas.ini, so the vanilla red. */
-__attribute__((weak)) s32 portCrosshairColor(void)
-{
-    return -1;
-}
-
-/* GLOBAL VOLUMES: headless has no midas.ini, so full volume - the vanilla
- * behaviour these replace. options.c / front.c call them every menu init. */
-__attribute__((weak)) s32 portMusicVolumeRaw(void)
-{
-    return 0x7FFF;
-}
-
-__attribute__((weak)) s32 portSfxVolumeRaw(void)
-{
-    return 0x7FFF;
-}
-
-__attribute__((weak)) void portAdoptSaveVolumes(s32 musicraw, s32 sfxraw, s32 fromload)
-{
-    (void) musicraw;
-    (void) sfxraw;
-    (void) fromload;
-}
-
-__attribute__((weak)) f32 portFovDefault(void)
-{
-    return 60.0f;
-}
+/* portPumpEvents' weak no-op, like every other default for a build without
+ * video or netplay, is in port_weak_defaults.c. */
 
 /* ==== time =============================================================== */
 
@@ -1035,7 +286,10 @@ s32 osSetTimer(OSTimer *timer, OSTime countdown, OSTime interval, OSMesgQueue *m
  */
 s32 osPiStartDma(OSIoMesg *mb, s32 pri, s32 direction, u32 devAddr, void *vAddr, u32 nbytes, OSMesgQueue *mq)
 {
+    extern volatile unsigned int g_PortLoadProgress;   /* crash_handlers.c: a load is getting somewhere */
+
     (void)pri;
+    g_PortLoadProgress++;
 
     if (direction == OS_READ) {
         memcpy(vAddr, (const void *)devAddr, nbytes);
@@ -1249,12 +503,29 @@ s32 osAiSetNextBuffer(void *bufPtr, u32 nbytes)
  */
 static u32 contConnectedMask(void)
 {
+    u32 mask;
 #ifdef GE_VIDEO
     extern u32 portInputPadMask(void);
-    return portInputPadMask();
+    mask = portInputPadMask();
 #else
-    return 1;
+    mask = 1;
+    {   /* GE_MPDRIVEPADS=n (headless harness): pads 1..n-1 connected too, so an
+         * offline GE_MP split-screen match with GE_MPDRIVE drives every player
+         * (the headless build has no SDL pads; only pad 0 answered) */
+        static s32 pads = -1;
+
+        if (pads < 0)
+        {
+            const char *e = getenv("GE_MPDRIVEPADS");
+            pads = (e != NULL) ? atoi(e) : 0;
+        }
+        if (pads > 1)
+        {
+            mask = (pads >= MAXCONTROLLERS) ? ((1u << MAXCONTROLLERS) - 1u) : ((1u << pads) - 1u);
+        }
+    }
 #endif
+    return mask;
 }
 
 void osContGetQuery(OSContStatus *data)
@@ -1311,10 +582,112 @@ s32 osContStartQuery(OSMesgQueue *mq)
     return 0;
 }
 
+#ifndef GE_VIDEO
+/* Headless twin of input_pc.c's GE_MPDRIVE / GE_DRIVE (portInputPadMerge) -
+ * keep the two in step. GE_MPDRIVE=1: every pad runs forward with per-pad
+ * turn bursts, fire 3s of every 5s, an A tap and a B tap per 10s.
+ * GE_DRIVE: slot 0 only (with no GE_MPDRIVE) - 1 = wander (forward + a
+ * turn burst per 5s), 2 = pan in place, 3 = stand and fire 2s of every 3s,
+ * 4 = stand, then back up (GE_DRIVEBACK="from,len" in polls, def 600,240),
+ * 5 = weapon churn (A tap every 40 polls, fire between, slow turn),
+ * 6 = aim sweep (R held, the stick walks the crosshair round a square, fire bursts).
+ * Netplay then routes pad 0 to this machine's seat (net.c netInjectPads). */
+static void shimHeadlessDrive(s32 idx, OSContPad *pad)
+{
+    static int mpdrive = -1;
+    static int spdrive = 0;
+
+    if (mpdrive < 0) {
+        const char *e = getenv("GE_MPDRIVE");
+        mpdrive = (e != NULL) && (e[0] != '0');
+        e = getenv("GE_DRIVE");
+        spdrive = (e != NULL) ? atoi(e) : 0;
+    }
+    if (spdrive && idx == 0 && !mpdrive) {
+        static u32 sptick;
+        u32 phase = sptick++ % 300u;
+        if (spdrive == 2) {
+            pad->stick_x = 55;
+        } else if (spdrive == 3) {
+            if (phase % 180u < 120u) {
+                pad->button |= CONT_G;
+            }
+        } else if (spdrive == 5) {
+            /* weapon churn: an A tap (next weapon) every 40 polls, fire
+             * between, a slow turn (netplay hand-model reload repro) */
+            if (phase % 40u < 3u) {
+                pad->button |= CONT_A;
+            } else if (phase % 40u >= 20u && phase % 40u < 30u) {
+                pad->button |= CONT_G;
+            }
+            pad->stick_x = 20;
+        } else if (spdrive == 6) {
+            /* aim sweep (splitview gun-aim proof): hold R (aim), the stick
+             * walks the crosshair round a square, fire bursts */
+            const u32 q = (phase / 75u) & 3u;
+            pad->button |= CONT_R;
+            pad->stick_x = (q == 0u) ? 60 : (q == 2u) ? -60 : 0;
+            pad->stick_y = (q == 1u) ? 60 : (q == 3u) ? -60 : 0;
+            if (phase % 60u < 20u) {
+                pad->button |= CONT_G;
+            }
+        } else if (spdrive == 4) {
+            static s32 from = -1, len;
+            if (from < 0) {
+                const char *b = getenv("GE_DRIVEBACK");
+                from = 600; len = 240;
+                if (b != NULL) sscanf(b, "%d,%d", &from, &len);
+            }
+            if (sptick > (u32) from && sptick <= (u32) (from + len)) {
+                pad->stick_y = -70;
+            }
+        } else {
+            pad->stick_y = 70;
+            pad->stick_x = (phase < 40u) ? 35 : 0;
+        }
+    }
+    if (mpdrive && idx < MAXCONTROLLERS) {
+        static u32 tick[MAXCONTROLLERS];
+        static s8 turndir[MAXCONTROLLERS];
+        static u32 rng = 0x12345675u;
+        u32 t = tick[idx]++ + (u32) idx * 137u;
+        u32 phase = t % 300u;
+        u32 phase10 = t % 600u;
+        if (phase == 0u || turndir[idx] == 0) {
+            rng = rng * 1664525u + 1013904223u;
+            turndir[idx] = ((rng >> 16) & 1u) ? 45 : -45;
+        }
+        pad->stick_y = 70;
+        pad->stick_x = (phase < 70u) ? turndir[idx] : 0;
+        if (phase < 180u) {
+            pad->button |= CONT_G;
+        }
+        if (phase10 < 3u) {
+            pad->button |= CONT_A;
+        } else if (phase10 >= 300u && phase10 < 303u) {
+            pad->button |= CONT_B;
+        }
+        {   /* GE_MPDRIVELEAN=1: a lean (R held + a C side, the aim-mode lean) for
+             * half a second of every 5 s, alternating sides - the lean-count proof */
+            static int lean = -1;
+            if (lean < 0) {
+                const char *e = getenv("GE_MPDRIVELEAN");
+                lean = (e != NULL) && (e[0] == '1');
+            }
+            if (lean && phase >= 200u && phase < 230u) {
+                pad->button |= CONT_R | ((phase10 < 300u) ? L_CBUTTONS : R_CBUTTONS);
+            }
+        }
+    }
+}
+#endif
+
 /**
  * errno mirrors osContGetQuery. With video built, pad 0 = keyboard per
  * midas.ini bindings (videoGetPad) merged with SDL controller 0; pads 1-3 =
- * SDL controllers (input_pc.c). Headless builds keep neutral pads.
+ * SDL controllers (input_pc.c), plus a keyboard of their own when one is
+ * assigned (videoGetPad for that slot). Headless builds keep neutral pads
+ * (bar the GE_MPDRIVE / GE_DRIVE harness drive, shimHeadlessDrive).
  */
 void osContGetReadData(OSContPad *data)
 {
@@ -1322,7 +695,6 @@ void osContGetReadData(OSContPad *data)
     s32 i;
 
     { /* bring-up (GE_DUMP_BOND): is the joy poll pump alive at all? */
-        extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
         static u32 calls;
         calls++;
         if (calls == 1 || (calls % 300) == 0) {
@@ -1338,21 +710,34 @@ void osContGetReadData(OSContPad *data)
         data[i].stick_y = 0;
         data[i].errno = (mask & (1u << i)) ? 0 : CONT_NO_RESPONSE_ERROR;
     }
+    for (i = MAXCONTROLLERS; i < JOY_SEATS; i++) {
+        /* the virtual pads of online seats 4-7 (joy.h): neutral unless
+         * netInjectPads fills them below - never a 20-poll-old ring entry */
+        data[i].button = 0;
+        data[i].stick_x = 0;
+        data[i].stick_y = 0;
+        data[i].errno = 0;
+    }
 
 #ifdef GE_VIDEO
     {
-        extern void videoGetPad(OSContPad *pad);
+        extern s32 portInputSlotHasKeyboard(s32 slot);   /* input_pc.c: a split-screen player's own keyboard */
         extern void portInputPadMerge(s32 idx, OSContPad *pad);
         extern void portInputPadGadgetChord(s32 idx, OSContPad *pad);
         extern void portInputPadNeutral(s32 idx);
         extern void portInputPollTick(void);
         static int noinput = -1;
 
-        if (noinput < 0) {
-            noinput = getenv("GE_NOINPUT") != NULL;
-        }
+        portEnvSet("GE_NOINPUT", &noinput);
 
-        videoGetPad(&data[0]); /* keyboard + capture-run harness knobs */
+        videoGetPad(0, &data[0]); /* keyboard + capture-run harness knobs */
+        for (i = 1; i < MAXCONTROLLERS; i++) {
+            /* MULTIPLE KEYBOARDS: a player above 1 with a keyboard of its own
+             * (never under GE_NOINPUT: stray keys stay out of a harness run) */
+            if (!noinput && portInputSlotHasKeyboard(i)) {
+                videoGetPad(i, &data[i]);
+            }
+        }
         portInputPollTick();   /* slot housekeeping, BEFORE any merge reads a pad handle */
 
         /* GE_MPDRIVE must run even under GE_NOINPUT (the soak recipe sets
@@ -1394,13 +779,8 @@ void osContGetReadData(OSContPad *data)
             }
         }
 
-        { /* Port suite (joy_port.c): every source has ORed its "down" bits
-           * (keyboard -> pad 0 in videoGetPad, controller custom maps -> their
-           * slot in portInputPadMerge) - commit = edge/latch per pad, once per
-           * poll, GE_NOINPUT included (GE_JOYPORT_AUTO must still fire). */
-            extern void portJoyPortPollCommit(void);
-            portJoyPortPollCommit();
-        }
+        /* the Port suite's commit (joy_port.c portJoyPortPollCommit) is below,
+         * after the netplay injection: see there */
 
         { /* N64 octagonal stick gate: 85 cardinals, 65/axis diagonals -
            * every source (keyboard, controller, harness) funnels through
@@ -1415,7 +795,78 @@ void osContGetReadData(OSContPad *data)
             portInputRecPad(&data[0]);
         }
     }
+#else
+    /* HEADLESS: input_pc.c (where GE_MPDRIVE / GE_DRIVE live, in
+     * portInputPadMerge) is not in this build, so a headless soak's drive
+     * did nothing and every player stood still - deathmatch and Co-Op
+     * alike. The same synthetic drive, here. */
+    for (i = 0; i < MAXCONTROLLERS; i++) {
+        shimHeadlessDrive(i, &data[i]);
+    }
 #endif
+    { /* GE_PADSTICK="pad,x,y,from,until" (harness): pad <pad> (0 = player 1) holds the stick at x, y
+       * from poll <from> to <until> - one player walks while the others stand (both builds; GE_AUTOSTICK
+       * is the keyboard's alone and never reaches a windowed MP player under GE_NOINPUT) */
+        static int ps_pad = -2, ps_x, ps_y, ps_from, ps_until;
+        static u32 ps_polls;
+        if (ps_pad == -2) {
+            const char *e = getenv("GE_PADSTICK");
+            ps_pad = -1;
+            if (e == NULL || sscanf(e, "%d,%d,%d,%d,%d", &ps_pad, &ps_x, &ps_y, &ps_from, &ps_until) != 5) {
+                ps_pad = -1;
+            }
+        }
+        ps_polls++;
+        if (ps_pad >= 0 && ps_pad < MAXCONTROLLERS && ps_polls >= (u32) ps_from && ps_polls <= (u32) ps_until) {
+            data[ps_pad].stick_x = (s8) ps_x;
+            data[ps_pad].stick_y = (s8) ps_y;
+        }
+    }
+
+    { /* GE_PADBTN="pad,mask,from,until[;pad,mask,from,until...]" (harness, never midas.ini): pad
+       * <pad> holds N64 buttons <mask> (0x2000 Z, 0x8000 A, 0x4000 B; hex or decimal) from poll
+       * <from> to <until> - scripted presses for a headless proof (docs/port/mine-auto-switch.md) */
+        static int pb_n = -1, pb_pad[8], pb_mask[8], pb_from[8], pb_until[8];
+        static u32 pb_polls;
+        int k;
+        if (pb_n < 0) {
+            const char *e = getenv("GE_PADBTN");
+            pb_n = 0;
+            while (e != NULL && *e != '\0' && pb_n < 8) {
+                char mask[16];
+                if (sscanf(e, "%d,%15[^,],%d,%d", &pb_pad[pb_n], mask, &pb_from[pb_n], &pb_until[pb_n]) != 4) {
+                    break;
+                }
+                pb_mask[pb_n++] = (int) strtol(mask, NULL, 0);
+                e = strchr(e, ';');
+                e = (e != NULL) ? e + 1 : NULL;
+            }
+        }
+        pb_polls++;
+        for (k = 0; k < pb_n; k++) {
+            if (pb_pad[k] >= 0 && pb_pad[k] < MAXCONTROLLERS && pb_polls >= (u32) pb_from[k] && pb_polls <= (u32) pb_until[k]) {
+                data[pb_pad[k]].button |= (u16) pb_mask[k];
+            }
+        }
+    }
+
+    { /* Port suite (joy_port.c): every source has ORed its "down" bits
+       * (keyboard -> pad 0 in videoGetPad, controller custom maps -> their
+       * slot in portInputPadMerge, a remote seat's cmd -> its slot in
+       * netInjectPads) - commit = edge/latch per pad, once per poll,
+       * GE_NOINPUT included (GE_JOYPORT_AUTO must still fire). On EVERY
+       * build and after the injection: a headless build never committed, so
+       * a dedicated host dropped each remote seat's use / reload / walk /
+       * crouch / inventory binds; a rendering host committed them a poll
+       * after the cmd's sticks and buttons. */
+        extern void portJoyPortPollCommit(void);
+#ifndef GE_VIDEO
+        static int oldnocommit = -1;   /* GE_HLNOCOMMIT=1: the old headless (no commit), for an A/B */
+        portEnvSet("GE_HLNOCOMMIT", &oldnocommit);
+        if (!oldnocommit)
+#endif
+        portJoyPortPollCommit();
+    }
 }
 
 /* ==== SI / controller-pak internals (referenced by src/motor.c) ========== */
@@ -1473,11 +924,6 @@ static u8 sEeprom[PORT_EEPROM_SIZE];
 
 void fileGenerateCRC(u8 *addressA, u8 *addressB, save_data *retval); /* game/crc.c */
 
-static s32 eepromGetBE32(const u8 *p)
-{
-    return (s32)(((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]);
-}
-
 /* One header or folder record: keep it if its checksums pass as stored by the
  * port (host order), else convert it if they pass as big-endian cart data. */
 static s32 eepromImportRecord(u8 *rec, u32 len, s32 optionsoff)
@@ -1490,7 +936,7 @@ static s32 eepromImportRecord(u8 *rec, u32 len, s32 optionsoff)
     if (crc.chksum1 == host[0] && crc.chksum2 == host[1]) {
         return 0;
     }
-    if (crc.chksum1 != eepromGetBE32(rec) || crc.chksum2 != eepromGetBE32(rec + 4)) {
+    if (crc.chksum1 != (s32) portBe32(rec) || crc.chksum2 != (s32) portBe32(rec + 4)) {
         return 0;
     }
     if (optionsoff >= 0) {
@@ -1523,7 +969,6 @@ static void eepromImportN64(void)
 
 static void eepromEnsureDir(void)
 {
-    extern const char *portRootPath(const char *name);
     static const char *const dirs[] = { "Data", PORT_EEPROM_DIR };
     int i;
 
@@ -1542,37 +987,59 @@ static void eepromEnsureDir(void)
     }
 }
 
+
+static const char *eepromName(void)
+{
+    return PORT_EEPROM_FILE;
+}
+
+/* ...and where older builds kept it, next to the exe */
+static const char *eepromOldName(void)
+{
+    return PORT_EEPROM_OLD;
+}
+
+static int sEepromLoaded;
+
+/* SOFT RESET (softreset.c): read the save again on the next access - after a
+ * switch it is a different cart's file (eeprom-<mod>.bin), and either way a
+ * power-on starts from what is on disk (every write already went there) */
+void portEepromSoftReset(void)
+{
+    sEepromLoaded = 0;
+    memset(sEeprom, 0, sizeof(sEeprom));
+}
+
 static void eepromLoad(void)
 {
-    extern FILE *portRootFopen(const char *name, const char *mode);
-    extern const char *portRootPath(const char *name);
-    static int loaded;
     FILE *f;
 
-    if (loaded) {
+    if (sEepromLoaded) {
         return;
     }
-    loaded = 1;
-    f = portRootFopen(PORT_EEPROM_FILE, "rb");
-    if (f == NULL && (f = portRootFopen(PORT_EEPROM_OLD, "rb")) != NULL) {
+    sEepromLoaded = 1;
+    f = portRootFopen(eepromName(), "rb");
+    if (f == NULL && (f = portRootFopen(eepromOldName(), "rb")) != NULL) {
         /* the pre-Data/Saves file: move it, so the next save lands beside it */
         char from[1024];
+        char to[1024];
 
         fclose(f);
         eepromEnsureDir();
-        snprintf(from, sizeof(from), "%s", portRootPath(PORT_EEPROM_OLD));
-        if (rename(from, portRootPath(PORT_EEPROM_FILE)) == 0) {
-            portConLogf("ge: eeprom: moved %s to %s\n", from, portRootPath(PORT_EEPROM_FILE));
-            f = portRootFopen(PORT_EEPROM_FILE, "rb");
+        snprintf(from, sizeof(from), "%s", portRootPath(eepromOldName()));
+        snprintf(to, sizeof(to), "%s", portRootPath(eepromName()));
+        if (rename(from, to) == 0) {
+            portConLogf("ge: eeprom: moved %s to %s\n", from, to);
+            f = portRootFopen(eepromName(), "rb");
         } else {
             portConLogf("ge: eeprom: could not move %s into %s - reading it there\n", from, PORT_EEPROM_DIR);
-            f = portRootFopen(PORT_EEPROM_OLD, "rb");   /* the first save then writes the new place */
+            f = portRootFopen(eepromOldName(), "rb");   /* the first save then writes the new place */
         }
     }
     if (f != NULL) {
         size_t n = fread(sEeprom, 1, sizeof(sEeprom), f);
         fclose(f);
-        portConLogf("ge: eeprom.bin loaded (%u bytes)\n", (unsigned)n);
+        portConLogf("ge: %s loaded (%u bytes)\n", eepromName(), (unsigned)n);
         if (n == sizeof(sEeprom)) {
             eepromImportN64();
         }
@@ -1581,18 +1048,19 @@ static void eepromLoad(void)
 
 static void eepromFlush(void)
 {
-    extern FILE *portRootFopen(const char *name, const char *mode);
-    extern const char *portRootPath(const char *name);
     FILE *f;
 
+    if (getenv("GE_NOSAVEWRITE") != NULL) {
+        return;   /* a Fair Host server shares the player's folder: never its save (netfair.c) */
+    }
     eepromEnsureDir();
-    f = portRootFopen(PORT_EEPROM_FILE, "wb");
+    f = portRootFopen(eepromName(), "wb");
     if (f == NULL) {
         static int warned;
         if (!warned) {
             warned = 1;
             portConLogf("ge: cannot write %s - saves are memory-only\n",
-                    portRootPath(PORT_EEPROM_FILE));
+                    portRootPath(eepromName()));
         }
         return;
     }
@@ -1751,13 +1219,17 @@ u32 __osSetFpcCsr(u32 value)
     return 0;
 }
 
-/** Track the mask so callers see a consistent previous value; nothing masks. */
+/**
+ * The SDK masks interrupts around its event queues and player lists because the
+ * audio thread shares them with the game; on PC that is the AL lock in
+ * audio_pc.c (portAudioIntMask), one SDL mutex the audio thread also holds
+ * around alAudioFrame. OS_IM_NONE takes it, any other value releases it; the
+ * return value is only a cookie to pass back (see the nesting note there).
+ */
 OSIntMask osSetIntMask(OSIntMask mask)
 {
-    static OSIntMask sCurrentMask = OS_IM_ALL;
-    OSIntMask prev = sCurrentMask;
-    sCurrentMask = mask;
-    return prev;
+
+    return portAudioIntMask(mask);
 }
 
 void osInitialize(void)

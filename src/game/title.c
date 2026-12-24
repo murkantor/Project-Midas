@@ -25,6 +25,11 @@
 #include "title.h"
 #include "title2.h"
 #include "title3.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "dyn.h"
+#include "frametiming.h"
+#include "rle.h"
+#include "port_game.h"
 
 
 extern signed short sins(unsigned short x);
@@ -179,21 +184,17 @@ Gfx *sub_GAME_7F007E70(Gfx *gdl, u32 alpha)
     gDPSetCombineMode(gdl++, G_CC_PRIMITIVE, G_CC_PRIMITIVE);
     gDPSetPrimColor(gdl++, 0, 0, 0x00, 0x00, 0x00, alpha);
     gDPSetColorDither(gdl++, G_CD_MAGICSQ);
-#ifndef TARGET_N64
     /* Spans the window for the same reason as the red wash this fades out
      * (blood_animation.c sub_GAME_7F01CA18): if the fade stayed pinned the
      * red side bands would survive it while the centre went black.
-     * 0x48 = G_MIRRORPILLAR_EXT, emitted inline as lv.c does for 0x47. */
-    gdl->words.w0 = (u32) 0x48 << 24;
+     * G_MIRRORPILLAR_EXT, emitted inline as lv.c does for G_DXLU_WORLDEND_EXT. */
+    gdl->words.w0 = PORT_GBIEX_W0(G_MIRRORPILLAR_EXT);
     gdl->words.w1 = 1;
     gdl++;
-#endif
     gDPFillRectangle(gdl++, 0, 0, viGetX(), viGetY());
-#ifndef TARGET_N64
-    gdl->words.w0 = (u32) 0x48 << 24;
+    gdl->words.w0 = PORT_GBIEX_W0(G_MIRRORPILLAR_EXT);
     gdl->words.w1 = 0;
     gdl++;
-#endif
 
     return gdl;
 }
@@ -251,14 +252,9 @@ Gfx *sub_GAME_7F007F30(Gfx *gdl, s32 count, Mtxf *matrix)
     }
 
     modelSetDistanceDisabled(1);
-#ifdef TARGET_N64
-    sub_GAME_7F073FC8(80);
-#else
     { /* The intro shadow has its own strength (midas.ini intro_shadow_alpha) */
-        extern void portShadowIntensityIntro(s32 arg0);
         portShadowIntensityIntro(80);
     }
-#endif
     subcalcpos(chrModelInstance);
 
     if (gunModelInstance->obj->Switches[0] != NULL)
@@ -279,11 +275,9 @@ Gfx *sub_GAME_7F007F30(Gfx *gdl, s32 count, Mtxf *matrix)
     renderData.mtxlist = dynAllocate(gunModelInstance->obj->numMatrices << 6);
     instcalcmatrices(&renderData, gunModelInstance);
 
-#ifndef TARGET_N64
     { /* bring-up (GE_DUMP_BOND): the walk's chr transforms come out screens
        * off-axis - dump each link of the chain to find where garbage enters:
        * lookat basemtx vs root suboffset vs the composed root matrix. */
-        extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
         static u32 throttle;
         if ((throttle++ & 15) == 0) {
             coord3d off;
@@ -295,7 +289,6 @@ Gfx *sub_GAME_7F007F30(Gfx *gdl, s32 count, Mtxf *matrix)
             ge_dbg_vec("bond root.r3", rootm->m[3], 4);
         }
     }
-#endif
 
     entry = sub_GAME_7F06B120(NULL, chrModelInstance);
     entry = sub_GAME_7F06B120(entry, gunModelInstance);
@@ -419,14 +412,12 @@ void setupRarewareLogoData(s32 address, s32 size) {
     virtualaddress = address;
     romCopy(virtualaddress, &_rarewarelogoSegmentRomStart, ALIGN64_V2((u32)&_rarewarelogoSegmentEnd - (u32)&_rarewarelogoSegmentStart));
 
-#ifndef TARGET_N64
     { /* the logo data is typed host references throughout (the segment
        * copy above is vestigial); only its RGBA16 texel blobs need the
        * 16-bit halfword exchange - one-shot, see segments.c */
-        extern void portRarewareLogoFixTexels(void);
         portRarewareLogoFixTexels();
+        portRarewareLogoFixPtrs(); /* 64-bit: fill the DL pointer words (rarewarelogo.c) */
     }
-#endif
 }
 
 
@@ -483,10 +474,6 @@ s32 isGunBarrelInMode2(void) {
 }
 
 
-#ifdef TARGET_N64
-extern void *unknown2;
-extern void *unknown2_end;
-#else
 /* PORT (port/src/ramrom_data.c): these are POINTER VARIABLES that hold the
  * compiled-in RLE blob until romdata.c repoints them at the user's cart;
  * `&unknown2` / `&unknown2_end` below are the pointer values. */
@@ -494,13 +481,38 @@ extern u8 *port_unknown2;
 extern u8 *port_unknown2_end;
 #define unknown2     (*port_unknown2)
 #define unknown2_end (*port_unknown2_end)
-#endif
 void sub_GAME_7F008DE4(u8 **addr, s32 *size) {
     dword_CODE_bss_8006958C = *addr;
     *size -= 0x40400;
     *addr += 0x40400;
     dword_CODE_bss_80069588 = *addr;
-    romCopy(dword_CODE_bss_80069588, (void *)(s32)&unknown2, ALIGN64_V2(((u32)&unknown2_end - (u32)&unknown2)));
+    {
+        /* a mod's gunbarrel is sized from its own RLE stream (romdata.c
+         * romdataSegsLocate), so bound both ends here: the copy must fit what
+         * is left of the caller's buffer, the w*h pixels the 0x40400 decode
+         * buffer. Stock (440x299, 0x1A580) passes both by a wide margin. */
+        u32 len = ALIGN64_V2(((u32)&unknown2_end - (u32)&unknown2));
+        u32 pixels = (u32)((port_unknown2[0] << 8) | port_unknown2[1]) * (u32)((port_unknown2[2] << 8) | port_unknown2[3]);
+
+        if (pixels == 0 || pixels > 0x40400)
+        {
+            u8 *out = *addr - 0x40400;   /* the decode buffer (dword_CODE_bss_8006958C) */
+            s32 i;
+
+            portConLogf("ge: gunbarrel: the image is %u pixels, the decode buffer 0x40400 - not drawn\n", pixels);
+            for (i = 0; i < 0x40400; i++)
+            {
+                out[i] = 0;
+            }
+            return;
+        }
+        if (*size < 0 || len > (u32)*size)
+        {
+            portConLogf("ge: gunbarrel: the RLE stream is %u bytes, %d left in the buffer - copy cut short\n", len, *size);
+            len = *size < 0 ? 0 : ((u32)*size & ~0x3Fu);
+        }
+        romCopy(dword_CODE_bss_80069588, (void *)(s32)&unknown2, len);
+    }
     rle_expand_8bit(dword_CODE_bss_80069588, dword_CODE_bss_8006958C);
 }
 
@@ -512,6 +524,7 @@ void initializeGunBarrelIntro(u8 *gfxBuffer, s32 bufferSize)
     struct texpool texturePool;
     s32 temp_t9;
     s32 startframe;
+    s32 gbBody, gbHead, named, gbGun;
     
     gunbarrel_mode = 2;
     
@@ -532,12 +545,8 @@ void initializeGunBarrelIntro(u8 *gfxBuffer, s32 bufferSize)
     bufferSize -= 0x100;
     gfxBuffer += 0x100;
     
-#ifdef TARGET_N64
-    sub_GAME_7F01BFF8(gunbarrelgfxListPointer, barrelDisplayListPtr + 0x80000000, 0x1E);
-#else
     /* hand-rolled PHYSICAL_TO_K0 (physical DL pointer -> K0); identity on PC */
     sub_GAME_7F01BFF8(gunbarrelgfxListPointer, barrelDisplayListPtr, 0x1E);
-#endif
     sub_GAME_7F008DE4((u8 **)&gfxBuffer, &bufferSize);
 
     // struct copy
@@ -550,19 +559,69 @@ void initializeGunBarrelIntro(u8 *gfxBuffer, s32 bufferSize)
     gfxBuffer += temp_t9;
     bufferSize -= temp_t9;
     
-    load_object_fill_header(c_item_entries[BODY_Brosnan_Tuxedo].header, c_item_entries[BODY_Brosnan_Tuxedo].filename, gfxBuffer, bufferSize, &texturePool);
+    /* The gunbarrel Bond's body and head are code constants (li 5 / li 78 at
+     * 7F009088 / 7F00908C), and a mod that renumbered its character table
+     * patches them: Goldfinger 37/110, MarioCharacters 41, TND64 head 74,
+     * DoakEye head 51 - ten of Murk's carts. Read them from THIS cart's code,
+     * then check them like every other id (docs/port/mod-table-indexes.md).
+     * Settled BEFORE the loads below: the buffer is sized from these files. */
+    gbBody = portChrCodeLi(0x7F009088, 4, BODY_Brosnan_Tuxedo, &named);
+    gbBody = portChrIdCheck(gbBody, PORT_CHRID_BODY | (named ? PORT_CHRID_NAMED : 0), -1, "gunbarrel body");
+    gbHead = portChrCodeLi(0x7F00908C, 5, BODY_Male_Pierce_Bond_Tuxedo, &named);
+    gbHead = portChrIdCheck(gbHead, PORT_CHRID_HEAD | (named ? PORT_CHRID_NAMED : 0), gbBody, "gunbarrel head");
+    /* The gun in Bond's hand is PitemZ_entries[191] (PP7), compiled into the
+     * code as field offsets: lw a0,0x8F4(s0) / lw a1,0x8F8(s0) at 7F009160 /
+     * 64 (and the same record at 7F009178 / A4 / AC). Five carts point it
+     * elsewhere - Dark Edition and Dwayne's Xmas Party 205, Pheonarx 208,
+     * Ken Lobb Classic 193, Ascend 190 - so read the record off THIS cart's
+     * code (offset / 12, the two words must agree), bounded by the records
+     * its prop table has (walked to the terminator) and one with a model. */
+    {
+        static s32 loggedGun = -1;
+        s32 hdr = romdataCodeLwImm(0x7F009160u, 4 /* a0 */, 16 /* s0 */, -1);
+        s32 fn = romdataCodeLwImm(0x7F009164u, 5 /* a1 */, 16 /* s0 */, -1);
+        s32 n = 0;
+
+        while (n < PORT_PROP_RECORDS_CAP - 1 && PitemZ_entries[n].filename != NULL)
+        {
+            n++;
+        }
+        gbGun = PROP_CHRWPPK;
+        if (hdr >= 0 && hdr % 12 == 0 && fn == hdr + 4 && hdr / 12 < n && PitemZ_entries[hdr / 12].header != NULL)
+        {
+            gbGun = hdr / 12;
+        }
+        if (gbGun != PROP_CHRWPPK && gbGun != loggedGun)
+        {
+            loggedGun = gbGun;
+            portConLogf("ge: gunbarrel: this cart's gun is prop record %d (%s), compiled %d (PP7)\n", gbGun,
+                        PitemZ_entries[gbGun].filename, PROP_CHRWPPK);
+        }
+        else if (hdr >= 0 && hdr != 0x8F4 && hdr / 12 != loggedGun)
+        {
+            loggedGun = hdr / 12;
+            portConLogf("ge: gunbarrel: this cart's gun offset 0x%X (record %d) is not a usable record of its %d - PP7 kept\n", hdr,
+                        hdr / 12, n);
+        }
+    }
+#define GB_BODY gbBody
+#define GB_HEAD gbHead
+#define GB_GUN gbGun
+    load_object_fill_header(c_item_entries[GB_BODY].header, c_item_entries[GB_BODY].filename, gfxBuffer, bufferSize, &texturePool);
     
-    temp_t9 = ((get_pc_buffer_remaining_value(c_item_entries[BODY_Brosnan_Tuxedo].filename) + 0x3F) | 0x3F) ^ 0x3F;
+    temp_t9 = ((get_pc_buffer_remaining_value(c_item_entries[GB_BODY].filename) + 0x3F) | 0x3F) ^ 0x3F;
     bufferSize -= temp_t9;
     gfxBuffer += temp_t9;
     
-    load_object_fill_header(c_item_entries[BODY_Male_Pierce_Bond_Tuxedo].header, c_item_entries[BODY_Male_Pierce_Bond_Tuxedo].filename, gfxBuffer, bufferSize, &texturePool);
+    load_object_fill_header(c_item_entries[GB_HEAD].header, c_item_entries[GB_HEAD].filename, gfxBuffer, bufferSize, &texturePool);
     
-    temp_t9 = ((get_pc_buffer_remaining_value(c_item_entries[BODY_Male_Pierce_Bond_Tuxedo].filename) + 0x3F) | 0x3F) ^ 0x3F;
+    temp_t9 = ((get_pc_buffer_remaining_value(c_item_entries[GB_HEAD].filename) + 0x3F) | 0x3F) ^ 0x3F;
     bufferSize -= temp_t9;
     gfxBuffer += temp_t9;
     
-    chrModelInstance = setup_chr_instance(BODY_Brosnan_Tuxedo, BODY_Male_Pierce_Bond_Tuxedo, c_item_entries[BODY_Brosnan_Tuxedo].header, c_item_entries[BODY_Male_Pierce_Bond_Tuxedo].header, 0);
+    chrModelInstance = setup_chr_instance(GB_BODY, GB_HEAD, c_item_entries[GB_BODY].header, c_item_entries[GB_HEAD].header, 0);
+#undef GB_BODY
+#undef GB_HEAD
 
     modelSetScale(chrModelInstance, 0.18779343f);
     modelSetAnimTranslationScale(chrModelInstance, 1.0f);
@@ -584,15 +643,16 @@ void initializeGunBarrelIntro(u8 *gfxBuffer, s32 bufferSize)
     }
     
     modelSetAnimation(chrModelInstance, (struct ModelAnimation *) animation, 0, (f32) startframe, 0.91f, 0.0f);
-    load_object_fill_header(PitemZ_entries[PROP_CHRWPPK].header, PitemZ_entries[PROP_CHRWPPK].filename, gfxBuffer, bufferSize, &texturePool);
+    load_object_fill_header(PitemZ_entries[GB_GUN].header, PitemZ_entries[GB_GUN].filename, gfxBuffer, bufferSize, &texturePool);
     
-    temp_t9 = ((get_pc_buffer_remaining_value(PitemZ_entries[PROP_CHRWPPK].filename) + 0x3F) | 0x3F) ^ 0x3F;
+    temp_t9 = ((get_pc_buffer_remaining_value(PitemZ_entries[GB_GUN].filename) + 0x3F) | 0x3F) ^ 0x3F;
     bufferSize -= temp_t9;
     gfxBuffer += temp_t9;
     
-    modelCalculateRwDataLen(PitemZ_entries[191].header);
+    modelCalculateRwDataLen(PitemZ_entries[GB_GUN].header);
     
-    gunModelInstance = modelmgrInstantiateModel(PitemZ_entries[PROP_CHRWPPK].header);
+    gunModelInstance = modelmgrInstantiateModel(PitemZ_entries[GB_GUN].header);
+#undef GB_GUN
     
     modelSetScale(gunModelInstance, 0.18779343f);
     
@@ -639,17 +699,12 @@ void clearChrGunModelInstances(void)
 /*
  * Address: 0x7F009254
 */
-#ifndef TARGET_N64
-extern s32 portBloodFrameDue(u32 *stamp);         /* blood_animation.c: 30fps */
-extern s32 portPaceDue(u32 *stamp, u32 counts);   /* frametiming.c */
 extern u32 portTickFieldGateCounts(void);         /* one 60Hz field, in counts */
 static u32 sGunbarrelBloodStamp;
 static u32 sGunbarrelStepStamp;
 s32 portGunbarrelClampPhase(void); /* below: modes 3..7 = the 30fps-authored barrel phase */
-#endif
 
 Gfx *renderGunbarrelEyeIntroSequence (Gfx *gdl) {
-#ifndef TARGET_N64
     /* PORT: this function builds a display list once per presented frame, and
      * its steps (`g_TitleX += XINC`, `intro_eye_counter--`, INCVAL sway) are
      * raw per-call counters, so tying them to frame rate made the barrel run
@@ -661,10 +716,8 @@ Gfx *renderGunbarrelEyeIntroSequence (Gfx *gdl) {
      * pacer for comparison. */
     static s32 sStepPace = -1;
     static u32 sLastStepTick;
-    extern u32 g_PortTicksAdmitted; /* boss.c */
     s32 step;
     if (sStepPace < 0) {
-        extern char *getenv(const char *);
         sStepPace = getenv("GE_INTROSTEPPACE") != NULL;
     }
     if (sStepPace) {
@@ -673,9 +726,6 @@ Gfx *renderGunbarrelEyeIntroSequence (Gfx *gdl) {
         step = (g_PortTicksAdmitted != sLastStepTick);
         sLastStepTick = g_PortTicksAdmitted;
     }
-#else
-    const s32 step = 1;
-#endif
 
     D_8002A7D0 = (1 - D_8002A7D0);
     switch (gunbarrel_mode - 2)
@@ -736,21 +786,12 @@ Gfx *renderGunbarrelEyeIntroSequence (Gfx *gdl) {
                 die_blood_image_routine(0);
                 intro_state_blood_animation = 0;
                 intro_eye_counter = 1;
-#ifndef TARGET_N64
                 sGunbarrelBloodStamp = 0; /* 30fps clock starts with the sequence */
-#endif
             }
         }
         break;
 
     case 3:
-#ifdef TARGET_N64
-        intro_eye_counter--;
-        if (intro_eye_counter == 0) {
-            intro_state_blood_animation = die_blood_image_routine(1);
-            intro_eye_counter = 2;
-        }
-#else
         /* PORT: the die-blood drip runs at 30fps / portGunbarrelBloodDiv()
          * (default 15fps) while the rest of the intro stays at 30Hz. die_blood
          * completing still advances mode 5, so that phase lengthens to match. */
@@ -760,7 +801,6 @@ Gfx *renderGunbarrelEyeIntroSequence (Gfx *gdl) {
                 intro_state_blood_animation = die_blood_image_routine(1);
             }
         }
-#endif
         gdl = insert_sniper_sight_eye_intro(gdl);
         gdl = insert_sight_backdrop_eye_intro(gdl);
         gdl = insert_bond_eye_intro(gdl);
@@ -830,7 +870,6 @@ s32 isGunBarrelInMode9(void) {
 }
 
 
-#ifndef TARGET_N64
 /* boss.c 30Hz tick gate for the barrel intro: full speed for the dot sweep,
  * halved from mode 3 (barrel texture appears) through mode 7. The scene was
  * authored for 30fps NTSC (the walk anim ticks twice per frame), so PC's 60Hz
@@ -839,4 +878,3 @@ s32 portGunbarrelClampPhase(void)
 {
     return (gunbarrel_mode >= 3 && gunbarrel_mode <= 7);
 }
-#endif

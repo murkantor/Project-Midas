@@ -7,9 +7,6 @@
 // applied that compiler factors out.
 #define EXPLOSION_DAMAGE_SCALER 1.0f
 
-#ifdef TARGET_N64
-#define EXPLOSION_BUFFER_LEN 6
-#else
 /* The explosion buffer holds 100, but explosionCreate only uses
  * portExplosionCap() of them (the original 6 when the "unlimited explosions"
  * option is off or a demo is playing); other loops scan the whole buffer and
@@ -17,13 +14,17 @@
 #define EXPLOSION_BUFFER_LEN 100
 #define EXPLOSION_BUFFER_LEN_VANILLA 6
 s32 portExplosionCap(void); /* video.c; weak 6 headless (libultra_shim.c) */
-#endif
 #define EXPLOSION_PARTS_LEN 40
 #define SMOKE_BUFFER_LEN 20
 #define SMOKE_PARTS_LEN 10
 #define SCORCH_BUFFER_LEN 20
 #define IMPACT_TYPE_LEN 20
-#define BULLET_IMPACT_BUFFER_LEN 100
+/* PORT: bullet holes / paintball splats on screen at once, the Bullet Holes
+ * Tweak ([display] bullet_holes: 100 = Rare's, up to 1000). Set at stage start
+ * (initexplosioncasing.c) into a static buffer of the largest size. */
+#define BULLET_IMPACT_BUFFER_MAX 1000
+extern s32 g_BulletImpactLen;
+#define BULLET_IMPACT_BUFFER_LEN g_BulletImpactLen
 #define MAX_FLYING_PARTICLES 200
 
 typedef struct s_smoketype {

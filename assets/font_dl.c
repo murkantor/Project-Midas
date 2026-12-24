@@ -57,3 +57,48 @@ Gfx dlFastPipelineSetup[15] = {
     // End the display list
     gsSPEndDisplayList(),
 };
+
+#include <platform_info.h>
+
+extern void portConLogf(const char *fmt, ...); /* port_console.c */
+
+/* A 64-bit compiler cannot put a symbol's address into a 32-bit Gfx word
+ * initializer, so static display lists mark those words PORT_DLPTR (0 on
+ * 64-bit) and call this once before first use with the pointers in DL order;
+ * the exe image is pinned, so the truncation is exact. A 32-bit build keeps
+ * the initializer and only verifies the list, which proves it for 64-bit. */
+void portStaticDlFixup(Gfx *dl, void *const *ptrs, s32 n, const char *what)
+{
+    s32 k = 0;
+    s32 i;
+
+    for (i = 0; i < 0x4000; i++)
+    {
+        u8 op = (u8) (dl[i].words.w0 >> 24);
+
+        if (op == (u8) G_ENDDL)
+        {
+            break;
+        }
+        if (op == (u8) G_VTX || op == (u8) G_DL || op == (u8) G_SETTIMG ||
+            op == (u8) G_MTX || op == (u8) G_MOVEMEM || op == (u8) G_SETZIMG || op == (u8) G_SETCIMG)
+        {
+            u32 want = (k < n) ? GBI_PTRWORD(ptrs[k]) : 0;
+
+            if (k >= n || (dl[i].words.w1 != 0 && dl[i].words.w1 != want))
+            {
+                portConLogf("ge: staticdl: %s: word %d (op %02X) holds %08X, table says %08X\n",
+                        what, i, op, (unsigned) dl[i].words.w1, (unsigned) want);
+            }
+            else
+            {
+                dl[i].words.w1 = want;
+            }
+            k++;
+        }
+    }
+    if (k != n)
+    {
+        portConLogf("ge: staticdl: %s: %d pointer words, table has %d\n", what, k, n);
+    }
+}

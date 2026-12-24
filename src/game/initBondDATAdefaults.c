@@ -96,7 +96,7 @@ void sets_a_bunch_of_BONDdata_values_to_default(void)
     }
 #endif
 
-    animInit(&g_CurrentPlayer->model, &player_gait_object_header, &g_CurrentPlayer->field_654);
+    animInit(&g_CurrentPlayer->model, &player_gait_object_header, g_CurrentPlayer->bodyrwdata);
     modelSetScale(&g_CurrentPlayer->model, IDO_POINT_ONE);
 
 #if defined (BUGFIX_R1)

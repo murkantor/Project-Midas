@@ -2,62 +2,18 @@
 #include <memp.h>
 #include "objecthandler.h"
 #include "model.h"
+#include "port_game.h"
+#include <stdio.h> /* stderr - port diagnostics */
+#include "bondaicommands.h" /* HIT_NULL_PART */
 
 // bss
 //CODE.bss:80076A50
-#ifndef TARGET_N64
 /* PORT: on N64 the ModelHitEntry[600] pool is just the adjacent bss stand-ins
  * below, which the free-list init walks by adjacency. GCC doesn't keep bss
  * order (the init used to corrupt unrelated globals), so on PC the pool gets
  * its real size here and the stand-ins are N64-only. */
-char g_ModelHitEntries[600 * 0x14];
-#else
-char g_ModelHitEntries[0xC];
-//CODE.bss:80076A5C
-u32 dword_CODE_bss_80076A5C;
-//CODE.bss:80076A60
-u32 dword_CODE_bss_80076A60;
-//CODE.bss:80076A64;
-u32 dword_CODE_bss_80076A64;
-//CODE.bss:80076A68;
-u32 dword_CODE_bss_80076A68;
-//CODE.bss:80076A6C;
-u32 dword_CODE_bss_80076A6C;
-//CODE.bss:80076A70
-u32 dword_CODE_bss_80076A70;
-//CODE.bss:80076A74
-u32 dword_CODE_bss_80076A74;
-//CODE.bss:80076A78
-char dword_CODE_bss_80076A78[0xC];
-//CODE.bss:80076A84
-u32 dword_CODE_bss_80076A84;
-//CODE.bss:80076A88
-u32 dword_CODE_bss_80076A88;
-//CODE.bss:80076A8C
-char dword_CODE_bss_80076A8C;
-char dword_CODE_bss_80076A8D;
-char dword_CODE_bss_80076A8E;
-char dword_CODE_bss_80076A8F;
-char dword_CODE_bss_80076A90[0x10];
-//CODE.bss:80076AA0
-char dword_CODE_bss_80076AA0[0x14];
-//CODE.bss:80076AB4
-char dword_CODE_bss_80076AB4;
-char dword_CODE_bss_80076AB5;
-char dword_CODE_bss_80076AB6;
-char dword_CODE_bss_80076AB7;
-char dword_CODE_bss_80076AB8[0x10];
-//CODE.bss:80076AC8
-char dword_CODE_bss_80076AC8[0x14];
-//CODE.bss:80076ADC
-char dword_CODE_bss_80076ADC;
-char dword_CODE_bss_80076ADD;
-char dword_CODE_bss_80076ADE;
-char dword_CODE_bss_80076ADF;
-char dword_CODE_bss_80076AE0[0x2E28];
-//CODE.bss:80079908
-char g_ModelHitEntriesPenultimate[0x28];
-#endif /* TARGET_N64 (pool stand-ins; see g_ModelHitEntries above) */
+char g_ModelHitEntries[MODELHITENTRIES_LEN * sizeof(ModelHitEntry)]; /* 0x14 each on N64, 40 on 64-bit */
+s32 g_PortModelHitDryLogged = FALSE; /* reset by initModelHitEntryFreeList */
 
 //CODE.bss:80079930
 struct AnimModelSlot *g_AnimModelSlots;
@@ -345,6 +301,12 @@ ModelHitEntry* sub_GAME_7F06B120(ModelHitEntry* head, Model* context) {
         }
 
         g_ModelHitFreeList = freeListCursor;
+    }
+
+    if (g_ModelHitFreeList == NULL && !g_PortModelHitDryLogged)
+    {
+        g_PortModelHitDryLogged = TRUE;
+        fprintf(stderr, "ge: modelhit: pool of %d entries ran dry (chrs drawn after this get no hit list)\n", MODELHITENTRIES_LEN);
     }
 
     return head;
@@ -893,14 +855,18 @@ void drawjointlist(ModelRenderData *data, ModelHitEntry *entry)
 
     while (entry != NULL)
     {
-#ifndef TARGET_N64
         { /* bring-up trace: entries seen (see gfx_pc.cpp GE_GFX_STATS) */
-            extern u32 ge_dbg0;
             ge_dbg0++;
         }
-#endif
         root = entry->rootnode;
         node = root;
+        {   /* PORT: Capture the Flag - a carried flag keeps its own team's colour on its carrier's
+             * body (game_modes.c); every other model of the list keeps the list's shade */
+            extern u32 portModeModelShade(const Model *model, u32 fog, u32 *keep);
+            static u32 s_Fog;
+
+            data->fogcolour.word = portModeModelShade(entry->model, data->fogcolour.word, &s_Fog);
+        }
 
         if (entry->model->obj == NULL)
         {
@@ -927,16 +893,14 @@ void drawjointlist(ModelRenderData *data, ModelHitEntry *entry)
             gSPSegment(gdl, SPSEGMENT_MODEL_MTX, osVirtualToPhysical(entry->model->render_pos));
         }
 
+
         if (node != NULL)
         {
             do
             {
-#ifndef TARGET_N64
                 { /* bring-up trace: nodes walked */
-                    extern u32 ge_dbg1;
                     ge_dbg1++;
                 }
-#endif
                 descend = 1;
                 opcode = node->Opcode & 0xff;
 
@@ -1009,6 +973,7 @@ void drawjointlist(ModelRenderData *data, ModelHitEntry *entry)
             while (node != NULL);
         }
 
+
         entry = entry->next;
     }
 }
@@ -1028,6 +993,13 @@ void drawjointlist(ModelRenderData *data, ModelHitEntry *entry)
     {
         root = entry->rootnode;
         node = root;
+        {   /* PORT: Capture the Flag - a carried flag keeps its own team's colour on its carrier's
+             * body (game_modes.c); every other model of the list keeps the list's shade */
+            extern u32 portModeModelShade(const Model *model, u32 fog, u32 *keep);
+            static u32 s_Fog;
+
+            data->fogcolour.word = portModeModelShade(entry->model, data->fogcolour.word, &s_Fog);
+        }
 
         if (data->unk18 != 0)
         {
@@ -1046,12 +1018,9 @@ void drawjointlist(ModelRenderData *data, ModelHitEntry *entry)
         {
             do
             {
-#ifndef TARGET_N64
                 { /* bring-up trace: nodes walked */
-                    extern u32 ge_dbg1;
                     ge_dbg1++;
                 }
-#endif
                 descend = 1;
                 opcode = node->Opcode & 0xff;
 
@@ -1285,7 +1254,14 @@ s32 sub_GAME_7F06C010(ModelHitEntry **entryptr, coord3d *modelRayStart, coord3d 
 {
     ModelHitEntry *entry = *entryptr;
 
-    while (entry->next != NULL) 
+    if (entry == NULL)
+    {   /* PORT: an on-screen chr with no hit list (pool ran dry) */
+        *outModel = NULL;
+        *outNode = NULL;
+        return HIT_NULL_PART;
+    }
+
+    while (entry->next != NULL)
     {
         entry = entry->next;
     }

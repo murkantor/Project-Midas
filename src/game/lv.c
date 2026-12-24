@@ -1,4 +1,5 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <math.h>
 #include <os_extension.h>
 #include <PR/libaudio.h>
@@ -60,6 +61,13 @@
 #include "unk_092E50.h"
 #include "frametiming.h"
 #include "chr.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "cleanup_alarms.h"
+#include "music_0D2720.h"
+#include "sky.h"
+#include "port_game.h"
+#include "harness_game.h"
+extern int atoi(const char *);     /* libc; the hosted <stdlib.h> clashes with game headers */
 
 // bss
 //CODE.bss:8008C260
@@ -123,9 +131,7 @@ s32 g_GlobalTickCount = 0;
 //D:80048384
 #endif
 
-#ifndef TARGET_N64
 s32 g_PortTickSerial = 0; /* GE_TICKHZ: per-tick serial, see lvlTick */
-#endif
 /*
 * Selected difficulty mode.
 * 0x80048384
@@ -325,409 +331,7 @@ void lvlMusicPlayStageTrackOrRandom(void)
  * NTSC-J Address: 7F0BE660.
  * PAL Address: 7F0BCE60.
  **/
-#ifndef TARGET_N64
-#include <stdio.h> /* goto-harness progress prints */
-/* GE_CHEATS=invuln,invis,guns,turbo,rockets,dualzmg - activate cheats
- * shortly after each stage load (needs the player fully spawned). "guns" =
- * all weapons + infinite ammo. "rockets" = Enemy
- * Rockets (every armed guard's weapon becomes a rocket launcher; see
- * true_enemy_rockets in midas.ini for the missing-break fix to this cheat).
- * Uses the cheat menu's own activation entry point so flags, side effects
- * and HUD messages all behave. */
-static s32 g_PortCheatCountdown = -1;
-static s32 g_PortDualZmgCountdown = -1;
-
-static s32 portStrHas(const char *hay, const char *needle)
-{
-    s32 i, j;
-    for (i = 0; hay[i] != '\0'; i++)
-    {
-        for (j = 0; needle[j] != '\0' && (hay[i + j] | 0x20) == needle[j]; j++)
-        {
-        }
-        if (needle[j] == '\0')
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static void portCheatTick(void)
-{
-    extern char *getenv(const char *);
-    extern void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id);
-    const char *e;
-
-    if (g_PortCheatCountdown < 0)
-    {
-        return;
-    }
-    if (g_PortCheatCountdown > 0)
-    {
-        g_PortCheatCountdown--;
-        return;
-    }
-    g_PortCheatCountdown = -1;
-
-    e = getenv("GE_CHEATS");
-    if (e == NULL || e[0] == '\0')
-    {
-        return;
-    }
-    if (portStrHas(e, "invuln"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_INVINCIBILITY);
-    }
-    if (portStrHas(e, "invis"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_INVISIBILITY);
-    }
-    if (portStrHas(e, "guns"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_ALLGUNS);
-        cheatButtonHandleCheatsTurnedOn(CHEAT_INFINITE_AMMO);
-    }
-    if (portStrHas(e, "turbo"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_TURBO_MODE);
-    }
-    if (portStrHas(e, "rockets"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_ENEMY_ROCKETS);
-    }
-    if (portStrHas(e, "linemode"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_LINEMODE);
-    }
-    if (portStrHas(e, "enemyff"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_PORT_ENEMY_FF);
-    }
-    if (portStrHas(e, "doors"))
-    {
-        cheatButtonHandleCheatsTurnedOn(CHEAT_PORT_UNLOCK_DOORS);
-    }
-    if (portStrHas(e, "dualzmg"))
-    {
-        g_PortDualZmgCountdown = 240; /* stages that start disarmed
-                                       * (Archives interrogation) eat an
-                                       * immediate equip - re-apply ~4s in */
-    }
-}
-
-/* GE_CHEATS=rockets needs to be live BEFORE weaponAssignToHome/
- * proplvreset2 build level-start guard weapons, and it needs the same
- * persistent state a real cheat-menu selection sets (g_CheatActivated[]
- * + g_AppendCheatSinglePlayer) so lvlTick's per-tick reapplication below
- * keeps it active for the whole level, not just this first load pass. */
-static void portCheatApplyLoadTimeSafe(void)
-{
-    extern char *getenv(const char *);
-    extern void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id);
-    extern u8 g_CheatActivated[];
-    extern s32 g_AppendCheatSinglePlayer;
-    const char *e = getenv("GE_CHEATS");
-
-    if (e == NULL || e[0] == '\0')
-    {
-        return;
-    }
-    if (portStrHas(e, "rockets"))
-    {
-        g_CheatActivated[CHEAT_ENEMY_ROCKETS] = TRUE;
-        g_AppendCheatSinglePlayer = TRUE;
-        cheatButtonHandleCheatsTurnedOn(CHEAT_ENEMY_ROCKETS);
-    }
-}
-
-static void portDualZmgTick(void)
-{
-    if (g_PortDualZmgCountdown < 0)
-    {
-        return;
-    }
-    if (g_PortDualZmgCountdown > 0)
-    {
-        g_PortDualZmgCountdown--;
-        return;
-    }
-    g_PortDualZmgCountdown = -1;
-
-    /* weapon-depth test harness: dual ZMGs in hand
-     * (bondinv.h / gun.h declare the give+equip API) */
-    bondinvAddInvItem(ITEM_UZI);
-    bondinvAddDoublesInvItem(ITEM_UZI, ITEM_UZI);
-    set_max_ammo_for_cur_player();
-    currentPlayerEquipWeaponWrapper(GUNRIGHT, ITEM_UZI);
-    currentPlayerEquipWeaponWrapper(GUNLEFT, ITEM_UZI);
-}
-
-/* GE_SPAWNWEAPON=<name|modelnum>[:itemnum][,...] (texture test harness):
- * about 2s into the mission, spawn the named weapon/pickup models in a ring
- * around Bond as uncollectable free props (via gunInitProjectileObject, the
- * thrown-item path). Known names are listed below; anything else is taken as a
- * raw PROP model number.
- *
- * Known issue, work parked: the props spawn and register as on screen but draw
- * nothing, probably the same bug as other runtime-created models. */
-static s32 g_PortSpawnWepCountdown = -1;
-static PropRecord *g_PortSpawnWepProps[8];
-static s32 g_PortSpawnWepCount = 0;
-
-/* 1Hz tracker: where did the dropped props end up (pos, onscreen, room) */
-static void portSpawnWepTrace(void)
-{
-    extern int printf(const char *, ...);
-    static s32 tick = 0;
-    s32 i;
-
-    if (g_PortSpawnWepCount == 0 || (++tick % 300) != 0)
-    {
-        return;
-    }
-    for (i = 0; i < g_PortSpawnWepCount; i++)
-    {
-        extern f32 chrobjFogVisRangeRelated(PropRecord *, f32);
-        extern f32 getinstsize(Model *);
-        PropRecord *p = g_PortSpawnWepProps[i];
-        ObjectRecord *o = p->obj;
-        f32 instsize = (o != NULL && o->model != NULL) ? getinstsize(o->model) : -1.0f;
-        f32 visfrac = (o != NULL && o->model != NULL) ? chrobjFogVisRangeRelated(p, instsize) : -1.0f;
-        printf("ge: spawnweptrace: %d pos=(%.0f,%.0f,%.0f) flags=%x onscreen=%d room0=%d scale=%f instsize=%f visfrac=%f timetoregen=%d\n",
-               i, p->pos.x, p->pos.y, p->pos.z, (int)p->flags,
-               (p->flags & PROPFLAG_ONSCREEN) != 0, (int)p->rooms[0],
-               (o != NULL && o->model != NULL) ? o->model->scale : -1.0f,
-               instsize, visfrac, (int)p->timetoregen);
-    }
-}
-
-static void portSpawnWeaponTick(void)
-{
-    extern char *getenv(const char *);
-    static const struct { const char *name; s32 model; u8 item; } names[] = {
-        { "laser",    PROP_CHRLASER, ITEM_LASER },
-        { "rcp90",    PROP_CHRFNP90, ITEM_FNP90 },
-        { "rcp90mag", PROP_FNP90MAG, ITEM_FNP90 },
-    };
-    const char *e;
-    PropRecord *bondprop;
-
-    if (g_PortSpawnWepCountdown < 0)
-    {
-        return;
-    }
-    if (g_PortSpawnWepCountdown > 0)
-    {
-        g_PortSpawnWepCountdown--;
-        return;
-    }
-    g_PortSpawnWepCountdown = -1;
-
-    e = getenv("GE_SPAWNWEAPON");
-    if (e == NULL || e[0] == '\0')
-    {
-        return;
-    }
-    bondprop = getCurrentPlayerProp();
-    if (bondprop == NULL || bondprop->stan == NULL)
-    {
-        /* no stan means this is the frontend viewer, not mission Bond, so retry
-         * in 1s (dropping now would attach the items to the menu prop at the origin) */
-        g_PortSpawnWepCountdown = 60;
-        return;
-    }
-
-    while (*e != '\0')
-    {
-        s32 model = -1;
-        s32 item = 0;
-        s32 k;
-        s32 len = 0;
-
-        while (e[len] != '\0' && e[len] != ',')
-        {
-            len++;
-        }
-        for (k = 0; k < (s32)(sizeof(names) / sizeof(names[0])); k++)
-        {
-            s32 n = 0;
-            while (names[k].name[n] != '\0' && n < len &&
-                   (e[n] | 0x20) == names[k].name[n])
-            {
-                n++;
-            }
-            if (names[k].name[n] == '\0' && (n == len || e[n] == ':'))
-            {
-                model = names[k].model;
-                item = names[k].item;
-                break;
-            }
-        }
-        if (model < 0 && e[0] >= '0' && e[0] <= '9')
-        {
-            model = 0;
-            for (k = 0; k < len && e[k] >= '0' && e[k] <= '9'; k++)
-            {
-                model = model * 10 + (e[k] - '0');
-            }
-        }
-        for (k = 0; k < len; k++)
-        {
-            if (e[k] == ':')
-            {
-                item = 0;
-                for (k++; k < len && e[k] >= '0' && e[k] <= '9'; k++)
-                {
-                    item = item * 10 + (e[k] - '0');
-                }
-                break;
-            }
-        }
-        if (model >= 0)
-        {
-            /* Spawn as a free physical prop like a thrown item
-             * (gunInitProjectileObject also activates, shades and registers it
-             * in a room, which the chr-drop path skipped).
-             * PROPFLAG_UNCOLLECTABLE keeps them on the ground; items line up
-             * along +x from Bond, 70 units apart. */
-            extern int printf(const char *, ...);
-            extern ObjectRecord *create_new_item_instance_of_model(PROP modelnum, s32 weaponid);
-            WeaponObjRecord *w =
-                (WeaponObjRecord *)create_new_item_instance_of_model(model, (u8)item);
-
-            if (w != NULL && w->prop != NULL)
-            {
-                Mtxf mtx;
-                Mtxf rotmtx;
-                struct coord3d pos;
-                struct coord3d vel;
-
-                matrix_4x4_set_identity(&mtx);
-                matrix_4x4_set_identity(&rotmtx);
-                { /* ring placement: 8 slots around Bond at radius 130 so
-                   * some items land in view whatever he faces */
-                    extern f32 sinf(f32);
-                    extern f32 cosf(f32);
-                    f32 ang = (f32)g_PortSpawnWepCount * (M_TAU_F / 8.0f);
-                    pos = bondprop->pos;
-                    pos.x += sinf(ang) * 130.0f;
-                    pos.z += cosf(ang) * 130.0f;
-                    pos.y += 20.0f;
-                }
-                vel.x = 0.0f;
-                vel.y = 0.0f;
-                vel.z = 0.0f;
-                w->flags |= PROPFLAG_UNCOLLECTABLE;
-                gunInitProjectileObject((ObjectRecord *)w, &pos, bondprop->stan,
-                                        &mtx, &vel, &rotmtx, bondprop);
-                if (g_PortSpawnWepCount < 8)
-                {
-                    g_PortSpawnWepProps[g_PortSpawnWepCount++] = w->prop;
-                }
-            }
-            printf("ge: spawnweapon: model %d item %d -> %s\n",
-                   model, item, (w != NULL && w->prop != NULL) ? "spawned" : "FAILED");
-        }
-        e += len;
-        if (*e == ',')
-        {
-            e++;
-        }
-    }
-}
-
-/* GE_DEBUGPOS=1: the leftover "testing man pos" debug overlay (room id,
- * x/y/z, compass aim angle across the top of the view). */
-static void portDebugPosApply(void)
-{
-    extern char *getenv(const char *);
-    extern void set_debug_testingmanpos_flag(s32 flag);
-    const char *e = getenv("GE_DEBUGPOS");
-    if (e != NULL && e[0] != '\0' && e[0] != '0')
-    {
-        set_debug_testingmanpos_flag(TRUE);
-    }
-}
-
-/* GE_GOTO="x,y,z" (test harness): steer Bond in a straight line to a position,
- * turning toward it, walking when roughly facing it, and stopping inside the
- * arrival radius. The stick values set here are injected on pad 0 by
- * input_pc.c's portInputPadMerge; indoor routes would need the guard pad graph
- * instead. */
-s32 g_PortGotoActive = 0;
-s32 g_PortGotoStickX = 0;
-s32 g_PortGotoStickY = 0;
-
-static void portGotoTick(void)
-{
-    extern char *getenv(const char *);
-    extern PropRecord *getCurrentPlayerProp(void);
-    extern float sqrtf(float);
-    extern float atan2f(float, float);
-    static s32 state = -2; /* -2 unparsed, -1 off, 0 steering, 1 arrived */
-    static f32 tx, ty, tz;
-    static s32 dbgtick;
-    PropRecord *p;
-    f32 dx, dz, dist, want, err;
-
-    if (state == -2)
-    {
-        const char *e = getenv("GE_GOTO");
-        state = -1;
-        if (e != NULL && e[0] != '\0' && sscanf(e, "%f,%f,%f", &tx, &ty, &tz) == 3)
-        {
-            state = 0;
-        }
-    }
-    if (state != 0)
-    {
-        return;
-    }
-
-    p = getCurrentPlayerProp();
-    if (p == NULL)
-    {
-        return;
-    }
-
-    dx = tx - p->pos.x;
-    dz = tz - p->pos.z;
-    dist = sqrtf(dx * dx + dz * dz);
-
-    if (dist < 50.0f)
-    {
-        state = 1;
-        g_PortGotoActive = 0;
-        g_PortGotoStickX = 0;
-        g_PortGotoStickY = 0;
-        fprintf(stderr, "ge: goto ARRIVED t=%d wall=%.0f (%.0f %.0f %.0f) dist=%.1f\n",
-                g_GlobalTimer, (f32) osGetCount() / 46875.0f,
-                p->pos.x, p->pos.y, p->pos.z, dist);
-        fflush(stderr);
-        return;
-    }
-
-    /* same angle convention as the spawn look: theta_deg = (TAU - atan2(x,z)) * 360/TAU */
-    want = 360.0f - (atan2f(dx, dz) * 360.0f / 6.2831855f);
-    err = want - g_CurrentPlayer->vv_theta;
-    while (err > 180.0f)  { err -= 360.0f; }
-    while (err < -180.0f) { err += 360.0f; }
-
-    g_PortGotoStickX = (s32) (err * 2.0f);
-    if (g_PortGotoStickX > 60)  { g_PortGotoStickX = 60;  }
-    if (g_PortGotoStickX < -60) { g_PortGotoStickX = -60; }
-    g_PortGotoStickY = (err < 30.0f && err > -30.0f) ? 70 : 0;
-    g_PortGotoActive = 1;
-
-    if ((dbgtick++ % 60) == 0)
-    {
-        fprintf(stderr, "ge: goto dist=%.0f err=%.0f pos=(%.0f %.0f)\n",
-                dist, err, p->pos.x, p->pos.z);
-        fflush(stderr);
-    }
-}
-#endif
+#include <stdio.h>
 
 void lvlStageLoad(s32 stage)
 {
@@ -736,13 +340,18 @@ void lvlStageLoad(s32 stage)
 
     g_CurrentStageToLoad = stage;
 
-#ifndef TARGET_N64
     g_PortCheatCountdown = 60; /* apply GE_CHEATS ~1s into the mission */
+    g_PortEquipCountdown = 800; /* GE_EQUIP after the intro camera (Dam flyby ends ~700) */
     g_PortSpawnWepCountdown = 120; /* GE_SPAWNWEAPON drops ~2s in */
     portDebugPosApply();
+    bondinvCoopStageReset(); /* Co-Op team item names (docs/port/coop.md) */
+    chrCoopStageReset();     /* ...and who each guard is after */
     portCheatApplyLoadTimeSafe(); /* GE_CHEATS=rockets must be live before
                                    * proplvreset2/weaponAssignToHome below */
-#endif
+    {
+        extern void portCheatPageToCart(void);
+        portCheatPageToCart();    /* a cart with its own cheat options reads them from g_CheatActivated (cheat.c) */
+    }
 
     // this if block pushes where g_CurrentStageToLoad gets loaded to the
     // top of the method. Maybe a debug log about which level is loaded.
@@ -787,6 +396,13 @@ void lvlStageLoad(s32 stage)
     musicTrack1ApplySeqpVol(VOLUME_MAX);
     musicTrack2ApplySeqpVol(VOLUME_MAX);
     musicTrack3ApplySeqpVol(VOLUME_MAX);
+    if (stage == LEVELID_TITLE)
+    {   /* PORT: the menus play at the player's stored volumes, not the full
+         * volume above. Only some menu inits re-applied them, so backing out
+         * of a replay (or any route to file / mission select) left the music
+         * at 100% until a slider was touched (Discord 2026-11-19). */
+        portApplyStoredVolumes();
+    }
     sub_GAME_7F0C1364();
     modelmgrSetLevelResetting(TRUE);
     set_mt_tex_alloc();
@@ -818,13 +434,15 @@ void lvlStageLoad(s32 stage)
 
         if ((g_CurrentStageToLoad != LEVELID_TITLE) && (D_80048394 == 0) && (g_ClockTimer > 0))
         {
-            if (g_AppendCheatSinglePlayer != 0)
+            /* 2+ players: the Multiplayer Cheats page's Enemy Rockets */
+            if (g_AppendCheatSinglePlayer != 0 || portMultiRegime())
             {
                 s32 s0 = 1;
 
                 for (s0 = 1; s0 != CHEAT_INVALID; s0++)
                 {
-                    if (g_CheatActivated[s0] && cheatIsEnemyRockets(s0))
+                    const s32 on = (portMultiRegime()) ? portCheatPageSlotOn(s0) : g_CheatActivated[s0];   /* the page's tick as this cart's slot (cheat.c) */
+                    if (on && cheatIsEnemyRockets(s0))
                     {
                         cheatButtonTurnOnCheatForPlayers(s0);
                     }
@@ -842,25 +460,25 @@ void lvlStageLoad(s32 stage)
         skySetStageNum(g_CurrentStageToLoad);
 
         init_watch_at_start_of_stage();
-#ifndef TARGET_N64
         {   /* MP stats: this stage's match end may record (port_mpstats.c) */
-            extern void portMpStatsStageStart(void);
             portMpStatsStageStart();
         }
         {   /* Random / Random Set weapons: this match's roll, before proplvreset2 places the pads */
-            extern void portMpWeaponRoll(void);
             portMpWeaponRoll();
+            {   /* Capture the Flag's places for this match (game_modes.c), before anyone spawns */
+                extern void portModeStageDraw(void);
+                portModeStageDraw();
+            }
         }
-#endif
 
         sub_GAME_7F0C11FC(stage);
 
-        for (i=0; i<4; i++)
+        for (i=0; i<MAX_PLAYER_COUNT; i++)
         {
             s32 s3;
             player_data = (struct player_data *)&g_playerPlayerData[i];
 
-            if (getPlayerCount() == 1)
+            if (portSoloRegime())
             {
                 // s4 variable
                 player_data->autoaim = 0;
@@ -873,14 +491,9 @@ void lvlStageLoad(s32 stage)
 
                 // why is this looping from g_playerPlayerData again, this inner block
                 // gets executed 16 times in multiplayer.
-                for (s3 = 0; s3 < 4; s3++)
+                for (s3 = 0; s3 < MAX_PLAYER_COUNT; s3++)
                 {
-#ifndef TARGET_N64
-                    extern s32 portMpLtkHealthActive(void); /* video.c: Multiplayer Options LTK Health */
                     if (get_scenario() == SCENARIO_LTK || portMpLtkHealthActive())
-#else
-                    if (get_scenario() == SCENARIO_LTK)
-#endif
                     {
                         g_playerPlayerData[s3].handicap = 200.0f;
                     }
@@ -889,11 +502,21 @@ void lvlStageLoad(s32 stage)
                         g_playerPlayerData[s3].handicap = get_player_mp_handicap(s3);
                     }
 
-                    g_playerPlayerData[s3].player_perspective_height = get_player_mp_char_height(s3);
+                    g_playerPlayerData[s3].player_perspective_height = portCoopActive() ? portCoopPlayerPov(s3)
+                                                                                        : get_player_mp_char_height(s3);
                 }
 
                 lvlSetMpTime(get_mp_timelimit());
                 lvlSetMpPoint(get_mp_pointlimit());
+                {   /* GE_MPTIMELIMIT=<seconds> (harness): a short MP time limit, so a
+                     * headless soak reaches the match end (set it on every machine) */
+                    const char *e = getenv("GE_MPTIMELIMIT");
+
+                    if (e != NULL && atoi(e) > 0)
+                    {
+                        lvlSetMpTime(atoi(e) * 60);
+                    }
+                }
                 copy_aim_settings_to_playerdata();
             }
 
@@ -912,7 +535,7 @@ void lvlStageLoad(s32 stage)
             player_data->body_armor_pickups = 0.f; // a different kind of float zero
 
             // g_playerPlayerData s2, different than above
-            for (s3 = 0; s3 < 4; s3++)
+            for (s3 = 0; s3 < MAX_PLAYER_COUNT; s3++)
             {
                 player_data->kill_counts[s3] = 0;
             }
@@ -946,8 +569,11 @@ void lvlStageLoad(s32 stage)
         init_path_table_links();
         init_ejected_cartridges();
 
-        for (s0 = 0; s0 < getPlayerCount(); s0++)
+        /* Co-Op: player 1 LAST - each pass resets the intro's globals (camera
+         * mode, intro cameras, swirl), and the mission intro is player 1's */
+        for (i = 0; i < getPlayerCount(); i++)
         {
+            s0 = portCoopActive() ? (getPlayerCount() - 1 - i) : i;
             set_cur_player(s0);
             reinit_gunheld_totaltime();
             init_player_BONDdata_stats();
@@ -971,18 +597,13 @@ void lvlStageLoad(s32 stage)
     viSetVideoMode(MD_NORMAL);
     D_80048368 = 1.0f;
     lvlSetControlsLockedFlag(0);
-#ifndef TARGET_N64
     { /* the model-part cache's keys are memp addresses this load reused (roc_hooks.c) */
-        extern void portPartCacheStageLoaded(s32 stage);
-        extern void portHwLoadStageLoaded(void);
-        extern void portVehicleCarryReset(void);
         portPartCacheStageLoaded(stage);
         portVehicleCarryReset(); /* vehicle rounding-carry slots keyed by setup address (propobj.c) */
+        portAutogunCoopReset();  /* Co-Op turrets' players, keyed by setup address (propobj.c) */
         portHwLoadStageLoaded(); /* the stage's own loads are the load time, not a hitch (boss.c holds it) */
     }
-#endif
 }
-
 
 
 s32 lvlGetCurrentStageToLoad(void)
@@ -1129,6 +750,99 @@ Gfx *lvlPortalDebug7F0BDF10(Gfx *gdl)
  * Address 0x7F0BE30C (VERSION_US).
  */
 
+/* lvlRender's per-player pass, the port's parts. Each is the block that sat
+ * inline at its call, statement for statement. */
+
+/** Opens a player's pass: its scene wide factor, and where in the window it draws. */
+static Gfx *portPassBegin(Gfx *DL)
+{
+    {   /* the pass's own scene wide factor, not the last ticked player's (bondview2.c) */
+        portSceneWideRestore();
+    }
+    /* Co-Op full views: this pass is a whole 1P frame, drawn into the
+     * player's part of the window (G_SUBSCREEN_EXT; player.c) */
+    DL->words.w0 = PORT_GBIEX_W0(G_SUBSCREEN_EXT);
+    DL->words.w1 = 0;
+    if (portCoopFullViews() && !portCoopOwnerCutscene())
+    {   /* SPLIT LAYOUT (player.c portSplitRect): this player's part as it
+         * slides - w0 bit 0 on, w1 = x << 24 | y << 16 | w << 8 | h in
+         * 1/120ths of the 2x2 grid - or 0x4000, drawn nowhere (out of
+         * lives and shrunk away: the pass still runs, so the world's
+         * tick is untouched); the whole screen is 0 */
+        f32 r[4];
+
+        if (!portSplitRect(get_cur_playernum(), r))
+        {
+            DL->words.w1 = 0x4000;
+        }
+        else
+        {
+            const u32 rx = (u32) (r[0] * 120.0f + 0.5f), ry = (u32) (r[1] * 120.0f + 0.5f);
+            const u32 rw = (u32) (r[2] * 120.0f + 0.5f), rh = (u32) (r[3] * 120.0f + 0.5f);
+
+            if (rx != 0 || ry != 0 || rw != 240 || rh != 240)
+            {
+                DL->words.w0 |= 1;
+                DL->words.w1 = (rx << 24) | (ry << 16) | (rw << 8) | rh;
+            }
+        }
+    }
+    DL++;
+    return DL;
+}
+
+/** The pass's view rect for Player Windows, and its vertical FOV. */
+static void portPassViewFov(void)
+{
+    { /* Player Windows (video.c): this player's view rect, native
+       * coords, so the renderer can blit it to the player's window */
+        portPlayerViewRectSet(get_cur_playernum(), g_CurrentPlayer->viewleft, g_CurrentPlayer->viewtop,
+                              g_CurrentPlayer->viewx, g_CurrentPlayer->viewy);
+    }
+    /* the vanilla height of this view: 220 solo, 109 in a split (whose
+     * views are 119 under full height - same compensation, same reason) */
+    if (g_CurrentPlayer->viewy > ((portViewPlayerCount() == 1) ? VIEWPORT_HEIGHT_DEFAULT : VIEWPORT_HEIGHT_4P))
+    {
+        const f32 vanillah = (f32) ((portViewPlayerCount() == 1) ? VIEWPORT_HEIGHT_DEFAULT : VIEWPORT_HEIGHT_4P);
+        /* Full height (bondview2.c portFullHeightActive) makes the view
+         * 240 lines instead of 220, so widen fovy in tan space by
+         * 240/220 to keep the horizontal FOV vanilla. The math
+         * functions are prototyped explicitly because IDO's math.h
+         * declares none under GCC. */
+        f32 half = g_CurrentPlayer->fovy * (M_PI_F / 360.0f);
+        /* any height above 220 (full height 240, or the pause-box ease between) */
+        viSetFovY(atanf(tanf(half) * ((f32)g_CurrentPlayer->viewy / vanillah)) * (360.0f / M_PI_F));
+    }
+    else
+    {
+        viSetFovY(g_CurrentPlayer->fovy);
+    }
+}
+
+
+/** The world is drawn: flush the sorted transparency, then what must go over
+ *  the world but under the gun. */
+static Gfx *portPassAfterWorld(Gfx *DL)
+{
+    /* Marker (G_DXLU_WORLDEND_EXT): the world is done, so the
+     * renderer flushes its sorted transparent triangles here, before
+     * the gun. The gun depth-tests, so glass flushed after it would
+     * paint over it. */
+    DL->words.w0 = PORT_GBIEX_W0(G_DXLU_WORLDEND_EXT);
+    DL->words.w1 = 0;
+    DL++;
+    {   /* NAMES ABOVE PLAYERS: while the world's depth is still in the
+         * Z-buffer, and before the gun covers them */
+
+        portTexAudit();   /* stage texture pool audit (image.c, docs/port/texpool-audit.md) */
+        {
+            DL = portOverheadNamesRender(DL);
+            DL = portModeRender(DL);   /* King of the Hill / Pad Intentions: the marks and the score line */
+        }
+    }
+    return DL;
+}
+
 Gfx* lvlRender(Gfx* DL)
 {
     gSPSegment(DL++, SPSEGMENT_PHYSICAL, NULL);
@@ -1149,36 +863,23 @@ Gfx* lvlRender(Gfx* DL)
         s32 i;
         s32 pcount;
 
-        pcount = getPlayerCount();
+        pcount = portPassPlayerCount();   /* a Co-Op cutscene draws its owner alone */
 
         gSPClipRatio(DL++, FRUSTRATIO_2);
+        {   /* SPLIT SLIDE (player.c): the parts move once a frame */
+            portSplitAnimTick();
+        }
+        portModeTick();   /* King of the Hill / Pad Intentions (game_modes.c) */
+        portSwopTick();   /* Swop'n'Pop (game_swop.c): the body swap, between two frames' passes */
 
         for(i = 0; i < pcount; i++)
         {
             set_cur_player(get_nth_player_from_shuffled(i));
+            DL = portPassBegin(DL);
 
             viSetViewSize(g_CurrentPlayer->viewx, g_CurrentPlayer->viewy);
             viSetViewPosition(g_CurrentPlayer->viewleft, g_CurrentPlayer->viewtop);
-#ifndef TARGET_N64
-            /* the vanilla height of this view: 220 solo, 109 in a split (whose
-             * views are 119 under full height - same compensation, same reason) */
-            if (g_CurrentPlayer->viewy > ((getPlayerCount() == 1) ? VIEWPORT_HEIGHT_DEFAULT : VIEWPORT_HEIGHT_4P))
-            {
-                const f32 vanillah = (f32) ((getPlayerCount() == 1) ? VIEWPORT_HEIGHT_DEFAULT : VIEWPORT_HEIGHT_4P);
-                /* Full height (bondview2.c portFullHeightActive) makes the view
-                 * 240 lines instead of 220, so widen fovy in tan space by
-                 * 240/220 to keep the horizontal FOV vanilla. The math
-                 * functions are prototyped explicitly because IDO's math.h
-                 * declares none under GCC. */
-                extern float tanf(float);
-                extern float atanf(float);
-                f32 half = g_CurrentPlayer->fovy * (M_PI_F / 360.0f);
-                /* any height above 220 (full height 240, or the pause-box ease between) */
-                viSetFovY(atanf(tanf(half) * ((f32)g_CurrentPlayer->viewy / vanillah)) * (360.0f / M_PI_F));
-            }
-            else
-#endif
-            viSetFovY(g_CurrentPlayer->fovy);
+            portPassViewFov();
             viSetAspect(g_CurrentPlayer->aspect);
 
             DL = viClearZBufCurrentPlayer(DL);
@@ -1200,37 +901,49 @@ Gfx* lvlRender(Gfx* DL)
             }
 
             DL = viSetupScreensForNumPlayers(DL);
-            DL = skyRender(DL);
+            {   /* GE_ORTHO map captures (harness_ortho.c): plain black instead of
+                 * the sky - a backdrop that ignores depth, it filled every
+                 * height slice of an outdoor map */
+                extern s32 portOrthoActive(void);
+
+                if (portOrthoActive())
+                {
+                    DL = viSetFillColor(DL, 0, 0, 0);
+                    DL = viFillScreen(DL);
+                }
+                else
+                {
+                    DL = skyRender(DL);
+                }
+            }
             bgRoomVisibilityRelated();
-#ifndef TARGET_N64
             { /* Random Spawns (bondview.c, safest-spawn picker): record which start
                * pads this player can see, refreshed while the data is fresh */
-                extern void portStartpadVisibilityUpdate(void);
                 portStartpadVisibilityUpdate();
             }
-#endif
             propsTick();
             chraiUpdateOnscreenPropCount();
             chrpropUpdateAutoaimTarget();
+            {   /* GE_MONAUDIT=1: are the monitor screens this shot may walk intact (propobj.c) */
+                portMonitorGdlAudit();
+            }
             chraiCheckUseHeldItems();
 
             if (bond_pressed_reload_activate() && bond_interact_object())
             {
-#ifndef TARGET_N64
-                extern s32 portJoyPortUseNoReload(void);
                 if (!portJoyPortUseNoReload()) /* Port use key: no reload fallback */
-#endif
                 {
                     attempt_reload_item_in_hand(GUNRIGHT);
                     attempt_reload_item_in_hand(GUNLEFT);
                 }
             }
-#ifndef TARGET_N64
+            { /* a gadget use (decoder, datathief...) made in this player's
+               * own pass, on its own on-screen list (gunfire.c) */
+                portGadgetUsePass();
+            }
             { /* Port suite (joy_port.c): reload / prev+next inventory */
-                extern void portJoyPortPlayerTick(void);
                 portJoyPortPlayerTick();
             }
-#endif
 
             propsTickPlayer();
             DL = bgLevelRender(DL);
@@ -1298,13 +1011,7 @@ Gfx* lvlRender(Gfx* DL)
             DL = glassRenderShards(DL);
             DL = explosionRenderFlyingParticles(DL);
 
-#ifndef TARGET_N64
-            portCheatTick(); /* GE_CHEATS one-shot, player context live here */
-            portDualZmgTick();
-            portSpawnWeaponTick(); /* GE_SPAWNWEAPON pickup drops */
-            portSpawnWepTrace();
-            portGotoTick();  /* GE_GOTO test-man steering */
-#endif
+            portHarnessPassTick();   /* the env drivers (harness_level.c): the player context is live here */
 
             if (
 
@@ -1322,18 +1029,15 @@ Gfx* lvlRender(Gfx* DL)
                 set_max_ammo_for_cur_player();
             }
 
-#ifndef TARGET_N64
-            /* Marker (0x47 = G_DXLU_WORLDEND_EXT): the world is done, so the
-             * renderer flushes its sorted transparent triangles here, before
-             * the gun. The gun depth-tests, so glass flushed after it would
-             * paint over it. */
-            DL->words.w0 = (u32)0x47 << 24;
-            DL->words.w1 = 0;
-            DL++;
-#endif
+            DL = portPassAfterWorld(DL);
             if (get_debug_render_raster() == DEB_BOND_VIEW)
             {
-                DL = maybe_mp_interface(DL);
+                extern s32 portOrthoActive(void);
+
+                if (!portOrthoActive())   /* PORT: GE_ORTHO map captures have no gun, HUD or watch */
+                {
+                    DL = maybe_mp_interface(DL);
+                }
             }
             else
             {
@@ -1342,6 +1046,9 @@ Gfx* lvlRender(Gfx* DL)
 
             DL = mp_watch_menu_display(DL);
         }
+        DL->words.w0 = PORT_GBIEX_W0(G_SUBSCREEN_EXT);   /* off: the whole window again */
+        DL->words.w1 = 0;
+        DL++;
     }
 
     gDPSetScissor(DL++, G_SC_NON_INTERLACE, 0, 0, viGetX(), viGetY());
@@ -1474,48 +1181,37 @@ void lvlSetMultipliersForDifficulty(void)
  */
 void lvlTick(void)
 {
-#ifndef TARGET_N64
     s32 portRunning = 1;    /* GE_TICKHZ: clock running (not paused/locked) */
-#endif
+    s32 portDemoScale = 1;  /* a netplay demo at 2x / 4x: fields per tick (net.c netDemoFieldScale) */
 
     tlbmanageResetCurrentEntriesCount();
 
-#ifndef TARGET_N64
     /* GE_TICKHZ: a per-TICK serial (sub-ticks included, paused included).
      * g_GlobalTimer only moves on field ticks, so "did this already run
      * this tick" stamps compared against it admit every sub-tick. */
     g_PortTickSerial++;
-#endif
 
     if (g_ControlsLockedFlag != 0)
     {
         g_ClockTimer = 0;
-#ifndef TARGET_N64
         portRunning = 0;
-#endif
     }
     else if (checkGamePaused() != 0)
     {
         g_ClockTimer = 0;
-#ifndef TARGET_N64
         portRunning = 0;
-#endif
     }
     else
     {
         g_ClockTimer = speedgraphframes;
-#ifndef TARGET_N64
         /* GE_TICKHZ: g_GlobalTickCount must count 60Hz fields, not ticks,
          * because half- and third-rate work (chraction.c `& 1`, bondview2.c `%
          * 3`) keys off it. Always true at GE_TICKHZ=60. */
         if (g_ClockTimer > 0)
-#endif
         {
             g_GlobalTickCount += 1;
-#ifndef TARGET_N64
             { /* deliver positional volumes deferred on sub-ticks (see
                * sndCreatePostEvent) now that a field tick arrived */
-                extern void sndFlushDeferredVolumes(void);
                 sndFlushDeferredVolumes();
             }
             { /* Re-pan live sounds as the listener turns. Run after the
@@ -1523,19 +1219,14 @@ void lvlTick(void)
                * higher tick rate doesn't multiply the traffic. */
                 portSndPanTick();
             }
-#endif
         }
     }
 
-#ifndef TARGET_N64
     /* GE_TICKHZ: g_ClockTimer stays the INTEGER field step (so every
      * discrete subsystem keeps vanilla 60Hz cadence via its existing
      * `> 0` guards); the float delta carries the true fractional step so
      * continuous motion integrates at the raised tick rate. */
-#define PORT_TICK_DELTAF (portRunning ? portTickDelta : 0.0f)
-#else
-#define PORT_TICK_DELTAF (f32) g_ClockTimer     /* expands byte-identical to vanilla */
-#endif
+#define PORT_TICK_DELTAF (portRunning ? portTickDelta * (f32) portDemoScale : 0.0f)
 
 #ifdef VERSION_US
     g_GlobalTimerDelta = PORT_TICK_DELTAF;
@@ -1552,92 +1243,47 @@ void lvlTick(void)
 
     g_GlobalTimer += g_ClockTimer;
 
+
     if ((g_CurrentStageToLoad != LEVELID_TITLE) && (D_80048394 == 0) && (g_ClockTimer > 0))
     {
-#ifndef TARGET_N64
-        /* Multiplayer has its own cheats: with 2+ players these six come from
-         * the Multiplayer Options sheet (video.c portMpCheatSetting), not the
-         * solo cheat menu, and solo never reads the sheet. This pass runs even
-         * when no solo cheat is on; stage end still clears them all
+        /* Multiplayer has its own cheats: with 2+ players every one comes
+         * from the Multiplayer Cheats page (port_mpcheats.c), not the solo
+         * cheat menu, and solo never reads the page. g_PortMpCheatPass lets
+         * the solo-only cheats through cheat.c, per player. This pass runs
+         * even when no solo cheat is on; stage end still clears them all
          * (cheatDisableAllCheats). */
-        if (g_AppendCheatSinglePlayer != 0 || getPlayerCount() >= 2)
+        if (g_AppendCheatSinglePlayer != 0 || portMultiRegime())
         {
-            extern s32 portMpCheatSetting(s32 which);
-            extern s32 portTrueEnemyRocketsEnabled(void);
-            static const s32 mpOwn[7] = { CHEAT_INVISIBILITY, CHEAT_DK_MODE, CHEAT_TINY_BOND,
-                                          CHEAT_PAINTBALL, CHEAT_NO_RADAR_MP, CHEAT_TURBO_MODE,
-                                          CHEAT_INFINITE_AMMO };
+            const s32 mp = portMultiRegime();
             s32 i;
 
+            g_PortMpCheatPass = mp;
             for (i = 1; i != CHEAT_INVALID; i++)
             {
-                s32 on = g_CheatActivated[i] && (!cheatIsEnemyRockets(i) || portTrueEnemyRocketsEnabled());
+                s32 on = (mp ? (portCheatPageSlotOn(i) && !portMpCheatDmOff(i)) : g_CheatActivated[i])   /* no 2x weapons in a deathmatch */
+                      && (!cheatIsEnemyRockets(i) || portTrueEnemyRocketsEnabled());
 
-                if (getPlayerCount() >= 2)
-                {
-                    s32 w;
-
-                    for (w = 0; w < 7; w++)
-                    {
-                        if (mpOwn[w] == i)
-                        {
-                            on = portMpCheatSetting(w);
-                            break;
-                        }
-                    }
-                }
                 if (on)
                 {
-                    extern s32 g_PortHudMsgQuiet; /* bondview2.c hudmsgBottomShow */
 
-                    g_PortHudMsgQuiet = getPlayerCount() >= 2;   /* no "PAINTBALL MODE ON" popup at an MP start */
+                    g_PortHudMsgQuiet = mp;   /* no "PAINTBALL MODE ON" popup at an MP start */
                     cheatButtonTurnOnCheatForPlayers(i);
                     g_PortHudMsgQuiet = 0;
                 }
             }
-            if (getPlayerCount() >= 2)
+            g_PortMpCheatPass = 0;
+            if (mp)
             {   /* log which are on, once per MP stage, so they show up
                  * in a user's log */
-                extern int printf(const char *, ...);
-                static const char *const mpName[7] = { "Invisibility", "DK Mode", "Tiny Players",
-                                                       "Paintball Mode", "No Radar", "Turbo Mode",
-                                                       "Unlimited Ammo" };
-                s32 w;
-                s32 any = 0;
+                char names[512];
 
-                printf("ge: mp: cheats from Multiplayer Options:");
-                for (w = 0; w < 7; w++)
-                {
-                    if (portMpCheatSetting(w))
-                    {
-                        printf("%s %s", any ? "," : "", mpName[w]);
-                        any = 1;
-                    }
-                }
-                printf("%s\n", any ? "" : " none");
+                portMpCheatLogLine(names, (s32) sizeof(names));
+                printf("ge: mp: cheats from the Cheats page: %s\n", names[0] != '\0' ? names : "none");
             }
         }
-#else
-        if (g_AppendCheatSinglePlayer != 0)
-        {
-            s32 i;
-            for (i = 1; i != CHEAT_INVALID; i++)
-            {
-#ifndef TARGET_N64
-                extern s32 portTrueEnemyRocketsEnabled(void);
-                if (g_CheatActivated[i] && (!cheatIsEnemyRockets(i) || portTrueEnemyRocketsEnabled()))
-#else
-                if (g_CheatActivated[i] && !cheatIsEnemyRockets(i))
-#endif
-                {
-                    cheatButtonTurnOnCheatForPlayers(i);
-                }
-            }
-        }
-#endif
     }
 
-    if ((getPlayerCount() >= 2) && (g_CurrentStageToLoad != LEVELID_TITLE))
+    if ((portMultiRegime()) && (g_CurrentStageToLoad != LEVELID_TITLE))
     {
         if (get_mission_state() == MISSION_STATE_6)
         {
@@ -1744,6 +1390,26 @@ void lvlTick(void)
                 }
             }
 
+            {   /* KING OF THE HILL / PAD INTENTIONS / CAPTURE THE FLAG (Wreck 2026-12-09: "It ends
+                 * very abruptly when the last point is scored ... stop player movement and wait two
+                 * seconds"): their last point is a clock's or a capture, not a death, so no dying
+                 * player held the end back. Hold it two seconds with play stopped (Rare's own
+                 * freeze, the branch below). */
+                static s32 hold;
+
+                if (mp_players_over_point_limit > 0 && portModeActive())
+                {
+                    hold += speedgraphframes;
+                    if (hold < 120)
+                    {
+                        mp_player_currently_in_dying_animation++;
+                    }
+                }
+                else
+                {
+                    hold = 0;
+                }
+            }
             if (mp_players_over_point_limit > 0)
             {
                 if (mp_player_currently_in_dying_animation == 0)
@@ -1761,14 +1427,10 @@ void lvlTick(void)
 
 
         // YOLT scenario: end-of-game tracking.
-#ifndef TARGET_N64
         /* PORT: the same tracking for the Limits screen's Lives in any
          * scenario (front.c portMpLives: YOLT is 2). In a team scenario the
          * match ends when one team is left. */
         if ((portMpLives() > 0) && (g_ClockTimer != 0))
-#else
-        if ((get_scenario() == SCENARIO_YOLT) && (g_ClockTimer != 0))
-#endif
         {
             s32 player_count;
             s32 killed_count;
@@ -1787,7 +1449,9 @@ void lvlTick(void)
                 killed_count = 0;
                 not_dead_count = 0;
 
-                for (j = 0; j < player_count; j++)
+                /* every loaded seat's kills on i (a departed higher seat's too -
+                 * player.c portSeatTotal); offline it is player_count */
+                for (j = 0; j < portSeatTotal(); j++)
                 {
                     if (g_playerPointers[j]->bonddead == 0)
                     {
@@ -1796,11 +1460,7 @@ void lvlTick(void)
                     killed_count += g_playerPlayerData[j].kill_counts[i];
                 }
 
-#ifndef TARGET_N64
                 if (killed_count >= portMpLives())
-#else
-                if (killed_count >= 2)
-#endif
                 {
                     if (g_playerPlayerData[i].order_out_in_yolt == 0)
                     {
@@ -1818,14 +1478,24 @@ void lvlTick(void)
                 }
             }
 
-#ifndef TARGET_N64
-            if (portMpTeamsOn())
+            if (portCoopActive())
+            {   /* CO-OP LIVES (front.c Game Limits; Murk: "when all players are
+                 * dead we must go back and restart the mission"): the team plays
+                 * on while anyone has a life left; once all are out and down,
+                 * the mission is lost (mpmenu.c portCoopMissionLost) */
+
+                if (killed_total >= player_count && fully_dead_total >= player_count)
+                {
+                    portCoopMissionLost();
+                }
+            }
+            else if (portMpTeamsOn())
             {   /* teams: over once a single team has anyone with lives left */
                 s32 teams_left = 0;
                 s32 all_fully_dead = TRUE;
                 s32 t;
 
-                for (t = 0; t < 2; t++)
+                for (t = 0; t < PORT_MP_TEAMS; t++)
                 {
                     for (i = 0; i < player_count; i++)
                     {
@@ -1858,7 +1528,6 @@ void lvlTick(void)
                 }
             }
             else
-#endif
             if (fully_dead_total >= player_count - 1)
             {
                 mpCalculateAwards(FALSE);
@@ -1942,16 +1611,12 @@ void lvlTick(void)
         lvlSetMultipliersForDifficulty();
         updateRoomStatusFlags();
 
-#ifndef TARGET_N64
         { /* GE_INVIS=1: hold the Bond-invisible cheat flag every tick, so
            * observation runs see cameras in their idle sweep, not tracking the player. */
-            extern char *getenv(const char *);
-            extern void bondviewSetVisibleToGuardsFlag(s32);
             static int invis = -1;
-            if (invis < 0) invis = getenv("GE_INVIS") != NULL;
+            portEnvSet("GE_INVIS", &invis);
             if (invis) bondviewSetVisibleToGuardsFlag(FALSE);
         }
-#endif
         sub_GAME_7F092E50();
         skyTick();
 #ifdef VERSION_EU
@@ -2270,9 +1935,6 @@ void lvlViewMoveTick(void)
 }
 
 
-
-
-
 void lvlUnloadStageTextData(void)
 {
     if (g_MpSoundStateRelated != NULL)
@@ -2301,7 +1963,6 @@ void lvlUnloadStageTextData(void)
     cleanupSFXRelated();
     cleanupplayersoundrelated();
     set_missionstate_zero();
-#ifndef TARGET_N64
     /* Stage unload (every restart / return to title): the state change
      * above can be a no-op, so stop any music player the state machine lost
      * track of, or it would play into the next stage (music.c
@@ -2315,7 +1976,6 @@ void lvlUnloadStageTextData(void)
         s32 killed = portSndKillAllSfx(&voices);
         fprintf(stderr, "ge: snd: stage unload - %d live sfx state(s) killed (%d with a voice)\n", killed, voices);
     }
-#endif
     cleanup_rooms();
 }
 

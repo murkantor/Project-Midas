@@ -1724,19 +1724,23 @@ typedef struct {
 
 /*
  * Generic Gfx Packet
+ *
+ * PC port: 32-bit words on every host, so sizeof(Gfx) is 8 and ROM display
+ * lists run in place. GBI_PTRWORD truncates a host pointer into a word, which
+ * is exact because DL memory is pinned below 0x80000000 (port_hostptr.h).
  */
 typedef struct {
-	uintptr_t w0;
-	uintptr_t w1;
+	uint32_t w0;
+	uint32_t w1;
 } Gwords;
+#define GBI_PTRWORD(p)	((uint32_t)(uintptr_t)(p))
 
 /*
  * This union is the fundamental type of the display list.
  * It is, by law, exactly 64 bits in size.
  *
- * (Edit: except on 64-bit, where it is exactly 128 bit. On little-endian or
- * 64-bit systems, only the 'words' member may be accessed; the rest of the
- * structs don't have matching layouts for now.)
+ * (On little-endian systems only the 'words' member may be accessed; the
+ * rest of the structs don't have matching layouts for now.)
  */
 typedef union {
 	Gwords		words;
@@ -1762,6 +1766,12 @@ typedef union {
 	long long int	force_structure_alignment;
 } Gfx;
 
+#ifdef __cplusplus
+static_assert(sizeof(Gfx) == 8, "Gfx must stay 8 bytes: ROM display lists run in place");
+#else
+_Static_assert(sizeof(Gfx) == 8, "Gfx must stay 8 bytes: ROM display lists run in place");
+#endif
+
 /*
  * Macros to assemble the graphics display list
  */
@@ -1774,12 +1784,12 @@ typedef union {
 	Gfx *_g = (Gfx *)(pkt);						\
 									\
 	_g->words.w0 = _SHIFTL((c), 24, 8) | _SHIFTL((l), 0, 24);	\
-	_g->words.w1 = (uintptr_t)(s);				\
+	_g->words.w1 = GBI_PTRWORD(s);				\
 }
 
 #define	gsDma0p(c, s, l)						\
 {{									\
-	_SHIFTL((c), 24, 8) | _SHIFTL((l), 0, 24), (uintptr_t)(s)	\
+	_SHIFTL((c), 24, 8) | _SHIFTL((l), 0, 24), GBI_PTRWORD(s)	\
 }}
 
 #define	gDma1p(pkt, c, s, l, p)						\
@@ -1788,14 +1798,14 @@ typedef union {
 									\
 	_g->words.w0 = (_SHIFTL((c), 24, 8) | _SHIFTL((p), 16, 8) |	\
 			_SHIFTL((l), 0, 16));				\
-	_g->words.w1 = (uintptr_t)(s);				\
+	_g->words.w1 = GBI_PTRWORD(s);				\
 }
 
 #define	gsDma1p(c, s, l, p)						\
 {{									\
 	(_SHIFTL((c), 24, 8) | _SHIFTL((p), 16, 8) | 			\
 	 _SHIFTL((l), 0, 16)), 						\
-        (uintptr_t)(s)						\
+        GBI_PTRWORD(s)						\
 }}
 
 #define	gDma2p(pkt, c, adrs, len, idx, ofs)				\
@@ -1803,13 +1813,13 @@ typedef union {
 	Gfx *_g = (Gfx *)(pkt);						\
 	_g->words.w0 = (_SHIFTL((c),24,8)|_SHIFTL(((len)-1)/8,19,5)|	\
 			_SHIFTL((ofs)/8,8,8)|_SHIFTL((idx),0,8));	\
-	_g->words.w1 = (uintptr_t)(adrs);				\
+	_g->words.w1 = GBI_PTRWORD(adrs);				\
 }
 #define	gsDma2p(c, adrs, len, idx, ofs)					\
 {{									\
 	(_SHIFTL((c),24,8)|_SHIFTL(((len)-1)/8,19,5)|			\
 	 _SHIFTL((ofs)/8,8,8)|_SHIFTL((idx),0,8)),			\
-        (uintptr_t)(adrs)						\
+        GBI_PTRWORD(adrs)						\
 }}
 
 #define	gSPNoOp(pkt)		gDma0p(pkt, G_SPNOOP, 0, 0)
@@ -1840,12 +1850,12 @@ typedef union {
 	Gfx *_g = (Gfx *)(pkt);						\
 	_g->words.w0 =							\
 	  _SHIFTL(G_VTX,24,8)|_SHIFTL((n),12,8)|_SHIFTL((v0)+(n),1,7);	\
-	_g->words.w1 = (uintptr_t)(v);				\
+	_g->words.w1 = GBI_PTRWORD(v);				\
 }
 # define	gsSPVertex(v, n, v0)					\
 {{									\
 	(_SHIFTL(G_VTX,24,8)|_SHIFTL((n),12,8)|_SHIFTL((v0)+(n),1,7)),	\
-        (uintptr_t)(v)						\
+        GBI_PTRWORD(v)						\
 }}
 #elif	(defined(F3DEX_GBI)||defined(F3DLP_GBI))
 /*
@@ -1910,12 +1920,12 @@ typedef union {
 	Gfx *_g = (Gfx *)(pkt);						\
 									\
 	_g->words.w0 = _SHIFTL((c), 24, 8);				\
-	_g->words.w1 = (uintptr_t)(p0);				\
+	_g->words.w1 = GBI_PTRWORD(p0);				\
 }
 
 #define	gsImmp1(c, p0)							\
 {{									\
-	_SHIFTL((c), 24, 8), (uintptr_t)(p0)				\
+	_SHIFTL((c), 24, 8), GBI_PTRWORD(p0)				\
 }}
 
 #define	gImmp2(pkt, c, p0, p1)						\
@@ -1952,13 +1962,13 @@ typedef union {
 									\
 	_g->words.w0 = (_SHIFTL((c), 24, 8)  | _SHIFTL((p0), 8, 16) |	\
 			_SHIFTL((p1), 0, 8));				\
-	_g->words.w1 = (uintptr_t) (dat);				\
+	_g->words.w1 = GBI_PTRWORD(dat);				\
 }
 
 #define	gsImmp21(c, p0, p1, dat)					\
 {{									\
 	_SHIFTL((c), 24, 8) | _SHIFTL((p0), 8, 16) | _SHIFTL((p1), 0, 8),\
-        (uintptr_t) (dat)						\
+        GBI_PTRWORD(dat)						\
 }}
 
 #ifdef	F3DEX_GBI_2
@@ -2405,7 +2415,7 @@ typedef union {
 {									\
 	Gfx *_g = (Gfx *)(pkt);						\
 	_g->words.w0 = _SHIFTL(G_RDPHALF_1,24,8);			\
-	_g->words.w1 = (uintptr_t)(dl);				\
+	_g->words.w1 = GBI_PTRWORD(dl);				\
 	_g = (Gfx *)(pkt);						\
 	_g->words.w0 = (_SHIFTL(G_BRANCH_Z,24,8)|			\
 		        _SHIFTL((vtx)*5,12,12)|_SHIFTL((vtx)*2,0,12));	\
@@ -2414,7 +2424,7 @@ typedef union {
 
 #define	gsSPBranchLessZrg(dl, vtx, zval, near, far, flag, zmin, zmax)	      \
 {{	_SHIFTL(G_RDPHALF_1,24,8),					      \
-	(uintptr_t)(dl),						}},    \
+	GBI_PTRWORD(dl),						}},    \
 {{	_SHIFTL(G_BRANCH_Z,24,8)|_SHIFTL((vtx)*5,12,12)|_SHIFTL((vtx)*2,0,12),\
 	G_DEPTOZSrg(zval, near, far, flag, zmin, zmax),			}}
 
@@ -2434,7 +2444,7 @@ typedef union {
 {									\
 	Gfx *_g = (Gfx *)(pkt);						\
 	_g->words.w0 = _SHIFTL(G_RDPHALF_1,24,8);			\
-	_g->words.w1 = (uintptr_t)(dl);				\
+	_g->words.w1 = GBI_PTRWORD(dl);				\
 	_g = (Gfx *)(pkt);						\
 	_g->words.w0 = (_SHIFTL(G_BRANCH_Z,24,8)|			\
 		        _SHIFTL((vtx)*5,12,12)|_SHIFTL((vtx)*2,0,12));	\
@@ -2443,7 +2453,7 @@ typedef union {
 
 #define	gsSPBranchLessZraw(dl, vtx, zval)				\
 {{	_SHIFTL(G_RDPHALF_1,24,8),					      \
-	(uintptr_t)(dl),						}},    \
+	GBI_PTRWORD(dl),						}},    \
 {{	_SHIFTL(G_BRANCH_Z,24,8)|_SHIFTL((vtx)*5,12,12)|_SHIFTL((vtx)*2,0,12),\
 	(unsigned int)(zval),						}}
 
@@ -2457,19 +2467,19 @@ typedef union {
 {									\
 	Gfx *_g = (Gfx *)(pkt);						\
 	_g->words.w0 = _SHIFTL(G_RDPHALF_1,24,8);			\
-	_g->words.w1 = (uintptr_t)(uc_dstart);			\
+	_g->words.w1 = GBI_PTRWORD(uc_dstart);			\
 	_g = (Gfx *)(pkt);						\
 	_g->words.w0 = (_SHIFTL(G_LOAD_UCODE,24,8)|			\
 			_SHIFTL((int)(uc_dsize)-1,0,16));		\
-	_g->words.w1 = (uintptr_t)(uc_start);			\
+	_g->words.w1 = GBI_PTRWORD(uc_start);			\
 }
 
 #define	gsSPLoadUcodeEx(uc_start, uc_dstart, uc_dsize)			\
 {{	_SHIFTL(G_RDPHALF_1,24,8),					\
-	(uintptr_t)(uc_dstart),				}},	\
+	GBI_PTRWORD(uc_dstart),				}},	\
 {{	_SHIFTL(G_LOAD_UCODE,24,8)|					\
 	  _SHIFTL((int)(uc_dsize)-1,0,16),				\
-	(uintptr_t)(uc_start),				}}
+	GBI_PTRWORD(uc_start),				}}
 
 #define	gSPLoadUcode(pkt, uc_start, uc_dstart)				\
         gSPLoadUcodeEx((pkt), (uc_start), (uc_dstart), SP_UCODE_DATA_SIZE)
@@ -2493,14 +2503,14 @@ typedef union {
 	Gfx *_g = (Gfx *)(pkt);						\
 	_g->words.w0 = _SHIFTL(G_DMA_IO,24,8)|_SHIFTL((flag),23,1)|	\
 	  _SHIFTL((dmem)/8,13,10)|_SHIFTL((size)-1,0,12);		\
-	_g->words.w1 = (uintptr_t)(dram);				\
+	_g->words.w1 = GBI_PTRWORD(dram);				\
 }
 
 #define	gsSPDma_io(flag, dmem, dram, size)				\
 {{									\
 	_SHIFTL(G_DMA_IO,24,8)|_SHIFTL((flag),23,1)|			\
 	_SHIFTL((dmem)/8,13,10)|_SHIFTL((size)-1,0,12),			\
-	(uintptr_t)(dram)						\
+	GBI_PTRWORD(dram)						\
 }}
 
 #define	gSPDmaRead(pkt,dmem,dram,size)	gSPDma_io((pkt),0,(dmem),(dram),(size))
@@ -3100,14 +3110,14 @@ typedef union {
 									\
 	_g->words.w0 = _SHIFTL(cmd, 24, 8) | _SHIFTL(fmt, 21, 3) |	\
 		       _SHIFTL(siz, 19, 2) | _SHIFTL((width)-1, 0, 12);	\
-	_g->words.w1 = (uintptr_t)(i);				\
+	_g->words.w1 = GBI_PTRWORD(i);				\
 }
 
 #define	gsSetImage(cmd, fmt, siz, width, i)				\
 {{									\
 	_SHIFTL(cmd, 24, 8) | _SHIFTL(fmt, 21, 3) |			\
 	_SHIFTL(siz, 19, 2) | _SHIFTL((width)-1, 0, 12),		\
-	(uintptr_t)(i)						\
+	GBI_PTRWORD(i)						\
 }}
 
 #define	gDPSetColorImage(pkt, f, s, w, i)	gSetImage(pkt, G_SETCIMG, f, s, w, i)
@@ -4771,15 +4781,15 @@ typedef union {
 #endif
 
 #define gsDPWord(wordhi, wordlo)			\
-    gsImmp1(G_RDPHALF_1, (uintptr_t)(wordhi)),	\
-    gsImmp1(G_RDPHALF_2, (uintptr_t)(wordlo))
+    gsImmp1(G_RDPHALF_1, GBI_PTRWORD(wordhi)),	\
+    gsImmp1(G_RDPHALF_2, GBI_PTRWORD(wordlo))
 
 #define gDPWord(pkt, wordhi, wordlo)      		\
 {							\
     Gfx *_g = (Gfx *)(pkt);				\
 							\
-    gImmp1(pkt, G_RDPHALF_1, (uintptr_t)(wordhi));	\
-    gImmp1(pkt, G_RDPHALF_2, (uintptr_t)(wordlo));	\
+    gImmp1(pkt, G_RDPHALF_1, GBI_PTRWORD(wordhi));	\
+    gImmp1(pkt, G_RDPHALF_2, GBI_PTRWORD(wordlo));	\
 }
 
 #define	gDPFullSync(pkt)	gDPNoParam(pkt, G_RDPFULLSYNC)

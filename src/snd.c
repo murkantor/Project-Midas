@@ -1,11 +1,12 @@
 #include <ultra64.h>
-#ifndef TARGET_N64
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <stdlib.h> /* getenv for GE_SNDEVTQ */
-#endif
+#include <stdio.h>  /* portSndCensus (GE_SNDCENSUS) */
 #include <PR/libaudio.h>
 #include <os_extension.h>
 #include "music.h"
 #include "snd.h"
+#include "port_game.h"
 //likely named gslibaudio.c from xbla
 /**
  * EU .data, offset from start of data_seg : 0x3620
@@ -100,6 +101,7 @@ struct D_800243E4_s {
 };
 
 s32 g_sndUnused800243E0 = 0;
+s32 g_PortSndPreemptNow = 0;   /* PORT: see sndStartSound's unk38 */
 
 // // TODO: is this struct really the answer?
 struct D_800243E4_s D_800243E4 = { {NULL, NULL}, NULL};
@@ -145,7 +147,6 @@ void sndSetSfxSlotVolume(u8 arg0, u16 arg1);
 
 // end forward declarations
 
-#ifndef TARGET_N64
 /* ============================ SFX EVENT QUEUE ============================
  * PORT: every SFX event post goes through here so a full event queue can't make
  * sounds cut out.
@@ -179,13 +180,7 @@ s32 portSndEvtqPolicy(void)
 {
     static s32 on = -1;
 
-    if (on < 0)
-    {
-        const char *e = getenv("GE_SNDEVTQ");
-
-        on = (e != NULL && e[0] == '0') ? 0 : 1;
-    }
-    return on;
+    return portEnvNot0("GE_SNDEVTQ", &on);
 }
 
 static s32 s_EvtqCoalesced;
@@ -194,7 +189,6 @@ static s32 s_EvtqFullPosts;
 
 static void portSndEvtqCensus(ALEventQueue *evtq)
 {
-    extern int printf(const char *, ...);
     ALLink *node;
     ALSoundState *st;
     s32 used = 0, due = 0, heartbeat = 0, states = 0, voiced = 0, waiting = 0;
@@ -255,11 +249,17 @@ static void portSndEvtqCensus(ALEventQueue *evtq)
            s_EvtqCoalesced, s_EvtqEvicted, s_EvtqFullPosts);
 }
 
+/* AL lock audit (docs/port/sdl3-x64-migration.md 5.2): the audio thread owns
+ * alAudioFrame now, so every game-side walk of the event queue or of the
+ * D_800243E4 state list, and every state field written for a sound the
+ * player may be handling, sits under osSetIntMask(OS_IM_NONE), the SDK's own
+ * lock. The handler's posts from inside alAudioFrame nest on it safely. */
 void portSndPostEvent(ALEventQueue *evtq, ALEvent *evt, ALMicroTime delta)
 {
     ALSndpEvent *in = (ALSndpEvent *) evt;
     s32 continuous;
     ALLink *node;
+    OSIntMask mask = osSetIntMask(OS_IM_NONE);
 
     continuous = portSndEvtqPolicy() && (delta == 0) && (in->common.state != NULL)
                  && ((in->common.type & SND_EVT_CONTINUOUS) != 0);
@@ -280,6 +280,7 @@ void portSndPostEvent(ALEventQueue *evtq, ALEvent *evt, ALMicroTime delta)
                 /* vol.vol, pan32.pan32 and unks32.val8 are the same slot */
                 q->unks32.val8 = in->unks32.val8;
                 s_EvtqCoalesced++;
+                osSetIntMask(mask);
                 return;
             }
         }
@@ -335,16 +336,15 @@ void portSndPostEvent(ALEventQueue *evtq, ALEvent *evt, ALMicroTime delta)
         s_EvtqFullPosts++;
         if (evtq->freeList.next != NULL)
         {
+            osSetIntMask(mask);
             return; /* only the heartbeat's slot is left: drop this post */
         }
     }
 #undef SND_EVTQ_FULL
 
     alEvtqPostEvent(evtq, evt, delta);
+    osSetIntMask(mask);
 }
-#else
-#define portSndPostEvent(q, e, d) alEvtqPostEvent((q), (e), (d))
-#endif
 
 
 /**
@@ -408,12 +408,10 @@ void sndNewPlayerInit(ALSeqpSfxConfig *sfxSeqpConfig)
      * Start responding to API events
      */
     evt.type = AL_SNDP_API_EVT;
-#ifndef TARGET_N64
     /* Vanilla sets only this event's type, leaving `state` as stack garbage that
      * sndRemoveEvents could match against a disposed state and purge the
      * heartbeat, so set it to NULL so it can never collide with a live state. */
     ((ALSndpEvent *) &evt)->common.state = NULL;
-#endif
     portSndPostEvent(&g_sndPlayerPtr->evtq, (ALEvent *)&evt, g_sndPlayerPtr->frameTime);
     g_sndPlayerPtr->nextDelta = alEvtqNextEvent(&g_sndPlayerPtr->evtq, &g_sndPlayerPtr->nextEvent);
 }
@@ -429,16 +427,13 @@ ALMicroTime sndPlayerVoiceHandler(void *node)
     ALSndPlayer *sndp = (ALSndPlayer *) node;
     ALSndpEvent evt;
 
-#ifndef TARGET_N64
     /* Safety net: once the event queue is exhausted alEvtqNextEvent returns delta 0
      * with type -1 forever, which would spin this loop and freeze the game; the
      * cause is fixed in sndCreatePostEvent and this is the net. */
     s32 ge_spin = 0;
-#endif
 
     do
     {
-#ifndef TARGET_N64
         /* An empty allocated list means the self-perpetuating API heartbeat was
          * lost (its re-post can lose to a full queue), leaving nothing to wake
          * the player, so post a new one instead of spinning on type -1. */
@@ -454,7 +449,6 @@ ALMicroTime sndPlayerVoiceHandler(void *node)
 
             if (!healed)
             {
-                extern int printf(const char *, ...);
                 healed = 1;
                 printf("ge: snd: event queue exhausted - heartbeat lost, re-posted\n");
             }
@@ -469,20 +463,16 @@ ALMicroTime sndPlayerVoiceHandler(void *node)
             static s32 reported;
             if (!reported)
             {
-                extern int printf(const char *, ...);
                 reported = 1;
                 printf("ge: snd: event queue exhausted (nextDelta stuck at 0) - breaking out\n");
             }
             return sndp->frameTime;
         }
-#endif
         switch (sndp->nextEvent.type)
         {
             case (AL_SNDP_API_EVT):
                 evt.common.type = (s16)AL_SNDP_API_EVT;
-#ifndef TARGET_N64
                 evt.common.state = NULL; /* see sndNewPlayerInit - never let it name a state */
-#endif
                 portSndPostEvent(&sndp->evtq, (ALEvent *)&evt, sndp->frameTime);
                 break;
 
@@ -792,14 +782,12 @@ void sndDisposeSound(ALSoundState *state)
 
     sndUnlinkClearSound(state);
     sndRemoveEvents(&g_sndPlayerPtr->evtq, state, 0xffff);
-#ifndef TARGET_N64
     {
         /* A deferred volume/pan must die with its sound, or the next sndPlaySfx
          * that reuses this state would get the old sound's volume at the next flush. */
         extern void portSndDropDeferred(ALSoundState *s);
         portSndDropDeferred(state);
     }
-#endif
 }
 
 /**
@@ -847,11 +835,9 @@ void sndRemoveEvents(ALEventQueue *evtq, ALSoundState *state, u16 eventType)
         thisEvent = (ALSndpEvent *)&thisItem->evt;
 
         if (thisEvent->common.state == state && (((u16)thisItem->evt.type & (u16)eventType) != 0)
-#ifndef TARGET_N64
             /* Never purge the heartbeat: AL_SNDP_API_EVT is the only self-reposting
              * event and has no owning state, so losing it stops the player's wake-ups. */
             && thisEvent->common.type != AL_SNDP_API_EVT
-#endif
            )
         {
             if (nextItem != NULL)
@@ -884,6 +870,7 @@ s32 sndCountAllocList(s16 *allocListCount, s16 *freeListCount)
     u16 counter1;
     u16 counter2;
     u16 returnCounter;
+    OSIntMask mask = osSetIntMask(OS_IM_NONE);
 
     ALEventQueue *evtq = (ALEventQueue *)&D_800243E4;
 
@@ -908,6 +895,7 @@ s32 sndCountAllocList(s16 *allocListCount, s16 *freeListCount)
 
     *allocListCount = (s16) counter2;
     *freeListCount = (s16) counter1;
+    osSetIntMask(mask);
 
     return returnCounter;
 }
@@ -955,7 +943,13 @@ ALSoundState *sndSetupSound(struct ALBankAlt_s *soundBank, ALSound* sound)
         state->priority = decayTimeFlag + 0x40;
 
         state->playingState = AL_UNKOWN_5;
-        state->unk38 = 2;
+        /* PORT: g_PortSndPreemptNow (gunfire.c, a player's own shot) skips the
+         * two 33 ms voice retries and preempts the oldest sound at once. With
+         * every voice held by explosion tails, a gun firing faster than the
+         * ~66 ms the retries take cancelled each waiting shot before it could
+         * preempt: gunfire went silent until the blasts died away (Discord
+         * 2026-11-19; worse with Unlimited Explosions' 100 blasts). */
+        state->unk38 = g_PortSndPreemptNow ? 0 : 2;
         state->sound = sound;
         state->pitch_2c = 1.0f;
         state->unk3e = (keymap->keyMax & (u8)0xf0);
@@ -978,20 +972,17 @@ ALSoundState *sndSetupSound(struct ALBankAlt_s *soundBank, ALSound* sound)
         state->fxMix = (u8)AL_DEFAULT_FXMIX;
         state->pan = (u8)AL_PAN_CENTER;
         state->vol = (u16)0x7fff;
-#ifndef TARGET_N64
         /* STEREO PANNING: this state has just been claimed off the free
          * list for a new sound, so it must not inherit the previous
          * occupant's emitter - it would be re-panned to wherever that one
          * was until its own owner posts. This is the whole lifetime
          * story for the tracking (see snd.h). */
         state->portPanTracked = 0;
-#endif
     }
 
     return state;
 }
 
-#ifndef TARGET_N64
 /**
  * Head of the allocated (live) sound state list. sndSetupSound pushes onto
  * it and sndUnlinkClearSound removes from it, so it is exactly the set of
@@ -1002,10 +993,8 @@ ALSoundState *sndGetAllocatedList(void)
 {
     return (ALSoundState *) D_800243E4.node.next;
 }
-#endif
 
 
-#ifndef TARGET_N64
 /**
  * Stage unload kill: stop every live SFX state synchronously after the
  * cleanup*() calls have run.
@@ -1019,13 +1008,68 @@ ALSoundState *sndGetAllocatedList(void)
  *
  * Each state is disposed exactly as the END handler would (stop and free the
  * synth voice, unlink, purge its queued events, clear the owner back-pointer so
- * g_TankSfxState etc. read NULL). Main thread only: portAudioPump runs on the
- * same thread, so the player is never mid-callback here. Returns the number of
+ * g_TankSfxState etc. read NULL). The AL lock is held for the whole loop, so the
+ * audio thread's player is never mid-callback here. Returns the number of
  * states killed; `voices` = how many owned a synth voice.
  */
+/* GE_SNDCENSUS=1 (net.c, every 5 s): the live sfx states by sound, so a
+ * leak names its sound. live/free = the state pool, voice = holding a voice,
+ * loop = an infinite-decay (looping) sound, wait = no voice yet. */
+void portSndCensus(const char *tag)
+{
+    enum { TOP = 6, MAXK = 64 };
+    const ALSound *keys[MAXK];
+    s32 counts[MAXK];
+    s32 nk = 0, live = 0, nfree = 0, voice = 0, loop = 0, wait = 0, i, j;
+    OSIntMask mask = osSetIntMask(OS_IM_NONE);
+    ALSoundState *state = (ALSoundState *) D_800243E4.node.next;
+    ALSoundState *f = (ALSoundState *) D_800243E4.g_sndPlayerSoundStatePtr;
+    char line[512];
+    s32 len;
+
+    for (; f != NULL && nfree < 100000; f = (ALSoundState *) f->link.next)
+    {
+        nfree++;
+    }
+    for (; state != NULL && live < 100000; state = (ALSoundState *) state->link.next)
+    {
+        live++;
+        if (state->unk3e & 4) voice++;
+        if (state->unk3e & 2) loop++;
+        if (!(state->unk3e & 4)) wait++;
+        for (i = 0; i < nk && keys[i] != state->sound; i++) {}
+        if (i < nk) counts[i]++;
+        else if (nk < MAXK) { keys[nk] = state->sound; counts[nk] = 1; nk++; }
+    }
+    osSetIntMask(mask);
+    len = snprintf(line, sizeof(line), "ge: snd: census %s live=%d free=%d voice=%d loop=%d novoice=%d |", tag, live, nfree, voice, loop, wait);
+    for (j = 0; j < TOP; j++)
+    {
+        s32 best = -1, idx = -1, k;
+        for (i = 0; i < nk; i++)
+        {
+            if (counts[i] > 0 && (best < 0 || counts[i] > counts[best])) best = i;
+        }
+        if (best < 0) break;
+        if (g_musicSfxBufferPtr != NULL && g_musicSfxBufferPtr->instArray[0] != NULL)
+        {
+            ALInstrument *in = g_musicSfxBufferPtr->instArray[0];
+            for (k = 0; k < in->soundCount; k++)
+            {
+                if (in->soundArray[k] == keys[best]) { idx = k; break; }
+            }
+        }
+        len += snprintf(line + len, sizeof(line) - len, " sfx%d x%d", idx, counts[best]);
+        counts[best] = -counts[best];
+        if (len >= (s32) sizeof(line) - 24) break;
+    }
+    fprintf(stderr, "%s\n", line);
+}
+
 s32 portSndKillAllSfx(s32 *voices)
 {
     s32 n = 0, v = 0;
+    OSIntMask mask = osSetIntMask(OS_IM_NONE);
     ALSoundState *state = (ALSoundState *) D_800243E4.node.next;
 
     while (state != NULL)
@@ -1046,13 +1090,13 @@ s32 portSndKillAllSfx(s32 *voices)
     {
         ((ALSndpEvent *) &g_sndPlayerPtr->nextEvent)->common.type = AL_SNDP_PAN_EVT;
     }
+    osSetIntMask(mask);
     if (voices != NULL)
     {
         *voices = v;
     }
     return n;
 }
-#endif
 
 /**
  * 9904    70008D04
@@ -1112,7 +1156,9 @@ void sndSetPriority(ALSoundState *state, u8 priority)
 {
     if (state != NULL)
     {
+        OSIntMask mask = osSetIntMask(OS_IM_NONE);
         state->priority = priority;
+        osSetIntMask(mask);
     }
 }
 
@@ -1175,6 +1221,7 @@ ALSoundState *sndPlaySfx(struct ALBankAlt_s *soundBank, s16 soundIndex, ALSoundS
     s16 unused_sp6c;           // 108(sp)
     ALMicroTime playSfxDelta;  // 104(sp)
     ALMicroTime deltaLoop; // 100(sp)
+    OSIntMask mask;
 
     // end declarations
 
@@ -1186,6 +1233,7 @@ ALSoundState *sndPlaySfx(struct ALBankAlt_s *soundBank, s16 soundIndex, ALSoundS
 
     if (g_sndBootswitchSound)
     {
+        portSndTraceStart(soundIndex, NULL, "boot");
         return NULL;
     }
 
@@ -1194,6 +1242,11 @@ ALSoundState *sndPlaySfx(struct ALBankAlt_s *soundBank, s16 soundIndex, ALSoundS
         return NULL;
     }
 
+    const s16 portTraceSfx = soundIndex;   /* GE_SNDTRACE: the id the caller asked for */
+
+    /* sndSetupSound fills the state after its own unmask; held here so the
+     * player cannot see a half-built state or a PLAY before its PLAY_SFX */
+    mask = osSetIntMask(OS_IM_NONE);
     do
     {
         ALKeyMap *keyMap;
@@ -1266,6 +1319,8 @@ ALSoundState *sndPlaySfx(struct ALBankAlt_s *soundBank, s16 soundIndex, ALSoundS
     {
         pendingState->link.next = (void*)nextState;
     }
+    portSndTraceStart(portTraceSfx, nextState, "novoice");
+    osSetIntMask(mask);
 
     return nextState;
 }
@@ -1284,9 +1339,11 @@ void sndDeactivate(ALSoundState *state)
 
     if (state != NULL)
     {
+        OSIntMask mask = osSetIntMask(OS_IM_NONE);
         state->unk3e = (s8) (state->unk3e & (~(s16)(0x10)));
 
         portSndPostEvent(&g_sndPlayerPtr->evtq, (ALEvent *)&evt, 0);
+        osSetIntMask(mask);
     }
 }
 
@@ -1358,7 +1415,6 @@ void sndDeactivateAllSfxByFlag_3(void)
  * @param eventType type of event to post.
  * @param arg2 event data value (interpretation depends on eventType).
  */
-#ifndef TARGET_N64
 /* Sub-tick volume and pan deferral (GE_TICKHZ).
  *
  * At raised tick rates, volume/pan posts that land on a sub-tick are deferred
@@ -1376,6 +1432,7 @@ static s32 s_DeferredVolCount = 0;
 void sndFlushDeferredVolumes(void)
 {
     s32 i;
+    OSIntMask mask = osSetIntMask(OS_IM_NONE);
 
     for (i = 0; i < s_DeferredVolCount; i++)
     {
@@ -1387,6 +1444,7 @@ void sndFlushDeferredVolumes(void)
         portSndPostEvent(&g_sndPlayerPtr->evtq, (ALEvent *)&evt, 0);
     }
     s_DeferredVolCount = 0;
+    osSetIntMask(mask);
 }
 
 /* forget every deferred entry for a state that is being disposed
@@ -1408,9 +1466,7 @@ void portSndDropDeferred(ALSoundState *s)
         i++;
     }
 }
-#endif
 
-#ifndef TARGET_N64
 /**
  * Gadget equip cue: play a one-shot sfx at a pitch multiplier (2.0 = double
  * speed). The pitch is posted as a float directly, because sndCreatePostEvent
@@ -1420,6 +1476,7 @@ void portSndDropDeferred(ALSoundState *s)
 ALSoundState *portSndPlaySfxPitched(void *soundBankv, s16 soundIndex, f32 pitch)
 {
     struct ALBankAlt_s *soundBank = (struct ALBankAlt_s *) soundBankv;
+    OSIntMask mask = osSetIntMask(OS_IM_NONE); /* the pitch lands with the play */
     ALSoundState *state = sndPlaySfx(soundBank, soundIndex, NULL);
 
     if (state != NULL && pitch > 0.0f)
@@ -1431,9 +1488,9 @@ ALSoundState *portSndPlaySfxPitched(void *soundBankv, s16 soundIndex, f32 pitch)
         evt.pitch.pitch = pitch;
         portSndPostEvent(&g_sndPlayerPtr->evtq, (ALEvent *)&evt, 0);
     }
+    osSetIntMask(mask);
     return state;
 }
-#endif
 
 void sndCreatePostEvent(ALSoundState *state, s16 eventType, s32 arg2)
 {
@@ -1442,18 +1499,16 @@ void sndCreatePostEvent(ALSoundState *state, s16 eventType, s32 arg2)
     evt.common.type = eventType;
     evt.common.state = state;
     evt.unks32.val8 = arg2;
+    portSndTracePost(state, eventType, arg2);
 
     if (state != NULL)
     {
-#ifndef TARGET_N64
         /* Every event here posts at delta 0; at raised tick rates the per-frame
          * volume/pan refreshers would flood the queue and stall the player, so
          * sub-tick volume/pan posts are deferred and coalesced (see
          * sndFlushDeferredVolumes), while one-shot events are never deferred. */
-        extern s32 g_ClockTimer;
-        extern s32 lvlGetControlsLockedFlag(void);
-        extern s32 checkGamePaused(void);
         s32 deferrable = (eventType == AL_SNDP_VOL_EVT || eventType == AL_SNDP_PAN_EVT);
+        OSIntMask mask = osSetIntMask(OS_IM_NONE); /* the handler runs on this thread below */
 
         /* A sound that hasn't started yet (INIT / WAIT_VOICE) reads ->vol and ->pan
          * when it starts, so write them by running the handler now instead of
@@ -1463,6 +1518,7 @@ void sndCreatePostEvent(ALSoundState *state, s16 eventType, s32 arg2)
             && state->playingState != SOUND_STATE_STOPPING)
         {
             sndHandleEvent(g_sndPlayerPtr, &evt);
+            osSetIntMask(mask);
             return;
         }
 
@@ -1478,6 +1534,7 @@ void sndCreatePostEvent(ALSoundState *state, s16 eventType, s32 arg2)
                 if (s_DeferredVolState[i] == state && s_DeferredVolType[i] == eventType)
                 {
                     s_DeferredVolValue[i] = arg2;
+                    osSetIntMask(mask);
                     return;
                 }
             }
@@ -1488,6 +1545,7 @@ void sndCreatePostEvent(ALSoundState *state, s16 eventType, s32 arg2)
                 s_DeferredVolType[s_DeferredVolCount] = eventType;
                 s_DeferredVolCount++;
             }
+            osSetIntMask(mask);
             return;
         }
         if (deferrable && s_DeferredVolCount != 0)
@@ -1496,8 +1554,8 @@ void sndCreatePostEvent(ALSoundState *state, s16 eventType, s32 arg2)
              * deliver the backlog first so this event stays newest */
             sndFlushDeferredVolumes();
         }
-#endif
         portSndPostEvent(&g_sndPlayerPtr->evtq, (ALEvent *)&evt, 0);
+        osSetIntMask(mask);
     }
 }
 
@@ -1551,6 +1609,7 @@ void sndSetSfxSlotVolume(u8 sfxIndex, u16 volume)
 
     ALSndpEvent evt;
     ALSoundState *item;
+    OSIntMask mask = osSetIntMask(OS_IM_NONE);
 
     item = (ALSoundState *)D_800243E4.node.next;
 
@@ -1572,4 +1631,5 @@ void sndSetSfxSlotVolume(u8 sfxIndex, u16 volume)
 
         item = (ALSoundState *)item->link.next;
     }
+    osSetIntMask(mask);
 }

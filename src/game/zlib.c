@@ -2,6 +2,7 @@
 #include "zlib.h"
 #include "include/string.h"
 #include "include/bstring.h"
+#include "port_game.h"
 
 /* this file comes from gzip (1.2.4, 1993-08-20 release), but 
  * inflate.c placed in public domain by Mark Adler */
@@ -36,20 +37,29 @@
  * pointing at two completely unrelated buffers, not real overlap.
  * Report once (rate-limited) and let decompression continue instead of
  * hanging on this false positive. */
-#ifdef TARGET_N64
-#define RZ_OVERLAP_HANG() while(1){}
-#else
 static void portZlibOverlapGuard(const char *site)
 {
     static int budget = 8;
-    extern int printf(const char *, ...);
     if (budget > 0) {
         budget--;
         printf("ge: zlib: overlap guard tripped at %s (unrelated stack/heap buffers just happen to be near each other - not real overlap on PC) - continuing\n", site);
     }
 }
 #define RZ_OVERLAP_HANG() portZlibOverlapGuard(__func__)
-#endif
+
+/* PORT (2026-11-09): a damaged stream. gzip 1.2.4's inflate returns 1 on an
+ * invalid code (huft e == 99: the dummy codes that fill an incomplete table,
+ * e.g. the fixed distance codes 30 / 31) and on a code-length run past the
+ * table; this copy dropped both checks. With them gone, an e == 99 entry is
+ * walked as a sub-table link (e - 16 = 83 bits, t->v.t = whatever the
+ * builder's scratch entry held last), so the decode reads memory that
+ * depends on the build's layout and the run's addresses: a broken cart's
+ * inflated size changed from build to build and run to run, or the read
+ * faulted (romdata's "no file table in the N-byte data segment" diagnostic,
+ * "Project GoldenEye v2.1"). A valid stream never meets either case, so the
+ * checks change nothing for a good one; on PC the decode stops there with
+ * the bytes made so far (N64: as the original). */
+#define RZ_BAD_CODE(e) ((e) == 99)
 
 //.bss
 
@@ -334,6 +344,11 @@ s32 zlib_inflate_codes(struct huft *tl, struct huft *td, s32 bl, s32 bd)
         {
             do
             {
+                if (RZ_BAD_CODE(e))
+                {
+                    rz_wp = w;
+                    return 1;
+                }
                 DUMPBITS(t->b)
                 e -= 16;
                 NEEDBITS(e)
@@ -375,6 +390,11 @@ s32 zlib_inflate_codes(struct huft *tl, struct huft *td, s32 bl, s32 bd)
             {
                 do
                 {
+                    if (RZ_BAD_CODE(e))
+                    {
+                        rz_wp = w;
+                        return 1;
+                    }
                     DUMPBITS(t->b)
                     e -= 16;
                     NEEDBITS(e)
@@ -533,7 +553,9 @@ s32 zlib_inflate_fixed(void)
 	/* decompress until an end-of-block code */
 	zlib_huft_build(l, 30, 0, rz_cpdist, rz_cpdext, &td, &bd);
 
-	zlib_inflate_codes(tl, td, bl, bd);
+	if (zlib_inflate_codes(tl, td, bl, bd) != 0) {
+		return 1;   /* PORT: a damaged stream (RZ_BAD_CODE) */
+	}
 
 	return 0;
 }
@@ -571,6 +593,9 @@ s32 zlib_inflate_dynamic(void)
 	NEEDBITS(4)
 	nb = 4 + (b & 0xf);         /* number of bit length codes */
 	DUMPBITS(4)
+	if (nl + nd > 286 + 30) {
+		return 1;   /* PORT: more lengths than ll[] holds (gzip refuses nl > 286 || nd > 30) */
+	}
 
 	/* read in bit-length-code lengths */
 	for (j = 0; j < nb; j++)
@@ -608,6 +633,9 @@ s32 zlib_inflate_dynamic(void)
 			NEEDBITS(2)
 			j = 3 + (b & 3);
 			DUMPBITS(2)
+			if ((u32) i + j > n) {
+				return 1;   /* PORT: a run past the table (gzip's check): ll[] is n long */
+			}
 
 			while (j--) {
 				ll[i++] = l;
@@ -616,6 +644,9 @@ s32 zlib_inflate_dynamic(void)
 			NEEDBITS(3)
 			j = 3 + (b & 7);
 			DUMPBITS(3)
+			if ((u32) i + j > n) {
+				return 1;   /* PORT: a run past the table (gzip's check): ll[] is n long */
+			}
 
 			while (j--) {
 				ll[i++] = 0;
@@ -626,6 +657,9 @@ s32 zlib_inflate_dynamic(void)
 			NEEDBITS(7)
 			j = 11 + (b & 0x7f);
 			DUMPBITS(7)
+			if ((u32) i + j > n) {
+				return 1;   /* PORT: a run past the table (gzip's check): ll[] is n long */
+			}
 
 			while (j--) {
 				ll[i++] = 0;
@@ -649,7 +683,9 @@ s32 zlib_inflate_dynamic(void)
 	zlib_huft_build(ll + nl, nd, 0, rz_cpdist, rz_cpdext, &td, &bd);
 
 	/* decompress until an end-of-block code */
-	zlib_inflate_codes(tl, td, bl, bd);
+	if (zlib_inflate_codes(tl, td, bl, bd) != 0) {
+		return 1;   /* PORT: a damaged stream (RZ_BAD_CODE) */
+	}
 
 	return 0;
 }

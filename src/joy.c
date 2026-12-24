@@ -1,6 +1,10 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include "joy.h"
 #include <PR/os.h>
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "deb.h"
+#include "port_game.h"
 
 #define JOY_CLAMP_MIN          0
 #define JOY_CLAMP_MAX        120
@@ -15,7 +19,7 @@ struct contdata {
     /* 0x1E4 */ s32 curstart;
     /* 0x1E8 */ s32 nextlast;
     /* 0x1EC */ s32 nextsecondlast;
-    /* 0x1F0 */ u16 buttonspressed[MAXCONTROLLERS];
+    /* 0x1F0 */ u16 buttonspressed[JOY_SEATS];
     /* 0x1F8 */ s32 playbackcontcount;
 };
 
@@ -69,6 +73,10 @@ s32 g_ContBusy = 0;
 s32 g_ContPollDisableCount = 0;
 u8 g_ConnectedControllers = 0;
 
+/* a read of a pad that is not plugged in answers 0 (Rare's check). PORT: the
+ * virtual pads 4-7 (joy.h JOY_SEATS, online seats only) are always present. */
+#define JOY_PAD_ABSENT(n) ((n) < MAXCONTROLLERS && ((g_ConnectedControllers >> (n) & 1) == 0))
+
 /**
  * Uses 1 bit per controller.
  */
@@ -112,10 +120,10 @@ contrecordfunc g_ContRecordFunc = NULL;
  */
 s32 g_ContNeedsInit = 1;
 
-u32 g_ContBadReadsStickX[MAXCONTROLLERS] = {0};
-u32 g_ContBadReadsStickY[MAXCONTROLLERS] = {0};
-u32 g_ContBadReadsButtons[MAXCONTROLLERS] = {0};
-u32 g_ContBadReadsButtonsPressed[MAXCONTROLLERS] = {0};
+u32 g_ContBadReadsStickX[JOY_SEATS] = {0};
+u32 g_ContBadReadsStickY[JOY_SEATS] = {0};
+u32 g_ContBadReadsButtons[JOY_SEATS] = {0};
+u32 g_ContBadReadsButtonsPressed[JOY_SEATS] = {0};
 
 void joyInit(void)
 {
@@ -279,16 +287,18 @@ s8 joyGetControllerCount(void)
         return g_ContDataPtr->playbackcontcount;
     }
 
+
     for (i = 0; i < MAXCONTROLLERS; i++)
     {
         if ((g_ConnectedControllers & (1 << i)) == 0)
         {
-            return i;
+            break;
         }
     }
 
-    return MAXCONTROLLERS;
+    return i;
 }
+
 
 u8 joyGetConnectedControllers(void)
 {
@@ -378,7 +388,7 @@ void joyConsumeSamples(struct contdata *contdata)
     contdata->curstart = contdata->curlast;
     contdata->curlast = contdata->nextlast;
 
-    for (i = 0; i < MAXCONTROLLERS; i++)
+    for (i = 0; i < JOY_SEATS; i++)
     {
         contdata->buttonspressed[i] = 0;
 
@@ -407,17 +417,13 @@ void joyConsumeSamples(struct contdata *contdata)
 
 void joyConsumeSamplesWrapper(void)
 {
-#ifndef TARGET_N64
     { /* PORT: the mouse is polled more often than the sim ticks, so a
        * latest-poll-wins delta dropped motion. Hand over the accumulated motion
        * exactly once per tick, before anything reads it (no-op without
        * input_pc.c). */
-        extern void portInputMouseTickConsume(void);
-        extern void portReturnStartTickConsume(void); /* video.c; weak no-op headless */
         portInputMouseTickConsume();
         portReturnStartTickConsume(); /* Return key as Start, same poll window as buttonspressed */
     }
-#endif
 
     if (g_ContPlaybackFunc)
     {
@@ -427,34 +433,6 @@ void joyConsumeSamplesWrapper(void)
 
     joyConsumeSamples(&g_ContData[CONTDATA_REGULAR]);
 
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): once-a-second dump of the button
-       * edge-detection window, for debugging dead buttons. */
-        extern char *getenv(const char *);
-        static int dump = -1;
-        static int calls;
-        struct contdata *cd = &g_ContData[CONTDATA_REGULAR];
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        calls++;
-        if (dump && (calls % 60) == 0)
-        {
-            extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-            extern s32 ge_joy_calls, ge_joy_reads, ge_joy_disables, ge_joy_enables;
-            f32 v[9];
-            v[0] = (f32)cd->buttonspressed[0];
-            v[1] = (f32)cd->samples[cd->curlast].pads[0].button;
-            v[2] = (f32)cd->curstart;
-            v[3] = (f32)cd->curlast;
-            v[4] = (f32)cd->nextlast;
-            v[5] = (f32)ge_joy_calls;
-            v[6] = (f32)ge_joy_reads;
-            v[7] = (f32)ge_joy_disables;
-            v[8] = (f32)g_ContPollDisableCount;
-            ge_dbg_vec("joywin press/raw/cs/cl/nl/calls/reads/dis/cnt", v, 9);
-        }
-    }
-#endif
-
     if (g_ContRecordFunc)
     {
         g_ContRecordFunc(g_ContData[CONTDATA_REGULAR].samples, g_ContData[CONTDATA_REGULAR].curstart, g_ContData[CONTDATA_REGULAR].curlast);
@@ -462,10 +440,10 @@ void joyConsumeSamplesWrapper(void)
 }
 
 
-#ifndef TARGET_N64
-/* diagnostic counters (GE_DUMP_BOND, printed by the joywin probe) */
+/* diagnostic counters */
 s32 ge_joy_calls, ge_joy_reads, ge_joy_disables, ge_joy_enables, ge_joy_noMsg;
-#endif
+
+s32 g_PortJoySubPoll;   /* PORT: boss.c polls the pads again for a frame's 2nd.. tick ([net] d3_model item 2) */
 
 void joyPoll(void)
 {
@@ -475,16 +453,12 @@ void joyPoll(void)
     s32 index;
     s32 padding[2];
 
-#ifndef TARGET_N64
     ge_joy_calls++;
-#endif
 
     // Check if there are any disable requests
     if (osRecvMesg(&g_ContDisablePollSendMessageQueue, &msg, 0) == 0)
     {
-#ifndef TARGET_N64
         ge_joy_disables++;
-#endif
         if (g_ContBusy)
         {
             osRecvMesg(&g_ContInputMessageQueue, &msg, 1);
@@ -499,9 +473,7 @@ void joyPoll(void)
     // Check if there are any enable requests
     if (osRecvMesg(&g_ContEnablePollSendMessageQueue, &msg, 0) == 0)
     {
-#ifndef TARGET_N64
         ge_joy_enables++;
-#endif
         osContStartReadData(&g_ContInputMessageQueue);
         g_ContBusy = 1;
         osSendMesg(&g_ContEnablePollReceiveMessageQueue, &msg, 0);
@@ -519,9 +491,7 @@ void joyPoll(void)
     {
         static s32 count = 0;
 
-#ifndef TARGET_N64
         ge_joy_reads++;
-#endif
         g_ContBusy = 0;
 
         index = (g_ContData[0].nextlast + 1) % 20;
@@ -554,7 +524,10 @@ void joyPoll(void)
             }
         }
 
+        if (!g_PortJoySubPoll)   /* PORT: not on a frame's extra ticks ([net] d3_model item 2, boss.c): the rumble's clock is the retrace's */
+        {
         joyRumblePakTick();
+        }
         osContStartReadData(&g_ContInputMessageQueue);
 
         g_ContBusy = 1;
@@ -595,7 +568,7 @@ s8 joyGetStickX(s8 contpadnum)
     assert(contpadnum > 0); //j
 #endif
 
-    if ((g_ContDataPtr->playbackcontcount < 0) && ((g_ConnectedControllers >> contpadnum & 1) == 0))
+    if ((g_ContDataPtr->playbackcontcount < 0) && JOY_PAD_ABSENT(contpadnum))
     {
         g_ContBadReadsStickX[contpadnum]++;
         return 0;
@@ -606,7 +579,7 @@ s8 joyGetStickX(s8 contpadnum)
 //duplicate?
 s8 joy7000C174(s8 contpadnum)
 {
-    if ((g_ContDataPtr->playbackcontcount < 0) && ((g_ConnectedControllers >> contpadnum & 1) == 0))
+    if ((g_ContDataPtr->playbackcontcount < 0) && JOY_PAD_ABSENT(contpadnum))
     {
         g_ContBadReadsStickX[contpadnum]++;
         return 0;
@@ -617,7 +590,7 @@ s8 joy7000C174(s8 contpadnum)
 
 s8 joyGetStickY(s8 contpadnum)
 {
-    if ((g_ContDataPtr->playbackcontcount < 0) && ((g_ConnectedControllers >> contpadnum & 1) == 0))
+    if ((g_ContDataPtr->playbackcontcount < 0) && JOY_PAD_ABSENT(contpadnum))
     {
         g_ContBadReadsStickY[contpadnum]++;
         return 0;
@@ -628,7 +601,7 @@ s8 joyGetStickY(s8 contpadnum)
 
 s8 joy7000C284(s8 contpadnum)
 {
-    if ((g_ContDataPtr->playbackcontcount < 0) && ((g_ConnectedControllers >> contpadnum & 1) == 0))
+    if ((g_ContDataPtr->playbackcontcount < 0) && JOY_PAD_ABSENT(contpadnum))
     {
         g_ContBadReadsStickY[contpadnum]++;
         return 0;
@@ -639,7 +612,7 @@ s8 joy7000C284(s8 contpadnum)
 
 u16 joyGetButtons(s8 contpadnum, u16 mask)
 {
-    if ((g_ContDataPtr->playbackcontcount < 0) && ((g_ConnectedControllers >> contpadnum & 1) == 0))
+    if ((g_ContDataPtr->playbackcontcount < 0) && JOY_PAD_ABSENT(contpadnum))
     {
         g_ContBadReadsButtons[contpadnum]++;
         return 0;
@@ -648,9 +621,23 @@ u16 joyGetButtons(s8 contpadnum, u16 mask)
     return g_ContDataPtr->samples[g_ContDataPtr->curlast].pads[contpadnum].button & mask;
 }
 
+/* netplay (net.c netPawnPreMoveTick): this tick a remote seat's copy runs no
+ * input - its owner had none on the cmd */
+void joyPortClearPad(s8 contpadnum)
+{
+    if (contpadnum < 0 || contpadnum >= JOY_SEATS)
+    {
+        return;
+    }
+    g_ContDataPtr->samples[g_ContDataPtr->curlast].pads[contpadnum].button = 0;
+    g_ContDataPtr->samples[g_ContDataPtr->curlast].pads[contpadnum].stick_x = 0;
+    g_ContDataPtr->samples[g_ContDataPtr->curlast].pads[contpadnum].stick_y = 0;
+    g_ContDataPtr->buttonspressed[contpadnum] = 0;
+}
+
 u16 joyGetButtonsPressedThisFrame(s8 contpadnum, u16 mask)
 {
-    if ((g_ContDataPtr->playbackcontcount < 0) && ((g_ConnectedControllers >> contpadnum & 1) == 0))
+    if ((g_ContDataPtr->playbackcontcount < 0) && JOY_PAD_ABSENT(contpadnum))
     {
         g_ContBadReadsButtonsPressed[contpadnum]++;
         return 0;
@@ -659,7 +646,6 @@ u16 joyGetButtonsPressedThisFrame(s8 contpadnum, u16 mask)
     return g_ContDataPtr->buttonspressed[contpadnum] & mask;
 }
 
-#ifndef TARGET_N64
 /* Port: OR a synthetic press into this poll's edge set (menu mouse-back:
  * front.c menu_init turns a mouse aim press into B). No-op during demo
  * playback so recorded input stays authoritative. */
@@ -681,7 +667,6 @@ void portJoyInjectHeld(s8 contpadnum, u16 mask)
         g_ContDataPtr->samples[g_ContDataPtr->curlast].pads[contpadnum].button |= mask;
     }
 }
-#endif
 
 void joy7000C430(s8 *bytes, u16 bitfield)
 {
@@ -829,15 +814,11 @@ void joyDisablePoll(void)
     OSMesg msg;
 
     osSendMesg(&g_ContDisablePollSendMessageQueue, &msg, OS_MESG_NOBLOCK);
-#ifdef TARGET_N64
-    osRecvMesg(&g_ContDisablePollReceiveMessageQueue, &msg, OS_MESG_BLOCK);
-#else
     /* Single-threaded PC: nothing guarantees joyPoll runs to post the ack, so waiting
      * for it hung and controller input died after the first EEPROM access. Run
      * joyPoll inline instead. */
     joyPoll();
     osRecvMesg(&g_ContDisablePollReceiveMessageQueue, &msg, OS_MESG_NOBLOCK);
-#endif
 }
 
 /**
@@ -848,13 +829,9 @@ void joyEnablePoll(void)
     OSMesg msg;
 
     osSendMesg(&g_ContEnablePollSendMessageQueue, &msg, OS_MESG_NOBLOCK);
-#ifdef TARGET_N64
-    osRecvMesg(&g_ContEnablePollReceiveMessageQueue, &msg, OS_MESG_BLOCK);
-#else
     /* see joyDisablePoll */
     joyPoll();
     osRecvMesg(&g_ContEnablePollReceiveMessageQueue, &msg, OS_MESG_NOBLOCK);
-#endif
 }
 
 s32 joyGamePakProbe(void)
@@ -916,6 +893,10 @@ void joyRumblePakStart(s32 controller, f32 duration)
 {
     s32 duration60 = (duration * 60.0f);
 
+    if (controller < 0 || controller >= MAXCONTROLLERS)
+    {
+        return;   /* PORT: physical ports only (an 8-seat game's player + count runs past 3) */
+    }
     if ((g_ContPlaybackFunc == NULL) && (g_ContRumblePakInitState[controller] > RUMBLEPAKINITSTATE_NOT_READY))
     {
         if (g_ContRumblePakTimer60[controller] < duration60)

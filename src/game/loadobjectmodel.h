@@ -11,4 +11,7 @@ struct ObjectRecord    *setupCommandGetObject(s32 stageID, s32 index);
 s32                    setupGetCommandIndexByProp(struct PropRecord *prop);
 s32                    tagGetCommandIndex(struct ObjectRecord *arg0);
 
+/* PORT: prototypes for loadobjectmodel.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+struct ObjectRecord *setupFindObjForReuse(s32 wanttype, struct ObjectRecord **offscreenobjptr, struct ObjectRecord **anyobjptr, s32 /*bool*/ musthaveprop, s32 /*bool*/ musthavemodel, struct ModelFileHeader *modeldef);
+
 #endif

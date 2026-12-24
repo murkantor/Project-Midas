@@ -7,36 +7,23 @@
  * Compiled only when GE_VIDEO is enabled in CMake; the null-renderer path
  * in pcsched.c remains the fallback (and the headless soak mode).
  */
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdbool.h>
-#include <ultra64.h>
+#include "video_internal.h"
 
-#ifdef GE_XBOX
-/* No SDL on the console: the string/keyboard/thread stand-ins live in the
- * shim, the window + renderer are the pbkit/NV2A pair (gfx_nxdk.cpp). */
-#include "xbox_sdl_shim.h"
-#include "../fast3d/gfx_api.h"
-#include "../fast3d/gfx_nv2a.h"
-#define gfx_sdl gfx_xbox_wm
-#define gfx_opengl_api gfx_nv2a_api
-#else
-#include <SDL.h>
+bool s_VideoInitDone = false;
 
-#include "../fast3d/gfx_api.h"
-#include "../fast3d/gfx_sdl.h"
-#include "../fast3d/gfx_opengl.h"
-#endif
-#include "game/frametiming.h"   /* portTickSetHz: [display] tickhz */
-#include "romdata.h"            /* romdataIsIniKey: [data] keys are not "unknown controls" */
+/* A harness run (GE_WINDOW / GE_NOINISAVE) never writes the user's midas.ini
+ * or the files beside it. Read once: neither variable changes in-process. */
+int videoIniSaveAllowed(void)
+{
+    static int allowed = -1;
 
-/* port_console.c: same output as the fprintf(stderr, ...) this replaced,
- * plus a silent copy in the tilde console ring (spec section 7). */
-extern void portConLogf(const char *fmt, ...);
+    if (allowed < 0)
+    {
+        allowed = (getenv("GE_WINDOW") == NULL && getenv("GE_NOINISAVE") == NULL) ? 1 : 0;
+    }
+    return allowed;
+}
 
-static bool s_VideoInitDone = false;
-
-static void portRenderThreadStart(void); /* item 15 render thread, defined below */
 
 /* ==== [display] settings (midas.ini) ======================================== */
 
@@ -71,7 +58,15 @@ static int s_CfgWidescreen = 1;       /* 0 Stretch, 1 Wide (widen FOV to the win
 /* [display] render_thread: -1 auto (on when tickhz != 60), 0 off, 1 on; GE_RENDERTHREAD
  * overrides. Re-applied at the next frame boundary when it or the tick changes
  * (see portRenderThreadFollowTick). */
-static int s_CfgRenderThread = -1;
+int s_CfgRenderThread = -1;
+/* [display] renderer: 0 = gl (OpenGL, the default), 1 = gpu (SDL_GPU: Vulkan or
+ * Metal, gfx_sdlgpu.cpp); GE_RENDERER=gl|gpu overrides. A GPU that cannot start
+ * falls back to gl with a log line. Read at boot only. */
+static int s_CfgRenderer = 0;
+/* [display] hdr (renderer=gpu): 1 = an HDR10 / scRGB swapchain when the display
+ * offers one, the SDR picture placed at hdr_paper_white nits (80..500, live) */
+static int s_CfgHdr = 0;
+static int s_CfgHdrPaperWhite = 200;
 static int s_CfgAdzy = 0;        /* [display] adzy: Siberian Special Forces + snow cuff */
 static int s_CfgUnlockAll = 0;   /* [display] unlock_all: every mission/difficulty/cheat available */
 static int s_CfgPausePillars = 0; /* [display] pause_pillars: animated 4:3 pillarbox while the watch is up */
@@ -85,11 +80,11 @@ static int s_CfgStereoPan = 1;    /* [display] stereo_pan: pan positional sfx by
 /* 1 while a keyboard key is holding player 1's stick over (the analog_* binds, WASD by default).
  * Those keys are also the C buttons, so menus use this to tell a key from a
  * thumb and avoid stepping twice. */
-static int s_KbdStickDown = 0;
+int s_KbdStickDown = 0;
 /* the keyboard's Move keys this poll as -1 / 0 / +1 (x right, y up) - input_pc.c
  * portInputDigitalMove hands them to the port drive block as C-button steps */
-static int s_KbdDigX = 0;
-static int s_KbdDigY = 0;
+int s_KbdDigX = 0;
+int s_KbdDigY = 0;
 
 void portVideoKbdDigitalMove(s32 *dx, s32 *dy)
 {
@@ -110,6 +105,9 @@ static int s_CfgMpSight = 1;         /* [display] mp_sight_on_screen: Rare's MP 
 static int s_CfgMpAutoAim = 1;       /* auto-aim allowed (per player): [display] mp_no_auto_aim=0; the old mp_auto_aim=1 */
 static int s_CfgMpNoAutoAimSeen = 0; /* an mp_no_auto_aim line was read: an old mp_auto_aim no longer counts */
 static int s_CfgMpShowNames = 1;     /* [display] mp_show_names: each player's name in their viewport's corner (gunfire.c) */
+static int s_CfgMpOverheadNames = 0; /* [display] mp_overhead_names: the other players' names above them (overhead_names.c) */
+static int s_CfgMpRadarHeight = 1;   /* [display] mp_radar_height: a player a floor above / below is a triangle on the radar (radar.c) */
+static int s_CfgMp3pWideTop = 0;     /* [display] mp_3p_wide_top: three in a split, player 1 across the top (player.c portSplitCell) */
 /* Multiplayer-only cheats and two gameplay fixes; solo never reads these. lv.c applies the six
  * cheats at MP stage start in place of the solo cheat menu's picks (portMpCheatOwned). */
 static int s_CfgMpInvisibility = 0;  /* [display] mp_invisibility  = CHEAT_INVISIBILITY ("Bond Invisible") */
@@ -121,6 +119,13 @@ static int s_CfgMpTurbo = 0;         /* [display] mp_turbo_mode    = CHEAT_TURBO
 static int s_CfgMpUnlimitedAmmo = 0; /* [display] mp_unlimited_ammo = CHEAT_INFINITE_AMMO */
 static int s_CfgMpHudWide = 0;       /* [display] mp_hud_wide: MP's own HUD Layout 4:3 / Wide (options.c hudAnchorsToEdges) */
 static int s_CfgMpPillarbox = 0;     /* [display] mp_pillarbox: MP gameplay in a centred 4:3, black side bars (portPillarboxFrame) */
+/* [display] mp_player_windows: players 2..N each get a window of their own
+ * (gfx_player_windows_set); mp_window<N>_x/y/w/h/display/fullscreen is each
+ * one's saved geometry, index = player number - 1 (0 is the main window). */
+static int s_CfgMpPlayerWindows = 0;
+static struct GfxPlayerWindowGeom s_CfgMpWin[4];
+static int s_MpWinApplied = -1;      /* the count gfx_player_windows_set last got (-1 = never) */
+static int s_MpWinSaveArmed = 0;     /* atexit registered */
 static int s_CfgMpAlwaysCrosshair = 0; /* [display] mp_always_crosshair: always_crosshair, 2+ players */
 static int s_CfgMpFixShootThrough = 1; /* [display] mp_fix_shootthrough: fix_shootthrough, 2+ players */
 /* Three more Multiplayer Options rows. */
@@ -129,10 +134,25 @@ static int s_CfgMpRandomSpawns = 0; /* [display] mp_random_spawns: each spawn se
 static int s_CfgMpHeadRoll = 1;     /* [display] mp_head_roll: the camera rolls with the head, 2+ players (no_head_roll is solo's) */
 static int s_CfgMpUnlimitedExplosions = 1; /* [display] mp_unlimited_explosions: 100 live explosions, not 6, 2+ players (explosion.c) */
 static int s_CfgUnlimitedExplosions = 1;   /* [display] unlimited_explosions: the same, solo (Port Options, default ON) */
+static int s_CfgMoreHoles = 0;             /* [display] more_bullet_holes: 1000 bullet holes, not Rare's 100 (Tweaks) */
+static int s_CfgPickupAnyPitch = 0;        /* [display] pickup_any_pitch: pick up items looking down (Tweaks, solo) */
+static int s_CfgFixCradleTrev = 0;         /* [display] fix_cradle_trevelyan: Trevelyan no longer floats at Cradle's end (Fixes; Wreck) */
+static int s_CfgFixXeniaTime = 0;          /* [display] fix_xenia_time: Train's bomb timer as PAL / JP (Fixes) */
+static int s_CfgFixBodyHeight = 0;         /* [display] fix_body_height: Co-Op teammates fall and climb where they are (Fixes) */
+static int s_CfgMoreHeads = 0;             /* [display] more_guard_heads: 25 random heads a level, not Rare's 4 (Tweaks) */
+static int s_CfgCheatHints = 0;            /* [display] cheat_hints: the cheat menu's LOCKED list (Tweaks) */
+static int s_CfgSkipIntro = 0;              /* [display] skip_intro: the legal screen goes straight to the folders (Tweaks) */
+static int s_CfgMpCharHiRes = 0;           /* [display] mp_char_hires: the character pictures' HD set (Tweaks) */
+static int s_CfgDiffPresets = 0;           /* [display] difficulty_presets: License to Kill / Dark LTK rows (Tweaks) */
+static int s_CfgGpuSync = 0;               /* [display] gpu_sync: the CPU waits for the GPU each frame (Renderer) */
+static int s_CfgOutroHold = 0;             /* [display] outro_hold: ms dark after a mission's end before the results (Tweaks) */
+static int s_OutroHoldArmed = 0;
+static s32 videoDemoActive(void);   /* below: a demo plays or records */
 static int s_CfgWatchStatic = 1;
 static int s_CfgFastPause = 0;     /* [display] fast_pause: the watch opens and closes at Rare's top speed (bondview2.c) */
 static int s_CfgMouseAutoAim = 0;   /* [display] mouse_auto_aim: 1 lets a mouse player use Auto-Aim (default: never) */
 static int s_CfgMuteUnfocused = 0; /* [display] mute_unfocused: audio_pc.c plays silence while the window has no focus */
+static int s_CfgMpDeathMusic = 1;  /* [display] mp_death_music: a player's death in MP / Co-Op plays the death jingle (bondview2.c) */
 static int s_CfgArmorHud = 0;       /* [display] armor_hud: the health / armour arcs show on a body armour pickup (bondview2.c) */
 static int s_CfgWeaponFov = 0;      /* [display] weapon_fov: 1 = the gun draws at the default FOV (gunfire.c), 0 = Match View */
 static int s_CfgSettingHelp = 1;   /* [display] setting_help: the folder sheets' help box (front.c), default on */
@@ -156,12 +176,19 @@ static int s_CfgScopeSteady = 0; /* [display] scope_steady: 1 = anchor the head
                                   * scoped). 0 = authentic sway at every zoom. */
 static int s_CfgMsaa = 1;             /* 1 = off; 2/4/8 = MSAA samples */
 static int s_CfgMaxFps = 120;         /* render pace cap; 0 = uncapped */
-static int s_CfgVsync = 1;            /* 0 = never wait for vblank */
+static int s_CfgVsync = 1;            /* 0 off, 1 on, 2 adaptive, 3 VRR (videoSwapInterval) */
 static int s_CfgAnisotropy = 0;       /* 0/1 = off; 2..16 samples */
 /* [display] filter_2d: 0 = point-sample HUD/menu texrects. The menu overhaul
  * made OFF the default (spec 2.1) - crisp 2D is what the art was drawn for;
  * the Nintendo 64 preset turns it back on. */
 static int s_CfgFilter2D = 0;
+/* [display] hd_font: 1 = the font files in Data/Textures/Base/Font draw the text
+ * (port_fonts.c); 0, or no files there = the cart's letters. Read per letter. */
+static int s_CfgHdFont = 1;
+int portVideoHdFont(void)
+{
+    return s_CfgHdFont;
+}
 static int s_CfgHighLod = 1;          /* 0 = use normal distance-based model LODs */
 static int s_CfgLowRes = 0;           /* [display] low_res: the level render's
                                        * line count - 0 off, 240 = "HW" (legacy
@@ -218,7 +245,7 @@ static int s_CfgXboxXluRetained = 1;  /* [display] xbox_xlu_retained: 0 = XLU tr
 extern uint32_t gfx_xbox_xlu_retained; /* gfx_pc.cpp */
 static int s_CfgXboxXluPlanar = 1;    /* [display] xbox_xlu_planar_units: 0 = retained XLU triangles are one sorter unit each (bisect) */
 extern uint32_t gfx_xbox_xlu_planar_units; /* gfx_pc.cpp */
-static int s_CfgN64Aa = 0;            /* [display] n64_aa: the level frame resolved the way the N64's VI
+int s_CfgN64Aa = 0;            /* [display] n64_aa: the level frame resolved the way the N64's VI
                                        * filtered it (needs MSAA: forces at least 4x while on) - gfx_n64_aa */
 extern uint32_t gfx_n64_aa;           /* gfx_pc.cpp */
 extern void gfx_set_aa(uint32_t msaa_level, uint32_t n64_aa); /* gfx_pc.cpp: latched for the render thread's next frame when it runs */
@@ -243,9 +270,10 @@ static int s_CfgMipmaps = 0;          /* [display] hw_mipmaps: legacy key
                                        * render - Classic Mode does
                                        * (videoMipmapMode); kept for the
                                        * classic_saved slot. */
-static int s_CfgFixShootThrough = 1;  /* 0 = restore the vanilla shoot-through-portal
+static int s_CfgFixShootThrough = 0;  /* 0 = the vanilla shoot-through-portal
                                        * room-selection bug (chrprop.c
-                                       * chraiDefaultWeaponFireHandler) */
+                                       * chraiDefaultWeaponFireHandler); default
+                                       * off, as the original (Murk 2026-11-01) */
 static int s_CfgDistanceFading = 0;    /* 1 = enable distance-based prop/character
                                        * transparency fade/cull (bgfog.c
                                        * fogGetPropDistColor); 0 = always fully
@@ -266,7 +294,7 @@ static int s_CfgTickAsWritten = 60;
  * is parsed, and a `tickhz=` line further down has not been seen yet, so
  * writing back mid-parse would record a value from a half-read file. */
 static int s_CfgTickLoadDone = 0;
-static int s_CfgTickHz = 60;          /* the ini's tickhz as written (frametiming.c holds the
+int s_CfgTickHz = 60;          /* the ini's tickhz as written (frametiming.c holds the
                                        * effective rate, which GE_TICKHZ can override - the
                                        * Port Options page must show and save the ini value) */
 static char s_CfgFiltering[16] = "3point";   /* point | bilinear | 3point | trilinear */
@@ -330,7 +358,7 @@ static int videoPlayerOptIndex(const char *key)
  * this value, so zoom still animates through the vanilla pipeline. Weapon
  * models compensate in gunRenderFirstPersonGunModels so they keep their
  * vanilla-FOV proportions. Weak 60.0 fallback for headless builds lives in
- * libultra_shim.c.
+ * port_weak_defaults.c.
  */
 f32 portFovDefault(void)
 {
@@ -350,7 +378,7 @@ static double videoFovAcross(double deg, double ratio)
     return 2.0 * atan(tan(deg * VIDEO_DEG2RAD * 0.5) * ratio) / VIDEO_DEG2RAD;
 }
 
-/** [display] mute_unfocused: audio_pc.c portAudioPump silences its output while unfocused */
+/** [display] mute_unfocused: audio_pc.c's audio thread silences its output while unfocused */
 s32 portVideoMuteUnfocused(void)
 {
     return s_CfgMuteUnfocused;
@@ -442,11 +470,11 @@ s32 portVideoHfovWideTrueTenths(void)
  * own - no explicit clear needed anywhere (the old frontDrawCursor clear
  * is gone; it used to clobber watch frames, which now render wide, so the pause
  * menu does not pillarbox in and out).
- * Weak fallbacks for headless builds live in libultra_shim.c.
+ * Weak fallbacks for headless builds live in port_weak_defaults.c.
  */
 static s32 s_SceneWide = 0;
 static u32 s_SceneWideFrame = 0; /* s_FrameNum when last asserted wide */
-static u32 s_FrameNum = 2;       /* starts past the freshness window */
+u32 s_FrameNum = 2;       /* starts past the freshness window */
 static u32 s_SceneMissionFrame = 0; /* s_FrameNum of the last mission tick's
                                      * declaration; only mission ticks call
                                      * portSetSceneWide, so this means "a level
@@ -467,7 +495,7 @@ static s32 videoSceneMissionFresh(void);
 /* The render's line count (gfx_low_res) for this frame. Low Res applies on
  * mission frames only; Classic Mode also covers menus, rendering them at the
  * VI's own line count (e.g. 330 or 480) instead of squeezing to 240. */
-static u32 videoRenderLines(s32 viy)
+u32 videoRenderLines(s32 viy)
 {
     if (s_CfgLowRes && videoSceneMissionFresh())
     {
@@ -503,12 +531,12 @@ void portSetSceneMp(s32 mp)
     }
 }
 
-static s32 videoSceneMpFresh(void)
+s32 videoSceneMpFresh(void)
 {
     return s_SceneMp && ((s_FrameNum - s_SceneMpFrame) <= 2);
 }
 
-static s32 videoSceneWideFresh(void)
+s32 videoSceneWideFresh(void)
 {
     return s_SceneWide && ((s_FrameNum - s_SceneWideFrame) <= 2);
 }
@@ -536,13 +564,38 @@ s32 portPillarboxFrame(void)
         || (s_CfgMpPillarbox && s_ScenePillar && ((s_FrameNum - s_ScenePillarFrame) <= 2));
 }
 
-/* the mouse is in REAL window pixels; a pillarbox narrows the logical window
- * (gfx_current_window_dimensions) to its 4:3, so the menu maps measure this */
+/* the mouse is in REAL window units; a pillarbox narrows the logical window
+ * (gfx_current_window_dimensions) to its 4:3, so the menu maps measure this.
+ * The drawable is in pixels: a high-density window (macOS, scaled Wayland) has
+ * more pixels than window units, so both sizes are divided back by the density. */
 extern uint32_t gfx_real_window_width;   /* gfx_pc.cpp */
+#ifdef GE_XBOX
+static float gfx_sdl_pixel_density(void) { return 1.0f; } /* the console's framebuffer is 1:1 */
+#else
+extern float gfx_sdl_pixel_density(void); /* gfx_sdl3.cpp */
+#endif
 
 static f32 videoRealWinW(void)
 {
-    return (f32) ((gfx_real_window_width != 0) ? gfx_real_window_width : gfx_current_window_dimensions.width);
+    return (f32) ((gfx_real_window_width != 0) ? gfx_real_window_width : gfx_current_window_dimensions.width)
+         / gfx_sdl_pixel_density();
+}
+
+static f32 videoRealWinH(void)
+{
+    return (f32) gfx_current_window_dimensions.height / gfx_sdl_pixel_density();
+}
+
+/* a drawable size (pixels) in window units, rounded */
+static void videoDrawableToWindowUnits(uint32_t *w, uint32_t *h)
+{
+    const float d = gfx_sdl_pixel_density();
+
+    if (d != 1.0f && d > 0.0f)
+    {
+        *w = (uint32_t) ((float) *w / d + 0.5f);
+        *h = (uint32_t) ((float) *h / d + 0.5f);
+    }
 }
 
 /** midas.ini high_lod: model.c modelUpdateDistanceRelations reads this. */
@@ -556,9 +609,16 @@ s32 portHighLod(void)
 s32 portFixShootThrough(void)
 {
     extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
 
+    extern s32 bgLevelRoomsShareFloor(void);   /* bg.c: Paradox's overlapping rooms */
+
+    if (bgLevelRoomsShareFloor())
+    {
+        return 0;   /* the fix walks the rooms a shot crosses, which overlapping rooms break (Murk 2026-12-18) */
+    }
     /* MP has its own switch; the solo one keeps deciding solo. */
-    return (getPlayerCount() >= 2) ? s_CfgMpFixShootThrough : s_CfgFixShootThrough;
+    return (portMultiRegime()) ? s_CfgMpFixShootThrough : s_CfgFixShootThrough;
 }
 
 /** lv.c, an MP stage's cheat pass: multiplayer's own seven by INDEX - 0
@@ -596,7 +656,9 @@ s32 portDistanceFadingEnabled(void)
 /** midas.ini [display] true_enemy_rockets: "True Enemy Rockets" fix */
 s32 portTrueEnemyRocketsEnabled(void)
 {
-    return s_CfgTrueEnemyRockets;
+    extern s32 port_cheat_cart_owns;   /* cheat.c: slot 28 is the cart's own option there */
+
+    return s_CfgTrueEnemyRockets && !port_cheat_cart_owns;
 }
 
 /** midas.ini [display] show_fps: the bondview FPS/TPS overlay reads this.
@@ -640,18 +702,13 @@ f32 portFrameWideFactor(void)
  * centre (gfx_pc.cpp s_GeViewportCenterNdc), so 3P/4P quadrants need no
  * anamorphic fallback. bondview2.c consults this when declaring MP-ness;
  * GE_MPPIN=0 restores the old anamorphic quadrants. The weak 0 in
- * libultra_shim.c keeps headless sims on the old identity math. */
+ * port_weak_defaults.c keeps headless sims on the old identity math. */
 s32 portMpPinActive(void)
 {
     extern char *getenv(const char *);
     static s32 want = -1;
 
-    if (want < 0)
-    {
-        const char *e = getenv("GE_MPPIN");
-        want = !(e != NULL && e[0] == '0');
-    }
-    return want;
+    return portEnvNot0("GE_MPPIN", &want);
 }
 
 /** How much wider than 4:3 the window is (1.0 = not wider / disabled). */
@@ -668,6 +725,13 @@ f32 portWideFactor(void)
     if (f < 1.0f)
     {
         f = 1.0f; /* window narrower than 4:3: keep authentic */
+    }
+    {   /* CO-OP 2P (docs/port/coop.md): each player's frame fills a full-width
+         * half of the window (gfx_pc.cpp G_SUBSCREEN_EXT), twice the window's
+         * width for its height */
+        extern f32 portCoopPartShape(void);   /* player.c: the part's width over height, as a share of the window's */
+
+        f *= portCoopPartShape();
     }
     if (f > 6.0f)
     {   /* Sanity cap only (8:1): a lower cap clamped the watch / gauge projections but
@@ -701,7 +765,7 @@ s32 portMouseMenuPos(f32 *gx, f32 *gy, f32 left, f32 top, f32 width, f32 height)
         return 0;
     }
     winw = videoRealWinW();
-    winh = (f32)gfx_current_window_dimensions.height;
+    winh = videoRealWinH();
     if (winw <= 0.0f || winh <= 0.0f)
     {
         return 0;
@@ -728,7 +792,7 @@ s32 portMouseMenuPos(f32 *gx, f32 *gy, f32 left, f32 top, f32 width, f32 height)
  * the pinned menu 2D), reported every poll whether or not it moved.
  * Returns 0 when video/input is not up.
  */
-static int sMouseMovedLatch; /* motion since portMouseWatchPos last read it (polls outrun the ticks) */
+int sMouseMovedLatch; /* motion since portMouseWatchPos last read it (polls outrun the ticks) */
 
 s32 portMouseWatchPos(f32 *nx, f32 *ny, s32 *moved)
 {
@@ -742,7 +806,7 @@ s32 portMouseWatchPos(f32 *nx, f32 *ny, s32 *moved)
     }
     portInputMouseWindowPos(&mx, &my, &mv);
     winw = videoRealWinW();
-    winh = (f32)gfx_current_window_dimensions.height;
+    winh = videoRealWinH();
     if (winw <= 0.0f || winh <= 0.0f)
     {
         return 0;
@@ -782,7 +846,7 @@ static int videoMenuToWindow(f32 gx, f32 gy, f32 left, f32 top, f32 width, f32 h
         return 0;
     }
     winw = videoRealWinW();
-    winh = (f32)gfx_current_window_dimensions.height;
+    winh = videoRealWinH();
     if (winw <= 0.0f || winh <= 0.0f)
     {
         return 0;
@@ -844,7 +908,6 @@ static void videoApplyVolumes(void);
  *    (docs/port/tick-rate-binding.md) only goes up; a 30 fps cap still gets a 60 Hz sim.
  *  - Override tickhz=hw, the console's own frame pacing (an expert ini-only mode). */
 static void videoPersistDerivedTick(void);
-static int videoSetDisplayOption(const char *key, const char *value);
 
 /* the room_cache that hw pacing switched off, put back when hw is left
  * (it is not a table row, so nothing else would until the next launch).
@@ -948,6 +1011,7 @@ static const char *const s_ClassicPartKeys[] = {
     "classic_res", "classic_filter", "classic_aniso", "classic_pacing", "classic_msaa",
     "classic_mipmaps", "classic_filter2d", "classic_pillars", "classic_hitches",
     "classic_composite", "classic_n64aa",
+    "classic_mono",   /* 11: mono sound effects (Murk 2026-11-01); append-only */
 };
 #define CLASSIC_PART_COUNT ((int) (sizeof(s_ClassicPartKeys) / sizeof(s_ClassicPartKeys[0])))
 #define CLASSIC_PART_MIPMAPS 5
@@ -955,6 +1019,7 @@ static const char *const s_ClassicPartKeys[] = {
 #define CLASSIC_PART_HITCHES 8
 #define CLASSIC_PART_COMPOSITE 9
 #define CLASSIC_PART_N64AA 10
+#define CLASSIC_PART_MONO 11
 static int s_CfgClassicParts = (1 << CLASSIC_PART_COUNT) - 1;
 
 static int videoClassicPartIndex(const char *key)
@@ -1028,6 +1093,131 @@ void portVideoClassicSavedSet(const s32 *v)
     portIniWriteStrs("[display]", keys, vals, 1);
 }
 
+/* ---- [display] keys that are one integer ----------------------------------
+ * One row per setting: the midas.ini key, the variable, how a value is read
+ * (VO_INT: the number as written; VO_BOOL: 0 / 1 from "is it non-zero") and
+ * whether portVideoOptionGet answers with the variable (the in-game menus and
+ * the console read through it). videoSetDisplayOption, portVideoOptionGet and
+ * the default midas.ini writer all work from this table; a key with any logic
+ * of its own (clamps, words, side effects, old spellings) is not here and
+ * keeps its own lines in those three functions.
+ *
+ * ORDER: the rows down to "p1_ends_match" are in the order the default midas.ini
+ * lists them (videoIniWriteInts writes a run of rows by its first and last
+ * key); the order of the rest does not matter. */
+enum { VO_INT, VO_BOOL };
+
+static const struct VideoIntOpt {
+    const char *key;
+    int *var;
+    u8 parse;   /* VO_INT / VO_BOOL */
+    u8 get;     /* 1 = portVideoOptionGet returns *var */
+} s_VideoIntOpts[] = {
+    { "window_width",            &s_CfgWindowW,                 VO_INT,  0 },
+    { "window_height",           &s_CfgWindowH,                 VO_INT,  0 },
+    { "widescreen",              &s_CfgWidescreen,              VO_INT,  1 },
+    { "scope_steady",            &s_CfgScopeSteady,             VO_INT,  1 },
+    { "msaa",                    &s_CfgMsaa,                    VO_INT,  1 },
+    { "anisotropy",              &s_CfgAnisotropy,              VO_INT,  0 },
+    { "filter_2d",               &s_CfgFilter2D,                VO_INT,  1 },
+    { "hd_font",                 &s_CfgHdFont,                  VO_BOOL, 1 },
+    { "fix_shootthrough",        &s_CfgFixShootThrough,         VO_INT,  1 },
+    { "distance_fading",         &s_CfgDistanceFading,          VO_INT,  1 },
+    { "true_enemy_rockets",      &s_CfgTrueEnemyRockets,        VO_INT,  1 },
+    { "weapon_fov",              &s_CfgWeaponFov,               VO_BOOL, 1 },
+    { "render_thread",           &s_CfgRenderThread,            VO_INT,  1 },
+    { "hdr",                     &s_CfgHdr,                     VO_BOOL, 0 },
+    { "adzy",                    &s_CfgAdzy,                    VO_INT,  1 },
+    { "unlock_all",              &s_CfgUnlockAll,               VO_INT,  1 },
+    { "pause_pillars",           &s_CfgPausePillars,            VO_INT,  1 },
+    { "hud_scale",               &s_CfgHudScale,                VO_BOOL, 1 },
+    { "health_wide",             &s_CfgHealthWide,              VO_BOOL, 1 },
+    { "always_crosshair",        &s_CfgAlwaysCrosshair,         VO_INT,  1 },
+    { "mission_timer",           &s_CfgMissionTimer,            VO_INT,  1 },
+    { "stereo_pan",              &s_CfgStereoPan,               VO_INT,  1 },
+    { "aim_lock",                &s_CfgAimLock,                 VO_INT,  1 },
+    { "mp_aim_lock",             &s_CfgMpAimLock,               VO_BOOL, 1 },
+    { "mp_sight_on_screen",      &s_CfgMpSight,                 VO_BOOL, 1 },
+    { "mp_show_names",           &s_CfgMpShowNames,             VO_BOOL, 1 },
+    { "mp_overhead_names",       &s_CfgMpOverheadNames,         VO_INT,  1 },   /* 0 off, 1 on, 2 the leader only ("1st") */
+    { "mp_radar_height",         &s_CfgMpRadarHeight,           VO_BOOL, 1 },
+    { "mp_3p_wide_top",          &s_CfgMp3pWideTop,             VO_BOOL, 1 },
+    { "mp_invisibility",         &s_CfgMpInvisibility,          VO_BOOL, 1 },
+    { "mp_dk_mode",              &s_CfgMpDkMode,                VO_BOOL, 1 },
+    { "mp_tiny_players",         &s_CfgMpTinyPlayers,           VO_BOOL, 1 },
+    { "mp_paintball",            &s_CfgMpPaintball,             VO_BOOL, 1 },
+    { "mp_no_radar",             &s_CfgMpNoRadar,               VO_BOOL, 1 },
+    { "mp_turbo_mode",           &s_CfgMpTurbo,                 VO_BOOL, 1 },
+    { "mp_unlimited_ammo",       &s_CfgMpUnlimitedAmmo,         VO_BOOL, 1 },
+    { "mp_hud_wide",             &s_CfgMpHudWide,               VO_BOOL, 1 },
+    { "mp_pillarbox",            &s_CfgMpPillarbox,             VO_BOOL, 1 },
+    { "mp_player_windows",       &s_CfgMpPlayerWindows,         VO_BOOL, 1 },
+    { "mp_always_crosshair",     &s_CfgMpAlwaysCrosshair,       VO_BOOL, 1 },
+    { "mp_fix_shootthrough",     &s_CfgMpFixShootThrough,       VO_BOOL, 1 },
+    { "mp_spawn_weapon",         &s_CfgMpSpawnWeapon,           VO_BOOL, 1 },
+    { "mp_random_spawns",        &s_CfgMpRandomSpawns,          VO_BOOL, 1 },
+    { "mp_head_roll",            &s_CfgMpHeadRoll,              VO_BOOL, 1 },
+    { "unlimited_explosions",    &s_CfgUnlimitedExplosions,     VO_BOOL, 1 },
+    { "more_bullet_holes",       &s_CfgMoreHoles,               VO_BOOL, 1 },
+    { "pickup_any_pitch",        &s_CfgPickupAnyPitch,          VO_BOOL, 1 },
+    { "fix_xenia_time",          &s_CfgFixXeniaTime,            VO_BOOL, 1 },
+    { "fix_cradle_trevelyan",    &s_CfgFixCradleTrev,           VO_BOOL, 1 },
+    { "fix_body_height",         &s_CfgFixBodyHeight,           VO_BOOL, 1 },
+    { "more_guard_heads",        &s_CfgMoreHeads,               VO_BOOL, 1 },
+    { "cheat_hints",             &s_CfgCheatHints,              VO_BOOL, 1 },
+    { "mp_char_hires",           &s_CfgMpCharHiRes,             VO_BOOL, 1 },
+    { "skip_intro",              &s_CfgSkipIntro,               VO_BOOL, 1 },
+    { "difficulty_presets",      &s_CfgDiffPresets,             VO_BOOL, 1 },
+    { "gpu_sync",                &s_CfgGpuSync,                 VO_BOOL, 1 },
+    { "mp_unlimited_explosions", &s_CfgMpUnlimitedExplosions,   VO_BOOL, 1 },
+    { "watch_static",            &s_CfgWatchStatic,             VO_BOOL, 1 },
+    { "fast_pause",              &s_CfgFastPause,               VO_BOOL, 1 },
+    { "armor_hud",               &s_CfgArmorHud,                VO_BOOL, 1 },
+    { "setting_help",            &s_CfgSettingHelp,             VO_BOOL, 1 },
+    { "mouse_auto_aim",          &s_CfgMouseAutoAim,            VO_BOOL, 1 },
+    { "mute_unfocused",          &s_CfgMuteUnfocused,           VO_BOOL, 1 },
+    { "mp_death_music",          &s_CfgMpDeathMusic,            VO_BOOL, 1 },
+    { "mp_ltk_health",           &s_CfgMpLtkHealth,             VO_BOOL, 1 },
+    { "mp_no_armor",             &s_CfgMpNoArmor,               VO_BOOL, 1 },
+    { "mp_friendly_fire",        &s_CfgMpFriendlyFire,          VO_BOOL, 1 },
+    { "p1_ends_match",           &s_CfgMpP1EndsMatch,           VO_INT,  1 },
+    { "window_x",                &s_CfgWindowX,                 VO_INT,  0 },
+    { "window_y",                &s_CfgWindowY,                 VO_INT,  0 },
+    { "window_display",          &s_CfgWindowDisplay,           VO_INT,  0 },
+    { "exclusive_width",         &s_CfgExclW,                   VO_INT,  0 },
+    { "exclusive_height",        &s_CfgExclH,                   VO_INT,  0 },
+    { "high_lod",                &s_CfgHighLod,                 VO_INT,  1 },
+    { "n64_aa",                  &s_CfgN64Aa,                   VO_BOOL, 1 },
+    { "show_fps",                &s_CfgShowFps,                 VO_INT,  1 },
+    { "random_blood",            &s_CfgRandomBlood,             VO_INT,  1 },
+};
+
+static const struct VideoIntOpt *videoIntOptFind(const char *key)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(s_VideoIntOpts) / sizeof(s_VideoIntOpts[0]); i++)
+    {
+        if (SDL_strcasecmp(key, s_VideoIntOpts[i].key) == 0)
+        {
+            return &s_VideoIntOpts[i];
+        }
+    }
+    return NULL;
+}
+
+/* the default midas.ini: "key=value" for the table rows from `first` to `last` */
+static void videoIniWriteInts(FILE *f, const char *first, const char *last)
+{
+    const struct VideoIntOpt *o = videoIntOptFind(first);
+    const struct VideoIntOpt *end = videoIntOptFind(last);
+
+    for (; o != NULL && end != NULL && o <= end; o++)
+    {
+        fprintf(f, "%s=%d\n", o->key, *o->var);
+    }
+}
+
 /* [display] fullscreen: the 3-way display mode. Words or the legacy numbers;
  * anything unrecognised but non-zero reads as fullscreen, which is what the
  * old atoi did for every truthy value. */
@@ -1060,28 +1250,62 @@ static int videoLowResLines(const char *value)
     return 1080;
 }
 
-static int videoSetDisplayOption(const char *key, const char *value)
+static int s_CfgVideoDriverSet; /* [display] video_driver named a driver this build has */
+
+int videoSetDisplayOption(const char *key, const char *value)
 {
-    if (SDL_strcasecmp(key, "window_width") == 0)  { s_CfgWindowW = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "window_height") == 0) { s_CfgWindowH = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "window_x") == 0)       { s_CfgWindowX = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "window_y") == 0)       { s_CfgWindowY = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "window_display") == 0) { s_CfgWindowDisplay = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "exclusive_width") == 0)  { s_CfgExclW = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "exclusive_height") == 0) { s_CfgExclH = SDL_atoi(value); return 1; }
+    const struct VideoIntOpt *io = videoIntOptFind(key);
+
+    if (io != NULL)
+    {   /* a plain integer key (s_VideoIntOpts) */
+        *io->var = (io->parse == VO_BOOL) ? (SDL_atoi(value) != 0) : SDL_atoi(value);
+        return 1;
+    }
     if (SDL_strcasecmp(key, "fullscreen") == 0)    { s_CfgFullscreen = videoDisplayMode(value); return 1; }
-    if (SDL_strcasecmp(key, "widescreen") == 0)    { s_CfgWidescreen = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "scope_steady") == 0)  { s_CfgScopeSteady = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "msaa") == 0)          { s_CfgMsaa = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "anisotropy") == 0)    { s_CfgAnisotropy = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "filter_2d") == 0)     { s_CfgFilter2D = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "high_lod") == 0)      { s_CfgHighLod = SDL_atoi(value); return 1; }
+    if (SDL_strcasecmp(key, "video_driver") == 0)
+    {   /* SDL_HINT_VIDEO_DRIVER, read before SDL_Init (videoLoadConfig runs
+         * ahead of gfx_init): "x11" on a Wayland desktop gives split-screen
+         * keyboards and mice their own devices; empty = SDL's own order */
+        if (value[0] != '\0')
+        {   /* a comma list, as the hint takes it; a name this build lacks
+             * (x11 on Windows, a typo) is dropped, not fatal: SDL tries only
+             * the drivers in the hint and never its own order after them */
+            char list[128] = "";
+            char buf[128];
+            char *tok, *next;
+            int n = SDL_GetNumVideoDrivers();
+
+            SDL_strlcpy(buf, value, sizeof(buf));
+            for (tok = buf; tok != NULL; tok = next)
+            {
+                int i;
+
+                next = SDL_strchr(tok, ',');
+                if (next != NULL) *next++ = '\0';
+                while (*tok == ' ') tok++;
+                if (*tok == '\0') continue;
+                for (i = 0; i < n && SDL_strcasecmp(SDL_GetVideoDriver(i), tok) != 0; i++);
+                if (i == n)
+                {
+                    portConLogf("ge: video: video_driver=%s: not an SDL video driver on this system, ignored\n", tok);
+                    continue;
+                }
+                if (list[0] != '\0') SDL_strlcat(list, ",", sizeof(list));
+                SDL_strlcat(list, SDL_GetVideoDriver(i), sizeof(list));
+            }
+            if (list[0] != '\0')
+            {
+                SDL_SetHint(SDL_HINT_VIDEO_DRIVER, list);
+                s_CfgVideoDriverSet = 1;
+            }
+        }
+        return 1;
+    }
     if (SDL_strcasecmp(key, "low_res") == 0)       { s_CfgLowRes = videoLowResLines(value); return 1; }
     /* "mipmaps" is the key the menu overhaul settled on (spec 2.1);
      * "hw_mipmaps" is the older name and stays readable. */
     if (SDL_strcasecmp(key, "mipmaps") == 0
         || SDL_strcasecmp(key, "hw_mipmaps") == 0) { s_CfgMipmaps = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "n64_aa") == 0)        { s_CfgN64Aa = SDL_atoi(value) != 0; return 1; }
     if (SDL_strcasecmp(key, "room_cache") == 0)    { s_CfgRoomCache = SDL_atoi(value); if (s_CfgRoomCache < 0 || s_CfgRoomCache > 2) s_CfgRoomCache = 0; if (s_CfgRoomCache == 0) { s_RoomCacheBeforeHw = 0; /* room_cache: an explicit 0 is not put back */ } if (s_CfgTickHz == -1 && s_CfgRoomCache != 0) { portConLogf("ge: video: tickhz=hw - room_cache forced 0\n"); s_RoomCacheBeforeHw = s_CfgRoomCache; s_CfgRoomCache = 0; } portRoomCacheSetMode(s_CfgRoomCache); return 1; }
 #ifdef GE_XBOX
     if (SDL_strcasecmp(key, "xbox_mode") == 0)
@@ -1108,11 +1332,6 @@ static int videoSetDisplayOption(const char *key, const char *value)
     if (SDL_strcasecmp(key, "xbox_xlu_batch") == 0) { s_CfgXboxXluBatch = SDL_atoi(value) != 0; gfx_xbox_xlu_batch = s_CfgXboxXluBatch ? 1u : 0u; return 1; }
     if (SDL_strcasecmp(key, "xbox_xlu_retained") == 0) { s_CfgXboxXluRetained = SDL_atoi(value) != 0; gfx_xbox_xlu_retained = s_CfgXboxXluRetained ? 1u : 0u; return 1; }
     if (SDL_strcasecmp(key, "xbox_xlu_planar_units") == 0) { s_CfgXboxXluPlanar = SDL_atoi(value) != 0; gfx_xbox_xlu_planar_units = s_CfgXboxXluPlanar ? 1u : 0u; return 1; }
-    if (SDL_strcasecmp(key, "fix_shootthrough") == 0) { s_CfgFixShootThrough = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "distance_fading") == 0) { s_CfgDistanceFading = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "true_enemy_rockets") == 0) { s_CfgTrueEnemyRockets = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "show_fps") == 0)      { s_CfgShowFps = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "random_blood") == 0)  { s_CfgRandomBlood = SDL_atoi(value); return 1; }
     if (SDL_strcasecmp(key, "classic_saved") == 0)
     {
         int f[CLASSIC_SAVED_MAX];
@@ -1130,7 +1349,16 @@ static int videoSetDisplayOption(const char *key, const char *value)
         return 1;
     }
     if (SDL_strcasecmp(key, "maxfps") == 0)        { s_CfgMaxFps = SDL_atoi(value); videoCoupleTickToMaxFps(); return 1; }
-    if (SDL_strcasecmp(key, "vsync") == 0)         { s_CfgVsync = SDL_atoi(value); return 1; }
+    if (SDL_strcasecmp(key, "vsync") == 0)
+    {   /* 0 off, 1 on, 2 adaptive, 3 vrr; the words read too */
+        s_CfgVsync = (SDL_strcasecmp(value, "adaptive") == 0) ? 2 : (SDL_strcasecmp(value, "vrr") == 0) ? 3
+                   : (SDL_strcasecmp(value, "on") == 0) ? 1 : (SDL_strcasecmp(value, "off") == 0) ? 0 : SDL_atoi(value);
+        if (s_CfgVsync < 0 || s_CfgVsync > 3)
+        {
+            s_CfgVsync = 1;
+        }
+        return 1;
+    }
     if (SDL_strcasecmp(key, "tickhz") == 0)        {
         /* "hw" / -1: the console's frame pacing on the 60 Hz sim
          * (frametiming.c portTickHwPace); room_cache is forced off with it
@@ -1187,11 +1415,26 @@ static int videoSetDisplayOption(const char *key, const char *value)
         portTickSetHz(s_CfgTickHz);
         return 1;
     }
-    if (SDL_strcasecmp(key, "render_thread") == 0) { s_CfgRenderThread = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "adzy") == 0)          { s_CfgAdzy = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "unlock_all") == 0)    { s_CfgUnlockAll = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "pause_pillars") == 0) { s_CfgPausePillars = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "hud_scale") == 0)     { s_CfgHudScale = SDL_atoi(value) != 0; return 1; }
+    if (SDL_strcasecmp(key, "renderer") == 0)
+    {   /* gl / gpu (1 / vulkan / metal read as gpu); takes effect at the next start */
+        s_CfgRenderer = (SDL_strcasecmp(value, "gpu") == 0 || SDL_strcasecmp(value, "vulkan") == 0
+                         || SDL_strcasecmp(value, "metal") == 0 || SDL_strcmp(value, "1") == 0) ? 1 : 0;
+        return 1;
+    }
+    if (SDL_strcasecmp(key, "hdr_paper_white") == 0)
+    {
+        int nits = SDL_atoi(value);
+
+        s_CfgHdrPaperWhite = (nits < 80) ? 80 : (nits > 500) ? 500 : nits;
+#ifndef GE_XBOX
+        {
+            extern void gfx_sdl_hdr_paper_white_set(int nits);
+
+            gfx_sdl_hdr_paper_white_set(s_CfgHdrPaperWhite); /* live: the next present uses it */
+        }
+#endif
+        return 1;
+    }
     if (videoClassicPartIndex(key) >= 0)
     {
         const int bit = 1 << videoClassicPartIndex(key);
@@ -1201,7 +1444,6 @@ static int videoSetDisplayOption(const char *key, const char *value)
         gfx_vi_blend = (uint32_t) portClassicPart(CLASSIC_PART_N64AA);
         return 1;
     }
-    if (SDL_strcasecmp(key, "health_wide") == 0)   { s_CfgHealthWide = SDL_atoi(value) != 0; return 1; }
     if (SDL_strcasecmp(key, "hud_wide") == 0)
     {   /* the folder's HUD row = Rare's ratio option, the watch's "hud" row.
          * Global, like the six player options: every stage start loads the
@@ -1212,7 +1454,6 @@ static int videoSetDisplayOption(const char *key, const char *value)
         set_screen_ratio(s_CfgHudWide);
         return 1;
     }
-    if (SDL_strcasecmp(key, "always_crosshair") == 0) { s_CfgAlwaysCrosshair = SDL_atoi(value); return 1; }
     if (SDL_strcasecmp(key, "shadow_alpha") == 0)
     {
         s_CfgShadowAlpha = SDL_atoi(value);
@@ -1220,49 +1461,33 @@ static int videoSetDisplayOption(const char *key, const char *value)
         if (s_CfgShadowAlpha > 200) { s_CfgShadowAlpha = 200; }
         return 1;
     }
-    if (SDL_strcasecmp(key, "mission_timer") == 0) { s_CfgMissionTimer = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "stereo_pan") == 0)    { s_CfgStereoPan = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "aim_lock") == 0)      { s_CfgAimLock = SDL_atoi(value); return 1; }
-    if (SDL_strcasecmp(key, "mp_aim_lock") == 0)   { s_CfgMpAimLock = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_sight_on_screen") == 0) { s_CfgMpSight = SDL_atoi(value) != 0; return 1; }
     /* The key is mp_no_auto_aim now (On = no auto aim for all players); an
      * older mp_auto_aim (1 = allowed) is still read unless an mp_no_auto_aim
      * line has been seen. */
     if (SDL_strcasecmp(key, "mp_no_auto_aim") == 0) { s_CfgMpAutoAim = SDL_atoi(value) == 0; s_CfgMpNoAutoAimSeen = 1; return 1; }
     if (SDL_strcasecmp(key, "mp_auto_aim") == 0)   { if (!s_CfgMpNoAutoAimSeen) s_CfgMpAutoAim = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_show_names") == 0) { s_CfgMpShowNames = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_invisibility") == 0) { s_CfgMpInvisibility = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_dk_mode") == 0)    { s_CfgMpDkMode = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_tiny_players") == 0) { s_CfgMpTinyPlayers = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_paintball") == 0)  { s_CfgMpPaintball = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_no_radar") == 0)   { s_CfgMpNoRadar = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_turbo_mode") == 0) { s_CfgMpTurbo = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_unlimited_ammo") == 0) { s_CfgMpUnlimitedAmmo = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_hud_wide") == 0)   { s_CfgMpHudWide = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_pillarbox") == 0)  { s_CfgMpPillarbox = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_always_crosshair") == 0) { s_CfgMpAlwaysCrosshair = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_fix_shootthrough") == 0) { s_CfgMpFixShootThrough = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_spawn_weapon") == 0) { s_CfgMpSpawnWeapon = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_random_spawns") == 0) { s_CfgMpRandomSpawns = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_head_roll") == 0)  { s_CfgMpHeadRoll = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_unlimited_explosions") == 0) { s_CfgMpUnlimitedExplosions = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "unlimited_explosions") == 0) { s_CfgUnlimitedExplosions = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "watch_static") == 0) { s_CfgWatchStatic = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "fast_pause") == 0)   { s_CfgFastPause = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "armor_hud") == 0)    { s_CfgArmorHud = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "weapon_fov") == 0)   { s_CfgWeaponFov = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "setting_help") == 0) { s_CfgSettingHelp = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mouse_auto_aim") == 0) { s_CfgMouseAutoAim = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mute_unfocused") == 0) { s_CfgMuteUnfocused = SDL_atoi(value) != 0; return 1; }
+    if (SDL_strncasecmp(key, "mp_window", 9) == 0 && key[9] >= '2' && key[9] <= '4' && key[10] == '_')
+    {   /* mp_window<N>_x/y/w/h/display/fullscreen: player N's saved window */
+        struct GfxPlayerWindowGeom *g = &s_CfgMpWin[key[9] - '1'];
+        const char *f = key + 11;
+        int v = SDL_atoi(value);
+
+        if (SDL_strcasecmp(f, "x") == 0)               { g->x = v; }
+        else if (SDL_strcasecmp(f, "y") == 0)          { g->y = v; }
+        else if (SDL_strcasecmp(f, "w") == 0)          { g->w = v; }
+        else if (SDL_strcasecmp(f, "h") == 0)          { g->h = v; }
+        else if (SDL_strcasecmp(f, "display") == 0)    { g->display = v; }
+        else if (SDL_strcasecmp(f, "fullscreen") == 0) { g->fullscreen = v != 0; }
+        else { return 0; }
+        g->valid = g->w > 0 && g->h > 0;   /* a size makes it; the rest may stay 0 */
+        return 1;
+    }
+    if (SDL_strcasecmp(key, "outro_hold") == 0) { s_CfgOutroHold = SDL_clamp(SDL_atoi(value), 0, 3000); return 1; }
     if (SDL_strcasecmp(key, "composite") == 0)    { (void) value; return 1; }   /* a day-one ini line: Classic Mode owns it now */
-    if (SDL_strcasecmp(key, "mp_ltk_health") == 0) { s_CfgMpLtkHealth = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_no_armor") == 0)   { s_CfgMpNoArmor = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "mp_friendly_fire") == 0) { s_CfgMpFriendlyFire = SDL_atoi(value) != 0; return 1; }
     /* head_roll is the key now (1 = vanilla). An older ini's no_head_roll is
      * honoured inverted, but a head_roll line always wins. */
     if (SDL_strcasecmp(key, "head_roll") == 0)     { s_CfgNoHeadRoll = SDL_atoi(value) == 0; s_CfgHeadRollKeySeen = 1; return 1; }
     if (SDL_strcasecmp(key, "no_head_roll") == 0)  { if (!s_CfgHeadRollKeySeen) s_CfgNoHeadRoll = SDL_atoi(value) != 0; return 1; }
-    if (SDL_strcasecmp(key, "p1_ends_match") == 0) { s_CfgMpP1EndsMatch = SDL_atoi(value); return 1; }
     /* store only - this function IS the midas.ini parser and runs long before
      * the sound system exists; portVideoOptionSet does the live apply */
     if (SDL_strncasecmp(key, "player", 6) == 0 && key[6] >= '1' && key[6] <= '4'
@@ -1281,7 +1506,6 @@ static int videoSetDisplayOption(const char *key, const char *value)
     }
     if (SDL_strcasecmp(key, "crosshair_color") == 0)
     {
-        extern void portTexCrosshairRefresh(s32 reorig); /* port_textures.c: the colour lives in the sprite's texels */
 
         s_CfgCrosshairColor = videoParseHexRGB(value);
         portTexCrosshairRefresh(0);   /* no-op until the sprite has been loaded once (boot) */
@@ -1410,7 +1634,7 @@ static void videoApplyFiltering(void)
     gfx_mipmaps = videoMipmapMode();
 }
 
-/* Alt+Enter (gfx_sdl2) changes the window without touching the ini value;
+/* Alt+Enter (gfx_sdl3) changes the window without touching the ini value;
  * mirror it so the page shows the truth and the next save records it. */
 static void videoOnFullscreenChanged(bool on)
 {
@@ -1423,7 +1647,7 @@ static void videoOnFullscreenChanged(bool on)
     }
     else
     {
-        /* gfx_sdl2's fullscreen_flag is the truth: set_fullscreen just used it
+        /* gfx_sdl3's fullscreen_flag is the truth: set_fullscreen just used it
          * to pick exclusive vs borderless, and Alt+Enter never changes it, so
          * the kind survives the windowed state recorded above */
         s_CfgFullscreen = (gfx_sdl.get_fullscreen_flag_mode() == 1) ? VIDEO_FS_EXCLUSIVE : VIDEO_FS_BORDERLESS;
@@ -1437,26 +1661,44 @@ int portVideoXboxMode(void)
 }
 #endif
 
+/** netplay: take the host's value of a [display] rule key for this session -
+ *  parsed like a midas.ini line, never written back (netfront.c restores the
+ *  machine's own when the session ends). 1 = a known key. */
+s32 portVideoOptionSetSession(const char *key, s32 v)
+{
+    char buf[16];
+
+    SDL_snprintf(buf, sizeof(buf), "%d", (int) v);
+    return videoSetDisplayOption(key, buf);
+}
+
 s32 portVideoOptionGet(const char *key, s32 *out)
 {
+    const struct VideoIntOpt *io = videoIntOptFind(key);
+
+    if (io != NULL && io->get)
+    {
+        *out = *io->var;
+        return 1;
+    }
     if (SDL_strcasecmp(key, "fullscreen") == 0)    { *out = s_CfgFullscreen;   return 1; }
-    if (SDL_strcasecmp(key, "widescreen") == 0)    { *out = s_CfgWidescreen;   return 1; }
     if (SDL_strcasecmp(key, "vsync") == 0)         { *out = s_CfgVsync;        return 1; }
     if (SDL_strcasecmp(key, "maxfps") == 0)        { *out = s_CfgMaxFps;       return 1; }
     if (SDL_strcasecmp(key, "tickhz") == 0)        { *out = s_CfgTickHz;       return 1; }
-    if (SDL_strcasecmp(key, "render_thread") == 0) { *out = s_CfgRenderThread; return 1; }
+#ifdef GE_GPU
+    /* SDL_GPU builds only: the rows do not exist elsewhere */
+    if (SDL_strcasecmp(key, "renderer") == 0)      { *out = s_CfgRenderer;     return 1; }
+    if (SDL_strcasecmp(key, "hdr") == 0)           { *out = s_CfgHdr;          return 1; }
+    if (SDL_strcasecmp(key, "hdr_paper_white") == 0) { *out = s_CfgHdrPaperWhite; return 1; }
+#endif
     if (SDL_strcasecmp(key, "filtering") == 0)     { *out = videoFilteringIndex(); return 1; }
     if (SDL_strcasecmp(key, "anisotropy") == 0)    { *out = (s_CfgAnisotropy >= 2) ? s_CfgAnisotropy : 0; return 1; }
-    if (SDL_strcasecmp(key, "filter_2d") == 0)     { *out = s_CfgFilter2D;     return 1; }
-    if (SDL_strcasecmp(key, "high_lod") == 0)      { *out = s_CfgHighLod;      return 1; }
     if (SDL_strcasecmp(key, "low_res") == 0)       { *out = s_CfgLowRes;       return 1; }
     if (SDL_strcasecmp(key, "mipmaps") == 0
         || SDL_strcasecmp(key, "hw_mipmaps") == 0)    { *out = s_CfgMipmaps;      return 1; }
-    if (SDL_strcasecmp(key, "n64_aa") == 0)        { *out = s_CfgN64Aa;        return 1; }
     /* the CHOSEN sample count, not the effective one: n64_aa floors it at 4x
      * (videoApplyAa) and a row that silently showed 4 after you picked 2
      * would look broken. The n64 aa row above it says it needs MSAA. */
-    if (SDL_strcasecmp(key, "msaa") == 0)          { *out = s_CfgMsaa;         return 1; }
     if (SDL_strcasecmp(key, "room_cache") == 0)    { *out = s_CfgRoomCache;    return 1; }
 #ifdef GE_XBOX
     if (SDL_strcasecmp(key, "xbox_mode") == 0)     { *out = s_CfgXboxMode;     return 1; }
@@ -1481,62 +1723,18 @@ s32 portVideoOptionGet(const char *key, s32 *out)
     if (SDL_strcasecmp(key, "hfov_wide") == 0)     { *out = videoHfovWide(); return 1; }
     if (SDL_strcasecmp(key, "music_volume") == 0)  { *out = s_CfgMusicVolume;  return 1; }
     if (SDL_strcasecmp(key, "sfx_volume") == 0)    { *out = s_CfgSfxVolume;    return 1; }
-    if (SDL_strcasecmp(key, "show_fps") == 0)      { *out = s_CfgShowFps;      return 1; }
-    if (SDL_strcasecmp(key, "pause_pillars") == 0) { *out = s_CfgPausePillars; return 1; }
-    if (SDL_strcasecmp(key, "hud_scale") == 0)     { *out = s_CfgHudScale; return 1; }
     if (videoClassicPartIndex(key) >= 0)           { *out = portClassicPart(videoClassicPartIndex(key)); return 1; }
-    if (SDL_strcasecmp(key, "health_wide") == 0)   { *out = s_CfgHealthWide; return 1; }
     if (SDL_strcasecmp(key, "hud_wide") == 0)      { extern s32 get_screen_ratio(void); *out = (s_CfgHudWide >= 0) ? s_CfgHudWide : get_screen_ratio() != 0; return 1; }
-    if (SDL_strcasecmp(key, "always_crosshair") == 0) { *out = s_CfgAlwaysCrosshair; return 1; }
     if (SDL_strcasecmp(key, "shadow_alpha") == 0)     { *out = s_CfgShadowAlpha; return 1; }
-    if (SDL_strcasecmp(key, "mission_timer") == 0) { *out = s_CfgMissionTimer; return 1; }
-    if (SDL_strcasecmp(key, "stereo_pan") == 0)    { *out = s_CfgStereoPan;    return 1; }
-    if (SDL_strcasecmp(key, "aim_lock") == 0)      { *out = s_CfgAimLock; return 1; }
-    if (SDL_strcasecmp(key, "mp_aim_lock") == 0)   { *out = s_CfgMpAimLock; return 1; }
-    if (SDL_strcasecmp(key, "mp_sight_on_screen") == 0) { *out = s_CfgMpSight; return 1; }
     if (SDL_strcasecmp(key, "mp_no_auto_aim") == 0) { *out = s_CfgMpAutoAim == 0; return 1; }
     if (SDL_strcasecmp(key, "mp_auto_aim") == 0)   { *out = s_CfgMpAutoAim; return 1; }
-    if (SDL_strcasecmp(key, "mp_show_names") == 0) { *out = s_CfgMpShowNames; return 1; }
-    if (SDL_strcasecmp(key, "mp_invisibility") == 0) { *out = s_CfgMpInvisibility; return 1; }
-    if (SDL_strcasecmp(key, "mp_dk_mode") == 0)    { *out = s_CfgMpDkMode; return 1; }
-    if (SDL_strcasecmp(key, "mp_tiny_players") == 0) { *out = s_CfgMpTinyPlayers; return 1; }
-    if (SDL_strcasecmp(key, "mp_paintball") == 0)  { *out = s_CfgMpPaintball; return 1; }
-    if (SDL_strcasecmp(key, "mp_no_radar") == 0)   { *out = s_CfgMpNoRadar; return 1; }
-    if (SDL_strcasecmp(key, "mp_turbo_mode") == 0) { *out = s_CfgMpTurbo; return 1; }
-    if (SDL_strcasecmp(key, "mp_unlimited_ammo") == 0) { *out = s_CfgMpUnlimitedAmmo; return 1; }
-    if (SDL_strcasecmp(key, "mp_hud_wide") == 0)   { *out = s_CfgMpHudWide; return 1; }
-    if (SDL_strcasecmp(key, "mp_pillarbox") == 0)  { *out = s_CfgMpPillarbox; return 1; }
-    if (SDL_strcasecmp(key, "mp_always_crosshair") == 0) { *out = s_CfgMpAlwaysCrosshair; return 1; }
-    if (SDL_strcasecmp(key, "mp_fix_shootthrough") == 0) { *out = s_CfgMpFixShootThrough; return 1; }
-    if (SDL_strcasecmp(key, "mp_spawn_weapon") == 0) { *out = s_CfgMpSpawnWeapon; return 1; }
-    if (SDL_strcasecmp(key, "mp_random_spawns") == 0) { *out = s_CfgMpRandomSpawns; return 1; }
-    if (SDL_strcasecmp(key, "mp_head_roll") == 0)  { *out = s_CfgMpHeadRoll; return 1; }
-    if (SDL_strcasecmp(key, "mp_unlimited_explosions") == 0) { *out = s_CfgMpUnlimitedExplosions; return 1; }
-    if (SDL_strcasecmp(key, "unlimited_explosions") == 0) { *out = s_CfgUnlimitedExplosions; return 1; }
-    if (SDL_strcasecmp(key, "watch_static") == 0) { *out = s_CfgWatchStatic; return 1; }
-    if (SDL_strcasecmp(key, "fast_pause") == 0)   { *out = s_CfgFastPause; return 1; }
-    if (SDL_strcasecmp(key, "armor_hud") == 0)    { *out = s_CfgArmorHud; return 1; }
-    if (SDL_strcasecmp(key, "weapon_fov") == 0)   { *out = s_CfgWeaponFov; return 1; }
-    if (SDL_strcasecmp(key, "setting_help") == 0) { *out = s_CfgSettingHelp; return 1; }
-    if (SDL_strcasecmp(key, "mouse_auto_aim") == 0) { *out = s_CfgMouseAutoAim; return 1; }
-    if (SDL_strcasecmp(key, "mute_unfocused") == 0) { *out = s_CfgMuteUnfocused; return 1; }
-    if (SDL_strcasecmp(key, "mp_ltk_health") == 0) { *out = s_CfgMpLtkHealth; return 1; }
-    if (SDL_strcasecmp(key, "mp_no_armor") == 0)   { *out = s_CfgMpNoArmor; return 1; }
-    if (SDL_strcasecmp(key, "mp_friendly_fire") == 0) { *out = s_CfgMpFriendlyFire; return 1; }
+    if (SDL_strcasecmp(key, "outro_hold") == 0) { *out = s_CfgOutroHold; return 1; }
     if (SDL_strcasecmp(key, "head_roll") == 0)     { *out = s_CfgNoHeadRoll == 0; return 1; }
     if (SDL_strcasecmp(key, "no_head_roll") == 0)  { *out = s_CfgNoHeadRoll; return 1; }
-    if (SDL_strcasecmp(key, "p1_ends_match") == 0) { *out = s_CfgMpP1EndsMatch; return 1; }
-    if (SDL_strcasecmp(key, "scope_steady") == 0)  { *out = s_CfgScopeSteady;  return 1; }
     {
         const int po = videoPlayerOptIndex(key);
         if (po >= 0) { *out = s_CfgPlayerOpt[po]; return 1; }
     }
-    if (SDL_strcasecmp(key, "distance_fading") == 0) { *out = s_CfgDistanceFading; return 1; }
-    if (SDL_strcasecmp(key, "fix_shootthrough") == 0) { *out = s_CfgFixShootThrough; return 1; }
-    if (SDL_strcasecmp(key, "true_enemy_rockets") == 0) { *out = s_CfgTrueEnemyRockets; return 1; }
-    if (SDL_strcasecmp(key, "adzy") == 0)          { *out = s_CfgAdzy;         return 1; }
-    if (SDL_strcasecmp(key, "unlock_all") == 0)    { *out = s_CfgUnlockAll;    return 1; }
-    if (SDL_strcasecmp(key, "random_blood") == 0)    { *out = s_CfgRandomBlood;    return 1; }
     return 0;
 }
 
@@ -1555,6 +1753,28 @@ static void videoExclusiveSizeSet(int w, int h)
     vals[1] = hs;
     portIniWriteStrs("[display]", keys, vals, 2);
     s_CfgExclusiveResPicked = 1;
+}
+
+/* The swap interval for [display] vsync: 0 off, 1 on, 2 adaptive (-1: GL
+ * tears only a late frame; SDL_GPU uses mailbox), 3 VRR (G-Sync / FreeSync):
+ * present without waiting while the frame cap is under the display's refresh,
+ * so the display follows each frame; at or over the refresh, plain vsync. */
+static int videoSwapInterval(void)
+{
+    extern int gfx_display_refresh_hz(void);   /* gfx_sdl3.cpp: 0 = unknown */
+
+    if (s_CfgVsync == 2)
+    {
+        return -1;
+    }
+    if (s_CfgVsync == 3)
+    {
+        const int hz = s_VideoInitDone ? gfx_display_refresh_hz() : 0;
+        const int cap = (s_CfgMaxFps > 0) ? s_CfgMaxFps : (s_CfgMaxFps < 0) ? 60 : 0;   /* -1 = N64 pacing */
+
+        return (cap > 0 && hz > 0 && cap < hz) ? 0 : 1;
+    }
+    return s_CfgVsync != 0;
 }
 
 s32 portVideoOptionSet(const char *key, s32 value)
@@ -1583,6 +1803,11 @@ s32 portVideoOptionSet(const char *key, s32 value)
     if (SDL_strcasecmp(key, "music_volume") == 0 || SDL_strcasecmp(key, "sfx_volume") == 0)
     {
         videoApplyVolumes(); /* heard immediately; only ever called in-game */
+        return 1;
+    }
+    if (SDL_strcasecmp(key, "mp_player_windows") == 0)
+    {
+        portPlayerWindowsTick(); /* the windows come and go with the row, not the next frame */
         return 1;
     }
     if (videoPlayerOptIndex(key) >= 0)
@@ -1660,16 +1885,20 @@ s32 portVideoOptionSet(const char *key, s32 value)
     }
     else if (SDL_strcasecmp(key, "vsync") == 0)
     {
-        gfx_set_vsync(s_CfgVsync);
+        gfx_set_vsync(videoSwapInterval());
     }
     else if (SDL_strcasecmp(key, "maxfps") == 0 || SDL_strcasecmp(key, "tickhz") == 0)
     {
         gfx_set_target_fps((portTickHz() != 60 || s_CfgMaxFps < 0) ? 0 : s_CfgMaxFps); /* -1 = hw pacing paces itself */
+        if (s_CfgVsync == 3)
+        {
+            gfx_set_vsync(videoSwapInterval());   /* VRR follows the cap */
+        }
     }
     else if (SDL_strcasecmp(key, "fullscreen") == 0)
     {
         /* Order matters: the flag decides which path set_fullscreen takes, so
-         * pick it first. Flipping it while fullscreen makes gfx_sdl2 re-enter
+         * pick it first. Flipping it while fullscreen makes gfx_sdl3 re-enter
          * and write WINDOWED over the request, so hold the request and put it
          * back. */
         const int want = s_CfgFullscreen;
@@ -1708,504 +1937,9 @@ s32 portVideoOptionSet(const char *key, s32 value)
     return 1;
 }
 
-/* ==== keyboard -> N64 pad (midas.ini) =======================================
- *
- * Bindings live in midas.ini next to the exe, section [controls]: one line per
- * N64 control, value = up to 4 comma-separated SDL key names (the strings
- * SDL_GetScancodeName returns: "W", "Up", "Space", "Return", "Keypad Enter",
- * "Left Shift"...; the comma key is "Comma" / "Keypad Comma", sSepKeyNames).
- * Scancodes, not keycodes - WASD stays the same physical
- * cluster on any keyboard layout. A missing midas.ini is written out with the
- * defaults below so the user has a file to edit; a present-but-empty value
- * unbinds that control. Mouse left button is always START (bring-up remote
- * control; not configurable yet).
- *
- * The analog stick is 4 digital slots at full deflection +/-80 (hardware
- * OEM sticks max out around there); opposite directions cancel to 0.
- */
-#define BIND_MAX_KEYS 4
-
-/* Mouse buttons ride in the scancode bind slots at codes SDL will never
- * produce: SDL_NUM_SCANCODES + button index. midas.ini names them "Mouse Left",
- * "Mouse Right", "Mouse Middle", "Mouse X1", "Mouse X2". */
-#define BIND_MOUSE_BASE  SDL_NUM_SCANCODES
-#define BIND_MOUSE_COUNT 7
-#define BIND_MOUSE_BUTTONS 5   /* the first five are held buttons */
-#define BIND_WHEEL_UP   5      /* "Mouse Wheel Up"/"Down": one-poll pulses */
-#define BIND_WHEEL_DOWN 6
-static const char *sMouseBindNames[BIND_MOUSE_COUNT] = {
-    "Mouse Left", "Mouse Middle", "Mouse Right", "Mouse X1", "Mouse X2",
-    "Mouse Wheel Up", "Mouse Wheel Down"
-}; /* index order matches SDL_BUTTON_LEFT..X2 (1..5), then the wheel */
-
-/* The two SDL key names containing the midas.ini list separator ("," and "Keypad ,") are spelled out
- * instead; videoBindToText writes them and videoParseBindValue reads them
- * (GELauncher.cs KeyMap matches). */
-static const struct { SDL_Scancode sc; const char *name; } sSepKeyNames[] = {
-    { SDL_SCANCODE_COMMA,    "Comma" },
-    { SDL_SCANCODE_KP_COMMA, "Keypad Comma" },
-    /* keys SDL2 leaves UNNAMED (SDL_GetScancodeName gives ""), so a
-     * capture of one read as the Escape cancel and no spelling existed: the
-     * ISO key left of Z, and the JIS / Korean / ABNT extra keys */
-#ifndef GE_XBOX /* no keyboard on the console */
-    { SDL_SCANCODE_NONUSBACKSLASH, "NonUS Backslash" },
-    { SDL_SCANCODE_INTERNATIONAL1, "International1" },
-    { SDL_SCANCODE_INTERNATIONAL2, "International2" },
-    { SDL_SCANCODE_INTERNATIONAL3, "International3" },
-    { SDL_SCANCODE_INTERNATIONAL4, "International4" },
-    { SDL_SCANCODE_INTERNATIONAL5, "International5" },
-    { SDL_SCANCODE_INTERNATIONAL6, "International6" },
-    { SDL_SCANCODE_INTERNATIONAL7, "International7" },
-    { SDL_SCANCODE_INTERNATIONAL8, "International8" },
-    { SDL_SCANCODE_INTERNATIONAL9, "International9" },
-    { SDL_SCANCODE_LANG1, "Lang1" },
-    { SDL_SCANCODE_LANG2, "Lang2" },
-    { SDL_SCANCODE_LANG3, "Lang3" },
-    { SDL_SCANCODE_LANG4, "Lang4" },
-    { SDL_SCANCODE_LANG5, "Lang5" },
-    { SDL_SCANCODE_LANG6, "Lang6" },
-    { SDL_SCANCODE_LANG7, "Lang7" },
-    { SDL_SCANCODE_LANG8, "Lang8" },
-    { SDL_SCANCODE_LANG9, "Lang9" },
-#endif
-};
-#define BIND_SEPKEY_COUNT ((int) (sizeof(sSepKeyNames) / sizeof(sSepKeyNames[0])))
-
-/* Wheel notches arrive as SDL_MOUSEWHEEL events (input_pc.c's event watch
- * forwards them here); each notch is "down" for exactly ONE pad poll so
- * the game sees a clean press edge (joyGetButtonsPressedThisFrame) - two
- * quick notches = two presses on two polls. */
-static int sWheelUpNotches, sWheelDownNotches;
-static int sWheelUpNow, sWheelDownNow;
-static int sWheelUpPrev, sWheelDownPrev; /* last poll's Now: a notch queue must ALTERNATE to make edges */
-static int sMouseAimPrev, sMouseAimLatched; /* portMouseAimPressed */
-static int sMouseClickPrev, sMouseClickLatched, sMouseClickHeld; /* portMouseClick* (raw left button) */
-static int sWheelLatch; /* portMouseWheelSteps: +up / -down notches since last read */
-static u16 sMouseBindMask; /* pad buttons this poll that came from MOUSE codes (portMouseBindMask) */
-static int sReturnStartPolled; /* a poll since the last tick consume saw START held by Return ALONE */
-static int sReturnStartTick;   /* ...frozen for the tick now running (portReturnStartThisTick) */
-
-void videoMouseWheel(int dy)
-{
-    if (dy > 0) sWheelUpNotches++;
-    else if (dy < 0) sWheelDownNotches++;
-}
-
-/* Port suite binds (joy_port.c owns names/defaults/semantics; this file
- * only parses the key names and reports "down" per action each poll). */
-/* Bigger than PORTACT_COUNT with room to append; the poll loop silently clips to it, so
- * videoBindCountCheck below complains if it is ever too small. */
-#define PORT_BIND_MAX 32
-static SDL_Scancode sPortBindings[PORT_BIND_MAX][BIND_MAX_KEYS];
-
-/* [controls] mouse_unlock (default F1): the key that frees / re-grabs the
- * pointer. Edge taken in videoGetPad's bind poll. */
-static int sMouseUnlockPrev;
-static volatile int sMouseUnlockLatched;
-
-/** 1 once per press of the mouse unlock key; consumed by the reader (input_pc.c). */
-s32 portVideoMouseUnlockPressed(void)
-{
-    const s32 r = sMouseUnlockLatched;
-
-    sMouseUnlockLatched = 0;
-    return r;
-}
-
-/* [controls] classic_toggle (default Tab): flips Classic Mode in play. Edge
- * taken in videoGetPad's bind poll beside mouse_unlock; bondview2.c consumes. */
-static int sClassicTogglePrev;
-static volatile int sClassicToggleLatched;
-
-/** 1 once per press of the classic mode toggle key; consumed by the reader. */
-s32 portVideoClassicTogglePressed(void)
-{
-    const s32 r = sClassicToggleLatched;
-
-    sClassicToggleLatched = 0;
-    return r;
-}
-
-/** 1 = the mouse unlock bind has at least one key, so F1 is NOT a fixed key. */
-s32 portVideoMouseUnlockBound(void)
-{
-    extern s32 portJoyPortActMouseUnlock(void);
-    const int mu = (int) portJoyPortActMouseUnlock();
-    int k;
-
-    if (mu < 0 || mu >= PORT_BIND_MAX)
-    {
-        return 0;
-    }
-    for (k = 0; k < BIND_MAX_KEYS; k++)
-    {
-        if (sPortBindings[mu][k] != 0)
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
-extern s32 portJoyPortBindCount(void);
-
-/** Say so LOUDLY if the action table has outgrown the bind array. */
-static void videoBindCountCheck(void)
-{
-    static int done;
-
-    if (!done && portJoyPortBindCount() > PORT_BIND_MAX)
-    {
-        done = 1;
-        portConLogf("ge: input: %d port actions but PORT_BIND_MAX is %d - the last %d CANNOT be bound "
-                "to a key; raise PORT_BIND_MAX in video.c\n",
-                (int) portJoyPortBindCount(), (int) PORT_BIND_MAX,
-                (int) (portJoyPortBindCount() - PORT_BIND_MAX));
-    }
-}
-extern const char *portJoyPortBindName(s32 i);
-extern const char *portJoyPortBindDefault(s32 i);
-extern s32 portJoyPortSetOption(const char *key, const char *value);
-extern s32 portInputOptionGet(const char *key, s32 *out);
-extern s32 portJoyPortOptionGet(const char *key, s32 *out);
-extern s32 portJoyPortAlwaysWalk(void);
-extern void portJoyPortPoll(const u8 *down);
-extern s32 portConIsOpen(void); /* port_console.c - the tilde console */
-extern s32 portInputP1KbmMuted(void); /* input_pc.c - p1_hybrid off, a pad owns player 1 */
-
-/* the keyboard's Look keys, as a stick in N64 units. Zero unless the player
- * bound them - the mouse is the default way a keyboard looks around. */
-static s32 s_LookDigitalX;
-static s32 s_LookDigitalY;
-
-s32 portVideoLookDigital(s32 *x, s32 *y)
-{
-    if (x != NULL) *x = s_LookDigitalX;
-    if (y != NULL) *y = s_LookDigitalY;
-    return (s_LookDigitalX != 0) || (s_LookDigitalY != 0);
-}
-
-/* Blackout after a bind capture: the captured input is usually still held, so
- * it would fire at once (and repeat on a trigger or auto-repeating key). 120 ms
- * is about seven frames - long enough to let go, too short to feel like lag. */
-#define PORT_BIND_COOLDOWN_MS 120
-static Uint32 s_BindCooldownStart; /* start + flag, compared as a wrap-safe difference */
-static int    s_BindCooldownOn;
-/* what was down while the keyboard and mouse were blanked, kept blanked until
- * it is let go - videoGetPad, "A BLANK MUST NOT END IN A PRESS" */
-static Uint8 sHeldOverKeys[SDL_NUM_SCANCODES];
-static Uint8 sFiltKeys[SDL_NUM_SCANCODES];
-static u32 sHeldOverMouse;
-static int sHeldOverAny;
-
-/** keep one key blanked until it is let go - gfx_sdl2.cpp's Alt+Enter,
- * whose Return is the shortcut's, not START / confirm. */
-void portVideoHoldOverKey(s32 sc)
-{
-    if (sc > 0 && sc < SDL_NUM_SCANCODES)
-    {
-        sHeldOverKeys[sc] = 1;
-        sHeldOverAny = 1;
-    }
-}
-
-void portBindCooldownStart(void)
-{
-    s_BindCooldownStart = SDL_GetTicks();
-    s_BindCooldownOn = 1;
-}
-
-s32 portBindCooldownActive(void)
-{
-    if (s_BindCooldownOn && (Uint32) (SDL_GetTicks() - s_BindCooldownStart) >= PORT_BIND_COOLDOWN_MS)
-    {
-        s_BindCooldownOn = 0;
-    }
-    return s_BindCooldownOn;
-}
-extern s32 portBondControlsLive(void); /* gameplay owns the input (not a menu, not the watch) */
-extern s32 portP1ControlsLive(void);   /* ...asked about player 1 - the poll runs
-                                        * outside any player's tick */
-extern s32 portStageRunning(void);     /* front.c: the title stage's player 1
-                                        * reads "live" over the menus */
-
-/* one bind code held this poll? (keys = SDL keyboard state, mbuttons = mouse) */
-static int videoCodeDown(SDL_Scancode sc, const Uint8 *keys, u32 mbuttons)
-{
-    if (sc == SDL_SCANCODE_UNKNOWN) return 0;
-    if (sc >= BIND_MOUSE_BASE)
-    {
-        int m = (int) sc - BIND_MOUSE_BASE;
-        if (m < BIND_MOUSE_BUTTONS) return (mbuttons & SDL_BUTTON(m + 1)) != 0;
-        if (m == BIND_WHEEL_UP) return sWheelUpNow;
-        if (m == BIND_WHEEL_DOWN) return sWheelDownNow;
-        return 0;
-    }
-    return keys[sc] != 0;
-}
-
-/* Menu "mouse back": TRUE once per press of a MOUSE code
- * bound to the aim action (BIND_R, "Mouse Right" by default). Latched in
- * videoGetPad, cleared on read. Keyboard/pad R never set it - the frontend
- * turns this into a B press (front.c menu_init), the pad's own R is untouched. */
-s32 portMouseAimPressed(void)
-{
-    s32 r = sMouseAimLatched;
-    sMouseAimLatched = 0;
-    return r;
-}
-
-/* Watch-menu mouse: raw LEFT button edge / level and the wheel notches, independent of
- * the midas.ini binds (the same click still lands as its bound button - the
- * watch layer in options.c eats the Z|A it would otherwise toggle). */
-s32 portMouseClickPressed(void)
-{
-    s32 r = sMouseClickLatched;
-    sMouseClickLatched = 0;
-    return r;
-}
-
-s32 portMouseClickHeld(void)
-{
-    return sMouseClickHeld;
-}
-
-s32 portMouseWheelSteps(void)
-{
-    s32 r = sWheelLatch;
-    sWheelLatch = 0;
-    return r;
-}
-
-/* Pad button bits of the LAST poll that were driven by a mouse code (left /
- * right / middle / X1 / X2 / wheel binds). The watch mouse layer masks these
- * out of joyGetButtonsPressedThisFrame to detect pad/keyboard presses. */
-u16 portMouseBindMask(void)
-{
-    return sMouseBindMask;
-}
-
-/* spec 6: Return keeps its start bind (confirm everywhere) but the two solo
- * watch toggles drop a START that Return alone produced. ORed over the same
- * poll window joyConsumeSamples ORs into buttonspressed, frozen once per tick
- * by joy.c joyConsumeSamplesWrapper. */
-void portReturnStartTickConsume(void)
-{
-    sReturnStartTick = sReturnStartPolled;
-    sReturnStartPolled = 0;
-}
-
-/** 1 = some sample of this tick had START held by the Return key alone. */
-s32 portReturnStartThisTick(void)
-{
-    return sReturnStartTick;
-}
-
-/* [controls] marker - this file has been through the one-time Move-stick
- * upgrade (videoLoadConfig), so four empty analog_* are the player's choice */
-#define VIDEO_MOVE_UPGRADE_KEY "move_stick_upgraded"
-
-enum {
-    BIND_A, BIND_B, BIND_Z, BIND_L, BIND_R, BIND_START,
-    BIND_C_UP, BIND_C_DOWN, BIND_C_LEFT, BIND_C_RIGHT,
-    BIND_DPAD_UP, BIND_DPAD_DOWN, BIND_DPAD_LEFT, BIND_DPAD_RIGHT,
-    BIND_ANALOG_UP, BIND_ANALOG_DOWN, BIND_ANALOG_LEFT, BIND_ANALOG_RIGHT,
-    /* The keyboard's own look stick. Look and movement were the same four ini
-     * keys, so binding W to move forward also bound it to look up; a pad has
-     * separate move_* and look_* rows, and now the keyboard does too. */
-    BIND_LOOK_UP, BIND_LOOK_DOWN, BIND_LOOK_LEFT, BIND_LOOK_RIGHT,
-    BIND_COUNT
-};
-
-static const struct {
-    const char *name;    /* midas.ini key */
-    u16 mask;            /* CONT_* bit; 0 = analog slot */
-    const char *defkeys; /* default midas.ini value */
-} sBindInfo[BIND_COUNT] = {
-    /* defaults: A and B unbound in
-     * favour of the Port suite (wheel = weapons, E = use), mouse fires/aims,
-     * WASD on the C buttons (style 1.2 = digital movement), stick unbound
-     * (mouse look). Port suite defaults live in joy_port.c sPortActs. */
-    [BIND_A]            = { "a",            CONT_A,     "" },
-    [BIND_B]            = { "b",            CONT_B,     "" },
-    [BIND_Z]            = { "z",            CONT_G,     "Mouse Left" },
-    [BIND_L]            = { "l",            CONT_L,     "" },
-    [BIND_R]            = { "r",            CONT_R,     "Mouse Right" },
-    [BIND_START]        = { "start",        CONT_START, "Return" },
-    [BIND_C_UP]         = { "c_up",         CONT_E,     "W" },
-    [BIND_C_DOWN]       = { "c_down",       CONT_D,     "S" },
-    [BIND_C_LEFT]       = { "c_left",       CONT_C,     "A" },
-    [BIND_C_RIGHT]      = { "c_right",      CONT_F,     "D" },
-    [BIND_DPAD_UP]      = { "dpad_up",      CONT_UP,    "" },
-    [BIND_DPAD_DOWN]    = { "dpad_down",    CONT_DOWN,  "" },
-    [BIND_DPAD_LEFT]    = { "dpad_left",    CONT_LEFT,  "" },
-    [BIND_DPAD_RIGHT]   = { "dpad_right",   CONT_RIGHT, "" },
-    /* Movement is the Move stick: WASD reaches it directly
-     * (bondviewProcessInput reads it for any non-N64 device), so movement works
-     * on every control style. They stay on the C buttons too, because aim mode
-     * still uses C buttons to lean and zoom; the port block clears their
-     * movement and pitch outside aim mode so nothing counts twice. */
-    [BIND_ANALOG_UP]    = { "analog_up",    0,          "W" },
-    [BIND_ANALOG_DOWN]  = { "analog_down",  0,          "S" },
-    [BIND_ANALOG_LEFT]  = { "analog_left",  0,          "A" },
-    [BIND_ANALOG_RIGHT] = { "analog_right", 0,          "D" },
-    /* Unbound by default: the mouse is how a keyboard player looks, and these
-     * let someone look with the arrow keys without taking WASD. */
-    [BIND_LOOK_UP]      = { "look_up",      0,          "" },
-    [BIND_LOOK_DOWN]    = { "look_down",    0,          "" },
-    [BIND_LOOK_LEFT]    = { "look_left",    0,          "" },
-    [BIND_LOOK_RIGHT]   = { "look_right",   0,          "" },
-};
-
-static SDL_Scancode sBindings[BIND_COUNT][BIND_MAX_KEYS];
-
-/* 1 = the key is one of the Move keys (analog_up / down / left / right) */
-static int videoKeyIsMoveKey(SDL_Scancode sc)
-{
-    int b, k;
-
-    if (sc == SDL_SCANCODE_UNKNOWN)
-    {
-        return 0;
-    }
-    for (b = BIND_ANALOG_UP; b <= BIND_ANALOG_RIGHT; b++)
-    {
-        for (k = 0; k < BIND_MAX_KEYS; k++)
-        {
-            if (sBindings[b][k] == sc)
-            {
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-/* trim leading/trailing spaces and tabs in place, return start */
-static char *iniTrim(char *s)
-{
-    char *end;
-    while (*s == ' ' || *s == '\t') s++;
-    end = s + SDL_strlen(s);
-    while (end > s && (end[-1] == ' ' || end[-1] == '\t' ||
-                       end[-1] == '\r' || end[-1] == '\n')) end--;
-    *end = '\0';
-    return s;
-}
-
-/* "Return,Keypad Enter" -> up to BIND_MAX_KEYS scancodes (bindname = for the warning).
- * Returns how many names it could not read (the console's `set` refuses on >0). */
-static int videoParseBindValue(char *value, SDL_Scancode *out, const char *bindname)
-{
-    int nkeys = 0;
-    int nbad = 0;
-    int blanks = 0; /* empty fields in a row: an old "," key name splits into TWO */
-    char *tok = value;
-
-    SDL_memset(out, 0, sizeof(SDL_Scancode) * BIND_MAX_KEYS); /* UNKNOWN = 0 */
-
-    while (tok != NULL && nkeys < BIND_MAX_KEYS)
-    {
-        char *comma = SDL_strchr(tok, ',');
-        char *name;
-        if (comma != NULL) *comma = '\0';
-        name = iniTrim(tok);
-        if (name[0] == '\0')
-        {   /* LEGACY: the comma key written as "," (every midas.ini's old
-             * watch_prev=, default, launcher captures, "W,," from the watch)
-             * always leaves exactly two empty fields side by side; a stray
-             * single comma leaves one and still binds nothing. */
-            if (++blanks == 2)
-            {
-                out[nkeys++] = SDL_SCANCODE_COMMA;
-                blanks = 0;
-            }
-        }
-        else
-        {
-            blanks = 0;
-        }
-        if (SDL_strcmp(name, "(unbound)") == 0)
-        {   /* Self-healing: "(unbound)" is menu display text that an old bug
-             * appended to real binds (e.g. analog_up=(unbound),W); skip it
-             * silently, the next write drops it. */
-            name[0] = '\0';
-        }
-        if (name[0] != '\0')
-        {
-            SDL_Scancode sc = SDL_SCANCODE_UNKNOWN;
-            int m;
-            for (m = 0; m < BIND_MOUSE_COUNT; m++)
-            {
-                if (SDL_strcasecmp(name, sMouseBindNames[m]) == 0)
-                {
-                    sc = (SDL_Scancode)(BIND_MOUSE_BASE + m);
-                    break;
-                }
-            }
-            if (sc == SDL_SCANCODE_UNKNOWN)
-            {
-                for (m = 0; m < BIND_SEPKEY_COUNT; m++)
-                {
-                    if (SDL_strcasecmp(name, sSepKeyNames[m].name) == 0)
-                    {
-                        sc = sSepKeyNames[m].sc;
-                        break;
-                    }
-                }
-            }
-            if (sc == SDL_SCANCODE_UNKNOWN)
-            {
-                sc = SDL_GetScancodeFromName(name);
-            }
-            if (sc == SDL_SCANCODE_UNKNOWN)
-            {
-#ifndef GE_XBOX /* no keyboard on the console: every key name is unknown, by design */
-                nbad++;
-                portConLogf("ge: midas.ini: unknown key name \"%s\" for %s\n",
-                        name, bindname);
-#endif
-            }
-            else if (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_GRAVE)
-            {
-                /* Esc and the console key cannot be bound, since a bind would
-                 * fire alongside their fixed job. Counted bad so the console's
-                 * set refuses them too. */
-                nbad++;
-                portConLogf("ge: midas.ini: \"%s\" is a fixed PC key and cannot be bound (%s), ignored\n",
-                        name, bindname);
-            }
-            else if ((sc == (SDL_Scancode) (BIND_MOUSE_BASE + BIND_WHEEL_UP)
-                      || sc == (SDL_Scancode) (BIND_MOUSE_BASE + BIND_WHEEL_DOWN))
-                     && bindname != NULL
-                     && (SDL_strcasecmp(bindname, "zoom_in") == 0 || SDL_strcasecmp(bindname, "zoom_out") == 0
-                         || SDL_strcasecmp(bindname, "walk") == 0 || SDL_strcasecmp(bindname, "crouch_hold") == 0))
-            {
-                /* A wheel notch is down for one poll, but these actions are
-                 * held (joy_port.c sPortActs oneshot 0), so they would do
-                 * nothing useful; refused like the fixed keys, so the capture
-                 * and console set refuse too. */
-                nbad++;
-                portConLogf("ge: midas.ini: the mouse wheel cannot hold %s (one-poll pulse), ignored\n", bindname);
-            }
-            else
-            {
-                out[nkeys++] = sc;
-            }
-        }
-        tok = (comma != NULL) ? comma + 1 : NULL;
-    }
-    return nbad;
-}
-
-/* "Return,Keypad Enter" -> scancodes for one N64 control slot */
-static void iniParseKeys(int bind, char *value)
-{
-    videoParseBindValue(value, sBindings[bind], sBindInfo[bind].name);
-}
 
 static void videoWriteDefaultIni(void)
 {
-    extern FILE *portRootFopen(const char *name, const char *mode);
     FILE *f = portRootFopen("midas.ini", "w");
 
     if (f == NULL)
@@ -2222,12 +1956,20 @@ static void videoWriteDefaultIni(void)
         fprintf(f, "detonate_use_reload=%d\n", portJoyPortDetonateUseReload());
     }
     {
+        extern s32 portJoyPortMineSwitchOnTrigger(void);
+        fprintf(f, "mine_switch_on_trigger=%d\n", portJoyPortMineSwitchOnTrigger());
+    }
+    {
         extern s32 portJoyPortShootNextPrev(void);
         fprintf(f, "shoot_next_prev=%d\n", portJoyPortShootNextPrev());
     }
     {
         extern s32 portJoyPortNoAimCrouch(void);
         fprintf(f, "no_aim_crouch=%d\n", portJoyPortNoAimCrouch());
+    }
+    {
+        extern s32 portJoyPortCutsceneActions(void);
+        fprintf(f, "cutscene_actions=%d\n", portJoyPortCutsceneActions());
     }
     fprintf(f, "background_input=0\n");
     fprintf(f, "mouse=1\n");
@@ -2258,8 +2000,7 @@ static void videoWriteDefaultIni(void)
     fprintf(f, "dinput=0\n");
     fprintf(f, "\n");
     fprintf(f, "[display]\n");
-    fprintf(f, "window_width=%d\n", s_CfgWindowW);
-    fprintf(f, "window_height=%d\n", s_CfgWindowH);
+    videoIniWriteInts(f, "window_width", "window_height");
     if (s_CfgWindowX != VIDEO_POS_UNSET && s_CfgWindowY != VIDEO_POS_UNSET)
     {
         fprintf(f, "window_x=%d\n", s_CfgWindowX);
@@ -2271,8 +2012,7 @@ static void videoWriteDefaultIni(void)
     }
     fprintf(f, "fullscreen=%s\n", (s_CfgFullscreen == VIDEO_FS_WINDOWED) ? "windowed"
                                  : (s_CfgFullscreen == VIDEO_FS_EXCLUSIVE) ? "exclusive" : "fullscreen");
-    fprintf(f, "widescreen=%d\n", s_CfgWidescreen);
-    fprintf(f, "scope_steady=%d\n", s_CfgScopeSteady);
+    videoIniWriteInts(f, "widescreen", "scope_steady");
     {
         int i;
         for (i = 0; i < PLAYEROPT_COUNT; i++)
@@ -2280,19 +2020,16 @@ static void videoWriteDefaultIni(void)
             fprintf(f, "%s=%d\n", s_PlayerOptKeys[i], s_CfgPlayerOpt[i]);
         }
     }
-    fprintf(f, "msaa=%d\n", s_CfgMsaa);
+    videoIniWriteInts(f, "msaa", "msaa");
     fprintf(f, "filtering=%s\n", s_CfgFiltering);
-    fprintf(f, "anisotropy=%d\n", s_CfgAnisotropy);
-    fprintf(f, "filter_2d=%d\n", s_CfgFilter2D);
+    videoIniWriteInts(f, "anisotropy", "hd_font");
     fprintf(f, "low_res=%d\n", s_CfgLowRes);
     fprintf(f, "n64_aa=%d\n", s_CfgN64Aa ? 1 : 0);
     fprintf(f, "room_cache=%d\n", s_CfgRoomCache);
     fprintf(f, "tri_hoist=%d\n", s_CfgTriHoist ? 1 : 0);
-    fprintf(f, "fix_shootthrough=%d\n", s_CfgFixShootThrough);
-    fprintf(f, "distance_fading=%d\n", s_CfgDistanceFading);
-    fprintf(f, "true_enemy_rockets=%d\n", s_CfgTrueEnemyRockets);
+    videoIniWriteInts(f, "fix_shootthrough", "true_enemy_rockets");
     fprintf(f, "hfov_wide=%d\n", (int) videoHfovWide());
-    fprintf(f, "weapon_fov=%d\n", s_CfgWeaponFov);
+    videoIniWriteInts(f, "weapon_fov", "weapon_fov");
     fprintf(f, "crosshair_color=default\n");
     fprintf(f, "music_volume=%d\n", s_CfgMusicVolume);
     fprintf(f, "sfx_volume=%d\n", s_CfgSfxVolume);
@@ -2310,251 +2047,47 @@ static void videoWriteDefaultIni(void)
         s_CfgTickSeenInIni = 1;
         s_CfgTickAsWritten = s_CfgTickHz;
     }
-    fprintf(f, "render_thread=%d\n", s_CfgRenderThread);
-    fprintf(f, "adzy=%d\n", s_CfgAdzy);
-    fprintf(f, "unlock_all=%d\n", s_CfgUnlockAll);
-    fprintf(f, "pause_pillars=%d\n", s_CfgPausePillars);
-    fprintf(f, "hud_scale=%d\n", s_CfgHudScale);
-    fprintf(f, "health_wide=%d\n", s_CfgHealthWide);
+    videoIniWriteInts(f, "render_thread", "render_thread");
+    fprintf(f, "renderer=%s\n", s_CfgRenderer ? "gpu" : "gl");
+    videoIniWriteInts(f, "hdr", "hdr");
+    fprintf(f, "hdr_paper_white=%d\n", s_CfgHdrPaperWhite);
+    videoIniWriteInts(f, "adzy", "pause_pillars");
+    videoIniWriteInts(f, "hud_scale", "health_wide");
     fprintf(f, "shadow_alpha=%d\n", s_CfgShadowAlpha);
-    fprintf(f, "always_crosshair=%d\n", s_CfgAlwaysCrosshair);
-    fprintf(f, "mission_timer=%d\n", s_CfgMissionTimer);
-    fprintf(f, "stereo_pan=%d\n", s_CfgStereoPan);
-    fprintf(f, "aim_lock=%d\n", s_CfgAimLock);
-    fprintf(f, "mp_aim_lock=%d\n", s_CfgMpAimLock);
-    fprintf(f, "mp_sight_on_screen=%d\n", s_CfgMpSight);
+    videoIniWriteInts(f, "always_crosshair", "mp_sight_on_screen");
     fprintf(f, "mp_no_auto_aim=%d\n", s_CfgMpAutoAim == 0);
-    fprintf(f, "mp_show_names=%d\n", s_CfgMpShowNames);
-    fprintf(f, "mp_invisibility=%d\n", s_CfgMpInvisibility);
-    fprintf(f, "mp_dk_mode=%d\n", s_CfgMpDkMode);
-    fprintf(f, "mp_tiny_players=%d\n", s_CfgMpTinyPlayers);
-    fprintf(f, "mp_paintball=%d\n", s_CfgMpPaintball);
-    fprintf(f, "mp_no_radar=%d\n", s_CfgMpNoRadar);
-    fprintf(f, "mp_turbo_mode=%d\n", s_CfgMpTurbo);
-    fprintf(f, "mp_unlimited_ammo=%d\n", s_CfgMpUnlimitedAmmo);
-    fprintf(f, "mp_hud_wide=%d\n", s_CfgMpHudWide);
-    fprintf(f, "mp_pillarbox=%d\n", s_CfgMpPillarbox);
-    fprintf(f, "mp_always_crosshair=%d\n", s_CfgMpAlwaysCrosshair);
-    fprintf(f, "mp_fix_shootthrough=%d\n", s_CfgMpFixShootThrough);
-    fprintf(f, "mp_spawn_weapon=%d\n", s_CfgMpSpawnWeapon);
-    fprintf(f, "mp_random_spawns=%d\n", s_CfgMpRandomSpawns);
-    fprintf(f, "mp_head_roll=%d\n", s_CfgMpHeadRoll);
-    fprintf(f, "unlimited_explosions=%d\n", s_CfgUnlimitedExplosions);
-    fprintf(f, "mp_unlimited_explosions=%d\n", s_CfgMpUnlimitedExplosions);
-    fprintf(f, "watch_static=%d\n", s_CfgWatchStatic);
-    fprintf(f, "fast_pause=%d\n", s_CfgFastPause);
-    fprintf(f, "armor_hud=%d\n", s_CfgArmorHud);
-    fprintf(f, "setting_help=%d\n", s_CfgSettingHelp);
-    fprintf(f, "mouse_auto_aim=%d\n", s_CfgMouseAutoAim);
-    fprintf(f, "mute_unfocused=%d\n", s_CfgMuteUnfocused);
-    fprintf(f, "mp_ltk_health=%d\n", s_CfgMpLtkHealth);
-    fprintf(f, "mp_no_armor=%d\n", s_CfgMpNoArmor);
-    fprintf(f, "mp_friendly_fire=%d\n", s_CfgMpFriendlyFire);
+    videoIniWriteInts(f, "mp_show_names", "mp_player_windows");
+    {
+        int p;
+        for (p = 1; p < 4; p++)
+        {   /* players 2..4's windows, only once each has a saved geometry */
+            const struct GfxPlayerWindowGeom *g = &s_CfgMpWin[p];
+            if (g->valid)
+            {
+                fprintf(f, "mp_window%d_x=%d\n", p + 1, (int) g->x);
+                fprintf(f, "mp_window%d_y=%d\n", p + 1, (int) g->y);
+                fprintf(f, "mp_window%d_w=%d\n", p + 1, (int) g->w);
+                fprintf(f, "mp_window%d_h=%d\n", p + 1, (int) g->h);
+                fprintf(f, "mp_window%d_display=%d\n", p + 1, (int) g->display);
+                fprintf(f, "mp_window%d_fullscreen=%d\n", p + 1, (int) g->fullscreen);
+            }
+        }
+    }
+    videoIniWriteInts(f, "mp_always_crosshair", "gpu_sync");
+    fprintf(f, "outro_hold=%d\n", s_CfgOutroHold);
+    videoIniWriteInts(f, "mp_unlimited_explosions", "mp_friendly_fire");
     fprintf(f, "head_roll=%d\n", s_CfgNoHeadRoll == 0);
-    fprintf(f, "p1_ends_match=%d\n", s_CfgMpP1EndsMatch);
+    videoIniWriteInts(f, "p1_ends_match", "p1_ends_match");
+    /* [audio] latency knobs (audio_pc.c), at their defaults; tools/midas_ini_help.txt */
+    fprintf(f, "[audio]\n");
+    fprintf(f, "frame=field\n");
+    fprintf(f, "period=256\n");
+    fprintf(f, "slack=1\n");
+    fprintf(f, "rate=0\n");
     fclose(f);
     printf("ge: wrote default midas.ini\n");
 }
 
-/** A modal error box for failures before there is a game to show them (today
-  * only "no usable ROM", romdata.c).
- * SDL allows this before SDL_Init, which matters because romdataInit runs
- * before videoInit. Never shown in automated runs (GE_FRAMES, or GE_NOMSGBOX),
- * since the modal box would hang the harness. */
-/* ---- Typing, for the on-screen keyboard ----
- *
- * The on-screen keyboard (front.c) is for pad players; anyone with a keyboard
- * can just type. This uses SDL_TEXTINPUT, the only source that gets layouts,
- * shift and dead keys right; it arrives on the fast3d event pump. Backspace,
- * Return and Escape are not text, so they come through the key latch beside it.
- *
- * Input is an ordered queue, not one char and one key, because rollover, a
- * frame hitch or an IME commit can deliver several in one pump and a char then
- * Backspace must apply in order. The OSK takes one entry per tick. */
-#define PORT_TEXT_QUEUE 32
-static s32  s_TextQueue[PORT_TEXT_QUEUE]; /* > 0 a character, < 0 -PORTTEXT_* */
-static s32  s_TextHead, s_TextCount;
-static s32  s_TextActive;
-/* keys already down when typing started (the Return or E that pressed
- * TYPE): their auto-repeat is not typing, so nothing is taken until they are
- * let go */
-static Uint8 s_TextStartHeld[SDL_NUM_SCANCODES];
-static s32  s_TextStartAny;
-
-static void portTextQueuePush(s32 v)
-{
-    if (s_TextCount < PORT_TEXT_QUEUE)
-    {
-        s_TextQueue[(s_TextHead + s_TextCount) % PORT_TEXT_QUEUE] = v;
-        s_TextCount++;
-    }
-}
-
-/** 1 = a key that was down when typing started is still down. */
-static s32 portTextStartStillHeld(void)
-{
-    const Uint8 *k;
-    s32 i, any = 0;
-
-    if (!s_TextStartAny)
-    {
-        return 0;
-    }
-    k = SDL_GetKeyboardState(NULL);
-    for (i = 0; i < SDL_NUM_SCANCODES; i++)
-    {
-        if (s_TextStartHeld[i])
-        {
-            if (k != NULL && k[i]) any = 1;
-            else s_TextStartHeld[i] = 0;
-        }
-    }
-    s_TextStartAny = any;
-    return any;
-}
-
-/** 1 = a capital would be typed right now (shift held, or caps lock on). */
-s32 portVideoCapsState(void)
-{
-    const SDL_Keymod m = SDL_GetModState();
-    s32 caps = (m & KMOD_CAPS) ? 1 : 0;
-
-    if (m & KMOD_SHIFT)
-    {
-        caps = !caps;
-    }
-    return caps;
-}
-
-void portTextInputStart(void)
-{
-    const Uint8 *k = SDL_GetKeyboardState(NULL);
-
-    s_TextCount = 0;
-    s_TextActive = 1;
-    if (k != NULL)
-    {   /* remember keys already down when typing started */
-        SDL_memcpy(s_TextStartHeld, k, SDL_NUM_SCANCODES);
-        s_TextStartAny = 1;
-    }
-    SDL_StartTextInput();
-}
-
-void portTextInputStop(void)
-{
-    if (s_TextActive)
-    {   /* Whatever is down as typing stops (the accepting Return, a held
-         * letter) was text: hold it over (videoGetPad, "a blank must not end in
-         * a press") so it cannot become a fresh START/use/C press. Needed here
-         * too because the frame pump can run after the last blanked poll. */
-        const Uint8 *k = SDL_GetKeyboardState(NULL);
-
-        if (k != NULL)
-        {
-            SDL_memcpy(sHeldOverKeys, k, SDL_NUM_SCANCODES);
-            sHeldOverAny = 1;
-        }
-    }
-    s_TextActive = 0;
-    s_TextCount = 0;
-    s_TextStartAny = 0;
-    if (!portConIsOpen())
-    {   /* one SDL text session for both - the open console's prompt
-         * still needs it */
-        SDL_StopTextInput();
-    }
-}
-
-s32 portTextInputActive(void)
-{
-    return s_TextActive;
-}
-
-/** 1 = SDL is delivering text. Closing the console turns it off under typing. */
-static s32 portTextSdlActive(void)
-{
-#ifdef GE_XBOX
-    return 1; /* the shim has no text input to lose (xbox_sdl_shim.h) */
-#else
-    return SDL_IsTextInputActive() ? 1 : 0;
-#endif
-}
-
-/** From the event pump. Only while typing is on and the tilde console is
-  * closed: the console's event watch sees the
- * same events first and cannot consume them, so its keystrokes (and the Return
- * that ran a command) would reach the name. */
-void portTextInputPushChar(char c)
-{
-    if (s_TextActive && !portConIsOpen() && c >= 0x20 && c < 0x7F && !portTextStartStillHeld())
-    {
-        portTextQueuePush((s32) (unsigned char) c);
-    }
-}
-
-void portTextInputPushKey(s32 which)
-{
-    /* SDL text input off under typing = the console just closed and stopped it
-     * (inputConsoleToggle; portTextInputPoll takes it back): the watch ran
-     * first, so the Escape that closed it, or a Return the same pump drained,
-     * was the prompt's - not a cancel or an OK for the name */
-    if (s_TextActive && !portConIsOpen() && portTextSdlActive() && which > 0 && !portTextStartStillHeld())
-    {
-        portTextQueuePush(-which);
-    }
-}
-
-/**
- * Take the next thing typed, oldest first: a character in *chr (0 = none) or
- * one of PORTTEXT_* in *key - one of the two per call. It is taken, so
- * a caller that ignores the result does not see it again a frame later.
- */
-void portTextInputPoll(char *chr, s32 *key)
-{
-    s32 v = 0;
-
-    if (s_TextActive && !portConIsOpen() && !portTextSdlActive())
-    {   /* Closing the console stops SDL text input under a still-typing
-         * keyboard; restart it here, after the pump that closed it, which also
-         * keeps the closing grave's own text out of the name. */
-        SDL_StartTextInput();
-    }
-    if (s_TextCount > 0)
-    {   /* one entry per call, in typed order */
-        v = s_TextQueue[s_TextHead];
-        s_TextHead = (s_TextHead + 1) % PORT_TEXT_QUEUE;
-        s_TextCount--;
-    }
-    if (chr != NULL)
-    {
-        *chr = (v > 0) ? (char) v : '\0';
-    }
-    if (key != NULL)
-    {
-        *key = (v < 0) ? -v : 0;
-    }
-}
-
-void portShowErrorBox(const char *title, const char *text)
-{
-    if (getenv("GE_FRAMES") != NULL || getenv("GE_NOMSGBOX") != NULL)
-    {
-        return;
-    }
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, text, NULL);
-}
-
-/* The Files screen's EXIT GAME button (front.c): pushes SDL_QUIT so the quit
- * takes the close box's exact path (the event pump's exit(0), then the atexit
- * ini saver). SDL_PushEvent is thread-safe; see
- * docs/port/files-screen-buttons.md. */
-void portRequestQuit(void)
-{
-    SDL_Event ev;
-    SDL_zero(ev);
-    ev.type = SDL_QUIT;
-    SDL_PushEvent(&ev);
-}
 
 /**
  * Exit hook: write the last windowed geometry + monitor back into midas.ini
@@ -2563,7 +2096,7 @@ void portRequestQuit(void)
  * byte). Missing keys are inserted at the end of [display]. Skipped under
  * GE_WINDOW (capture/harness runs must never clobber the user's ini) and
  * GE_NOINISAVE=1. Registered with atexit() after gfx_init, so every normal
- * quit path (close box, quit key, SDL_QUIT) saves; crashes and the stall
+ * quit path (close box, quit key, SDL_EVENT_QUIT) saves; crashes and the stall
  * watchdog's _exit do not.
  */
 /**
@@ -2594,7 +2127,6 @@ s32 portVideoIniFresh(void)
 
 static int videoIniWriteKeys(const char *section, const char *const *keys, const char *const *vals, int n, int create)
 {
-    extern FILE *portRootFopen(const char *name, const char *mode);
     int seen[VIDEO_INI_MAX_KEYS];
     char **lines;
     int nlines = 0;
@@ -2707,7 +2239,7 @@ static int videoIniWriteKeys(const char *section, const char *const *keys, const
                         key[klen] = '\0';
                         e = key + klen;
                         while (e > key && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
-                        for (i = 0; i < n; i++)
+                        for (i = 0; i < n && !drop; i++)
                         {
                             if (SDL_strcasecmp(key, keys[i]) == 0)
                             {
@@ -2822,17 +2354,11 @@ static int videoIniWriteKeys(const char *section, const char *const *keys, const
  * Port Options page (port_options.c): persist integer keys of one section
  * in place, right when the player changes them. Same harness guard as the
  * window saver: GE_WINDOW / GE_NOINISAVE runs never touch the user's ini
- * (returns 0). Weak no-op in libultra_shim.c for builds without video.
+ * (returns 0). Weak no-op in port_weak_defaults.c for builds without video.
  */
 s32 portIniWriteStrs(const char *section, const char *const *keys, const char *const *vals, s32 n)
 {
-    static int allowed = -1;
-
-    if (allowed < 0)
-    {
-        allowed = (getenv("GE_WINDOW") == NULL && getenv("GE_NOINISAVE") == NULL) ? 1 : 0;
-    }
-    if (!allowed)
+    if (!videoIniSaveAllowed())
     {
         return 0;
     }
@@ -2844,252 +2370,10 @@ s32 portIniWriteStrs(const char *section, const char *const *keys, const char *c
     return 0;
 }
 
-/* ---- Keyboard and mouse binds: Data/Devices/kbm.gedevice [binds] ----------
- *
- * The keyboard's binds live in its device record, like a pad's, so midas.ini
- * holds settings only. The [binds] section is written whole from the live
- * tables; the record's other sections belong to input_pc.c, whose own rewrite
- * of the record appends this section too (portVideoKbmBindsAppend). An older
- * midas.ini [controls] section is moved here once (videoLoadConfig). */
-static void videoBindToText(const SDL_Scancode *codes, char *buf, int len); /* below */
-extern const char *portInputKbmRecPath(void);               /* input_pc.c */
-extern void portInputDevRecHeader(FILE *f, const char *id); /* input_pc.c */
-
-#define VIDEO_KBM_MAX_LINES 256
-
-/* Port actions whose line was in the loaded binds (videoApplyBindLine), so an
- * action added since the file was written can be told from one the player set. */
-static u8 sPortBindSeen[PORT_BIND_MAX];
-
-void portVideoKbmBindsAppend(FILE *f)
-{
-    char buf[256];
-    int i;
-
-    fprintf(f, "[binds]\n");
-    for (i = 0; i < BIND_COUNT; i++)
-    {
-        videoBindToText(sBindings[i], buf, (int) sizeof(buf));
-        fprintf(f, "%s=%s\n", sBindInfo[i].name, buf);
-    }
-    for (i = 0; i < portJoyPortBindCount() && i < PORT_BIND_MAX; i++)
-    {
-        videoBindToText(sPortBindings[i], buf, (int) sizeof(buf));
-        fprintf(f, "%s=%s\n", portJoyPortBindName(i), buf);
-    }
-    fprintf(f, "%s=1\n", VIDEO_MOVE_UPGRADE_KEY);
-}
-
-/** Rewrites the record's [binds] section from the live binds, keeping every
- * other line; a missing record is started with its [device] header. 1 = the
- * binds are on disk. */
-static int videoKbmBindsSave(void)
-{
-    char path[1200];
-    char line[256];
-    char *lines[VIDEO_KBM_MAX_LINES];
-    int nlines = 0;
-    int inbinds = 0;
-    int i;
-    FILE *f;
-
-    if (getenv("GE_WINDOW") != NULL || getenv("GE_NOINISAVE") != NULL)
-    {
-        return 0; /* a harness run leaves the user's files alone */
-    }
-    SDL_strlcpy(path, portInputKbmRecPath(), sizeof(path));
-    f = fopen(path, "r");
-    if (f != NULL)
-    {
-        while (fgets(line, sizeof(line), f) != NULL)
-        {
-            const char *s = line;
-
-            while (*s == ' ' || *s == '\t') s++;
-            if (s[0] == '[')
-            {
-                inbinds = (SDL_strncasecmp(s, "[binds]", 7) == 0);
-            }
-            if (inbinds)
-            {
-                continue;
-            }
-            if (nlines >= VIDEO_KBM_MAX_LINES)
-            {
-                portConLogf("ge: devices: %s is too long, binds not saved\n", path);
-                fclose(f);
-                for (i = 0; i < nlines; i++) SDL_free(lines[i]);
-                return 0;
-            }
-            lines[nlines++] = SDL_strdup(line);
-        }
-        fclose(f);
-    }
-    f = fopen(path, "w");
-    if (f == NULL)
-    {
-        portConLogf("ge: devices: cannot write %s\n", path);
-        for (i = 0; i < nlines; i++) SDL_free(lines[i]);
-        return 0;
-    }
-    if (nlines == 0)
-    {
-        portInputDevRecHeader(f, "kbm");
-    }
-    for (i = 0; i < nlines; i++)
-    {
-        fputs(lines[i], f);
-        SDL_free(lines[i]);
-    }
-    portVideoKbmBindsAppend(f);
-    if (ferror(f) | fclose(f))
-    {
-        portConLogf("ge: devices: writing %s failed\n", path);
-        return 0;
-    }
-    return 1;
-}
-
-/** Applies one bind line (an N64 control or a Port action); 0 = not a bind.
- * The move-upgrade marker counts as a bind line. */
-static int videoApplyBindLine(const char *key, char *value, int *moveUpgraded)
-{
-    int i;
-
-    if (SDL_strcasecmp(key, VIDEO_MOVE_UPGRADE_KEY) == 0)
-    {
-        *moveUpgraded = 1;
-        return 1;
-    }
-    for (i = 0; i < BIND_COUNT; i++)
-    {
-        if (SDL_strcasecmp(key, sBindInfo[i].name) == 0)
-        {
-            iniParseKeys(i, value);
-            return 1;
-        }
-    }
-    for (i = 0; i < portJoyPortBindCount() && i < PORT_BIND_MAX; i++)
-    {
-        if (SDL_strcasecmp(key, portJoyPortBindName(i)) == 0)
-        {
-            videoParseBindValue(value, sPortBindings[i], portJoyPortBindName(i));
-            sPortBindSeen[i] = 1;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/** Reads the record's [binds] section over the live binds. 1 = it had one. */
-static int videoKbmBindsLoad(int *moveUpgraded)
-{
-    char path[1200];
-    char line[256];
-    int inbinds = 0;
-    int found = 0;
-    FILE *f;
-
-    SDL_strlcpy(path, portInputKbmRecPath(), sizeof(path));
-    f = fopen(path, "r");
-    if (f == NULL)
-    {
-        return 0;
-    }
-    while (fgets(line, sizeof(line), f) != NULL)
-    {
-        char *s = iniTrim(line);
-        char *eq;
-
-        if (s[0] == '[')
-        {
-            inbinds = (SDL_strncasecmp(s, "[binds]", 7) == 0);
-            found |= inbinds;
-            continue;
-        }
-        if (!inbinds || (eq = SDL_strchr(s, '=')) == NULL)
-        {
-            continue;
-        }
-        *eq = '\0';
-        videoApplyBindLine(iniTrim(s), eq + 1, moveUpgraded);
-    }
-    fclose(f);
-    return found;
-}
-
-/** A Port action missing from the loaded binds (added since they were saved)
- * keeps its default keys, except a key the player already has on another bind:
- * that key is dropped, so a new default never doubles up a custom bind.
- * 1 = something was dropped. */
-static int videoPortBindNewDefaults(void)
-{
-    int changed = 0;
-    int i, j, k, m;
-
-    for (i = 0; i < portJoyPortBindCount() && i < PORT_BIND_MAX; i++)
-    {
-        if (sPortBindSeen[i])
-        {
-            continue;
-        }
-        for (k = 0; k < BIND_MAX_KEYS; k++)
-        {
-            const SDL_Scancode sc = sPortBindings[i][k];
-            const char *other = NULL;
-
-            if (sc == SDL_SCANCODE_UNKNOWN)
-            {
-                continue;
-            }
-            for (j = 0; j < BIND_COUNT && other == NULL; j++)
-            {
-                for (m = 0; m < BIND_MAX_KEYS; m++)
-                {
-                    if (sBindings[j][m] == sc)
-                    {
-                        other = sBindInfo[j].name;
-                        break;
-                    }
-                }
-            }
-            for (j = 0; j < portJoyPortBindCount() && j < PORT_BIND_MAX && other == NULL; j++)
-            {
-                for (m = 0; j != i && m < BIND_MAX_KEYS; m++)
-                {
-                    if (sPortBindings[j][m] == sc)
-                    {
-                        other = portJoyPortBindName(j);
-                        break;
-                    }
-                }
-            }
-            if (other != NULL)
-            {
-                SDL_Scancode one[BIND_MAX_KEYS] = { 0 };
-                char name[64];
-
-                one[0] = sc;
-                videoBindToText(one, name, (int) sizeof(name));
-                portConLogf("ge: input: new bind %s left without its default %s, already on %s\n",
-                        portJoyPortBindName(i), name, other);
-                for (m = k; m + 1 < BIND_MAX_KEYS; m++)
-                {
-                    sPortBindings[i][m] = sPortBindings[i][m + 1];
-                }
-                sPortBindings[i][BIND_MAX_KEYS - 1] = SDL_SCANCODE_UNKNOWN;
-                k--;
-                changed = 1;
-            }
-        }
-    }
-    return changed;
-}
 
 /** Removes a whole section (header to the next header) from midas.ini. */
 static void videoIniDropSection(const char *section)
 {
-    extern FILE *portRootFopen(const char *name, const char *mode);
     char line[256];
     char **lines;
     int nlines = 0;
@@ -3097,7 +2381,7 @@ static void videoIniDropSection(const char *section)
     int i;
     FILE *f;
 
-    if (getenv("GE_WINDOW") != NULL || getenv("GE_NOINISAVE") != NULL)
+    if (!videoIniSaveAllowed())
     {
         return;
     }
@@ -3164,7 +2448,7 @@ static void videoSaveWindowIni(void)
     }
     if (s_CfgExclusiveResPicked && s_CfgFullscreen == VIDEO_FS_EXCLUSIVE)
     {
-        /* gfx_sdl2 remembers only WINDOWED geometry; in exclusive the size
+        /* gfx_sdl3 remembers only WINDOWED geometry; in exclusive the size
          * is the mode the player picked (already in the ini). Position and
          * monitor still save. */
         w = s_CfgWindowW;
@@ -3188,11 +2472,225 @@ static void videoSaveWindowIni(void)
     }
 }
 
-static void videoBindToText(const SDL_Scancode *codes, char *buf, int len); /* below */
+/* ==== Player windows ([display] mp_player_windows) ========================
+ *
+ * Players 2..N each get a window of their own (port/fast3d gfx_player_*;
+ * docs/port/mp-player-options.md). The game side: the option and the player
+ * count decide how many windows exist, each window's geometry is saved like
+ * window_x/y, and every split-screen frame hands the renderer the native
+ * rect of each player's view so it can blit that rect to that window. */
+
+/* atexit (beside videoSaveWindowIni): each secondary window's last windowed
+ * geometry back into the ini, only when it moved. */
+static void videoSaveMpWindowIni(void)
+{
+    static const char *const names[] = { "x", "y", "w", "h", "display", "fullscreen" };
+    char keys[6][24];
+    char strs[6][16];
+    const char *kptr[6];
+    const char *vptr[6];
+    int p, i;
+
+    for (p = 1; p < 4; p++)
+    {
+        struct GfxPlayerWindowGeom g;
+        struct GfxPlayerWindowGeom *c = &s_CfgMpWin[p];
+        int vals[6];
+
+        if (!gfx_player_window_get_geometry(p, &g) || !g.valid || g.w <= 0 || g.h <= 0)
+        {
+            continue;
+        }
+        if (c->valid && g.x == c->x && g.y == c->y && g.w == c->w && g.h == c->h
+            && g.display == c->display && (g.fullscreen != 0) == (c->fullscreen != 0))
+        {
+            continue;
+        }
+        vals[0] = g.x; vals[1] = g.y; vals[2] = g.w; vals[3] = g.h; vals[4] = g.display; vals[5] = g.fullscreen != 0;
+        for (i = 0; i < 6; i++)
+        {
+            snprintf(keys[i], sizeof(keys[i]), "mp_window%d_%s", p + 1, names[i]);
+            snprintf(strs[i], sizeof(strs[i]), "%d", vals[i]);
+            kptr[i] = keys[i];
+            vptr[i] = strs[i];
+        }
+        if (videoIniWriteKeys("[display]", kptr, vptr, 6, 0))
+        {
+            *c = g;
+            printf("ge: midas.ini: saved player %d window %dx%d at (%d,%d) display %d%s\n", p + 1,
+                   (int) g.w, (int) g.h, (int) g.x, (int) g.y, (int) g.display, g.fullscreen ? " fullscreen" : "");
+        }
+    }
+}
+
+/* how many windows the option asks for right now: the match's player count
+ * in play, the MP setup's configured count before one (so the windows can be
+ * placed first), none with the option off or a single player */
+static int videoPlayerWindowsWanted(void)
+{
+    extern s32 getPlayerCount(void);
+    extern s32 get_selected_num_players(void);   /* front.c: 1 outside multiplayer */
+    int n;
+
+    if (!s_CfgMpPlayerWindows || !s_VideoInitDone)
+    {
+        return 0;
+    }
+    if (!gfx_framebuffers_enabled)
+    {   /* the renderer splits the frame from a framebuffer (gfx_pc.cpp
+         * s_PwFrame): without one the windows would never be drawn into */
+        static int logged;
+        if (!logged)
+        {
+            logged = 1;
+            portConLogf("ge: video: player windows need framebuffer support; off\n");
+        }
+        return 0;
+    }
+    n = getPlayerCount();
+    if (n < 2)
+    {
+        n = get_selected_num_players();
+    }
+    if (n < 2)
+    {
+        return 0;
+    }
+    return (n > 4) ? 4 : n;
+}
+
+/** sim thread, once per submitted frame: (re)apply the option when it, the
+ *  player count or boot changes what is wanted. Also from the option row. */
+void portPlayerWindowsTick(void)
+{
+    int want = videoPlayerWindowsWanted();
+
+    if (want == s_MpWinApplied)
+    {
+        return;
+    }
+    if (want >= 2 && !s_MpWinSaveArmed && videoIniSaveAllowed())
+    {
+        s_MpWinSaveArmed = 1;
+        atexit(videoSaveMpWindowIni);   /* same rule as the main window's saver */
+    }
+    portConLogf("ge: video: player windows: %d (option %d)\n", want, s_CfgMpPlayerWindows);
+    gfx_player_windows_set(want, s_CfgMpWin);
+    s_MpWinApplied = want;
+}
+
+/** fr.c / bondview2.c: the secondary windows exist, so a split-screen frame
+ *  presents each view in its own window (no dividers, per-window aspect). */
+s32 portPlayerWindowsActive(void)
+{
+    extern s32 getPlayerCount(void);
+    s32 n = getPlayerCount();
+    s32 have = gfx_player_windows_active();   /* the windows exist, not just asked for */
+
+    if (s_MpWinApplied < 2 || have < 2)
+    {
+        return 0;
+    }
+    if (n > 4)
+    {
+        n = 4;
+    }
+    /* in a match, only when every player has a window; else the classic
+     * split screen stays and the windows clone it */
+    return n < 2 || have >= n;
+}
+
+/* each player's view rect for the frame being built (lv.c, native 320x240
+ * coords as viSetViewPosition takes them), stamped so a frame nobody drew
+ * split views for (menus, loading) clones the main window instead */
+static int32_t s_MpViewRects[4][4];
+static u32 s_MpViewRectFrame[4];
+
+void portPlayerViewRectSet(s32 player, s32 x, s32 y, s32 w, s32 h)
+{
+    if (player < 0 || player >= 4)
+    {
+        return;
+    }
+    s_MpViewRects[player][0] = x;
+    s_MpViewRects[player][1] = y;
+    s_MpViewRects[player][2] = w;
+    s_MpViewRects[player][3] = h;
+    s_MpViewRectFrame[player] = s_FrameNum;
+}
+
+/* sim thread, right before each frame is submitted (both the sync path and
+ * the render-thread enqueue): the windows, then this frame's rects */
+void videoPlayerWindowsFrame(void)
+{
+    extern s32 getPlayerCount(void);
+    int n, p;
+
+    portPlayerWindowsTick();
+    if (s_MpWinApplied < 2)
+    {
+        return;
+    }
+    n = getPlayerCount();
+    if (n > s_MpWinApplied || !portPlayerWindowsActive())
+    {
+        n = 0;   /* a player without a window: the frame stays the split screen, cloned */
+    }
+    for (p = 0; p < n; p++)
+    {
+        if ((s_FrameNum - s_MpViewRectFrame[p]) > 2 || s_MpViewRects[p][2] <= 0)
+        {
+            n = 0;   /* a view went undrawn (menu, pause, loading): clone the whole frame */
+            break;
+        }
+    }
+    gfx_player_view_rects_set((n >= 2) ? n : 0, (n >= 2) ? s_MpViewRects : NULL);
+}
+
+/**
+ * bondview2.c: with the windows on, the projection aspect of player `player`'s
+ * view (0 = the main window) is its own window's, since the view fills that
+ * window. Returned as a factor on `base` (the view's native aspect, so the
+ * caller's wide factor); 0 when the windows are off or the player has none.
+ */
+f32 portPlayerWindowWideFactor(s32 player, f32 base)
+{
+    uint32_t w = 0, h = 0;
+    f32 f;
+
+    if (!portPlayerWindowsActive() || base <= 0.0f || player < 0 || player >= 4)
+    {
+        return 0.0f;
+    }
+    gfx_player_window_dims(player, &w, &h);
+    if (w == 0 || h == 0)
+    {
+        return 0.0f;
+    }
+    if (portPillarboxFrame())
+    {   /* the renderer presents each window's view in a centred 4:3 band
+         * (gfx_pc.cpp s_PwWinW), so the aspect is that band's, not the window's */
+        uint32_t w43 = ((h * 4u + 1u) / 3u) & ~1u;   /* lround(h*4/3), as gfx_pc.cpp */
+        if (w43 >= 4 && w43 + 2 <= w)
+        {
+            w = w43;
+        }
+    }
+    f = ((f32) w / (f32) h) / base;
+    if (f < 0.25f)
+    {
+        f = 0.25f;
+    }
+    if (f > 6.0f)
+    {
+        f = 6.0f;   /* portWideFactor's sanity cap */
+    }
+    return f;
+}
+
 
 static void videoLoadConfig(void)
 {
-    extern FILE *portRootFopen(const char *name, const char *mode);
     FILE *f;
     char line[256];
     char defbuf[64];
@@ -3237,6 +2735,21 @@ static void videoLoadConfig(void)
          * after reading a file. */
         videoCoupleTickToMaxFps();
         videoWriteDefaultIni();
+        if (romdataPendingIniRom() != NULL)
+        {
+            /* the no-ROM dialog's pick, held back so the fresh-install
+             * detection above stays true; merged into the ini just written */
+            const char *keys[1] = { "rom" };
+            const char *vals[1] = { romdataPendingIniRom() };
+            if (portIniWriteStrs("[data]", keys, vals, 1))
+            {
+                portConLogf("ge: romdata: remembered as midas.ini [data] rom=%s\n", vals[0]);
+            }
+            else
+            {
+                portConLogf("ge: romdata: midas.ini not written (GE_WINDOW/GE_NOINISAVE or read-only) - the pick is for this run only\n");
+            }
+        }
         s_CfgTickLoadDone = 1;
         return;
     }
@@ -3266,8 +2779,11 @@ static void videoLoadConfig(void)
             extern s32 portInputSetOption(const char *key, const char *value);
             char *val = iniTrim(eq + 1);
 
+
             if (!videoSetDisplayOption(key, val) && !portInputSetOption(key, val) && !portJoyPortSetOption(key, val)
-                && !romdataIsIniKey(key) /* [data] rom=: romdata.c reads it itself, section-aware */)
+                && !portAudioSetOption(key, val)
+                && !romdataIsIniKey(key) /* [data] rom=/mods=: romdata.c reads them itself, section-aware */
+                )
             {
                 portConLogf("ge: midas.ini: unknown control \"%s\"\n", key);
             }
@@ -3394,6 +2910,7 @@ static void videoResBuild(void)
 
     n = gfx_sdl.get_num_display_modes();
     gfx_sdl.get_dimensions(&cw, &ch, &cx, &cy);
+    videoDrawableToWindowUnits(&cw, &ch); /* display modes and SDL_SetWindowSize are window units */
     if (!gfx_sdl.get_current_display_mode(&dw, &dh))
     {
         dw = 0;
@@ -3445,7 +2962,7 @@ static void videoResBuild(void)
         s32 k;
         s32 have = 0;
         /* not in borderless: that window is the display's size plus the extra
-         * pixel row (gfx_sdl2 borderless_extra_height), never a size to offer */
+         * pixel row (gfx_sdl3 borderless_extra_height), never a size to offer */
         if (cw > 0 && ch > 0 && s_ResCount < VIDEO_RES_MAX && s_CfgFullscreen != VIDEO_FS_BORDERLESS)
         {
             for (k = 0; k < s_ResCount; k++)
@@ -3533,6 +3050,7 @@ s32 portVideoResCurrent(void)
         return -1;
     }
     gfx_sdl.get_dimensions(&cw, &ch, &cx, &cy);
+    videoDrawableToWindowUnits(&cw, &ch); /* display modes and SDL_SetWindowSize are window units */
     for (i = 0; i < s_ResCount; i++)
     {
         if (s_ResList[i].w == (s16) cw && s_ResList[i].h == (s16) ch)
@@ -3598,7 +3116,7 @@ s32 portVideoResApply(s32 i)
     if (s_CfgFullscreen == VIDEO_FS_EXCLUSIVE)
     {
         /* exclusive: its OWN size, the mode the next boot and the
-         * next switch to exclusive ask SDL for. gfx_sdl2 never records
+         * next switch to exclusive ask SDL for. gfx_sdl3 never records
          * fullscreen geometry, so the exit saver cannot carry this - persist
          * it now. The window's size is left alone. */
         videoExclusiveSizeSet((int) w, (int) h);
@@ -3616,310 +3134,6 @@ s32 portVideoResApply(s32 i)
     return 1;
 }
 
-/* ---- ini key bridge for the tilde console (spec section 7) --------------- */
-
-/** The console's set/get over the keys that are not option-table rows - the N64
-  * keyboard binds and Port action binds.
- * Table rows go through port_options.c (portOptSetIni); dispatch order matches
- * videoLoadConfig: N64 binds, Port binds, then the three option setters.
- * Returns 1 = applied and saved, 0 = unknown key, -1 = a bind value naming a
- * key SDL does not know (refused whole). */
-
-/** Join one bind slot's scancodes back into midas.ini text ("W,Up"). */
-static void videoBindToText(const SDL_Scancode *codes, char *buf, int len)
-{
-    int k;
-    int used = 0;
-
-    buf[0] = '\0';
-    for (k = 0; k < BIND_MAX_KEYS; k++)
-    {
-        const char *name;
-
-        if (codes[k] == SDL_SCANCODE_UNKNOWN)
-        {
-            continue;
-        }
-        if (codes[k] >= BIND_MOUSE_BASE)
-        {
-            int m = (int) codes[k] - BIND_MOUSE_BASE;
-            name = (m >= 0 && m < BIND_MOUSE_COUNT) ? sMouseBindNames[m] : NULL;
-        }
-        else
-        {
-            int a;
-            name = SDL_GetScancodeName(codes[k]);
-            for (a = 0; a < BIND_SEPKEY_COUNT; a++)
-            {
-                if (codes[k] == sSepKeyNames[a].sc)
-                {
-                    name = sSepKeyNames[a].name; /* SDL's own name contains the ',' separator */
-                    break;
-                }
-            }
-        }
-        if (name == NULL || name[0] == '\0')
-        {
-            continue;
-        }
-        used += SDL_snprintf(buf + used, (size_t) (len - used), "%s%s", used ? "," : "", name);
-        if (used >= len - 1)
-        {
-            break;
-        }
-    }
-}
-
-/* ---- Rebinding from the watch: capture the next key or mouse button ----
- *
- * Arm it, and the next key or mouse button that goes down is latched and handed
- * back as the midas.ini spelling the bind tables use ("W", "Space", "Mouse Left").
- * It watches the SDL keyboard state edge in videoPollPad because that is where
- * the port already reads the keyboard, so there is one definition of "down".
- *
- * Refused keys: the fixed PC keys of spec section 6 are not bindable, and
- * Escape cancels the capture. Binding the console key away would leave no way
- * to open the console, and binding Escape away no way to cancel, so they are
- * refused here once. */
-static int s_BindCapArmed;
-static SDL_Scancode s_BindCapCode;
-static Uint8 s_BindCapPrev[SDL_NUM_SCANCODES];
-static u32 s_BindCapPrevMouse;
-/* a modifier edge waits for its own release (focused, nothing else
- * pressed meanwhile) - Alt+Tab / Alt+F4 / Alt+Enter / the Windows key start
- * with a modifier that reaches SDL before the window goes */
-static SDL_Scancode s_BindCapPendingMod;
-
-static int videoBindCaptureRefused(SDL_Scancode sc)
-{
-    /* F1 is not refused: it is the mouse_unlock default, an ordinary key (but
-     * with mouse_unlock unbound it is the fixed grab toggle, so
-     * portVideoIniSetKey refuses it then). Return is allowed too, since it is
-     * START's default and would otherwise be impossible to restore. */
-    return sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_GRAVE;
-}
-
-static int videoBindCapIsModifier(int sc)
-{
-    return sc >= SDL_SCANCODE_LCTRL && sc <= SDL_SCANCODE_RGUI;
-}
-
-/** 1 = the game window has keyboard focus. */
-static int videoHasFocus(void)
-{
-#ifdef GE_XBOX
-    return 1;
-#else
-    return SDL_GetKeyboardFocus() != NULL;
-#endif
-}
-
-/** A Delete-key press edge, latched so one press is reported once. It is read
-  * on the row, not inside a capture, so it never competes with binding Delete
-  * itself. */
-static int s_DelPrev;
-static int s_DelEdge;
-
-s32 portVideoDeleteEdge(void)
-{
-    const s32 e = s_DelEdge;
-
-    s_DelEdge = 0;
-    return e;
-}
-
-static void videoDeleteScan(const Uint8 *keys)
-{
-    const int down = keys[SDL_SCANCODE_DELETE] != 0;
-
-    if (down && !s_DelPrev)
-    {
-        s_DelEdge = 1;
-    }
-    s_DelPrev = down;
-}
-
-/** Arm the capture. The key held when it is armed does not count. */
-void portVideoBindCaptureBegin(void)
-{
-    const Uint8 *keys = SDL_GetKeyboardState(NULL);
-
-    s_BindCapArmed = 1;
-    s_BindCapCode = SDL_SCANCODE_UNKNOWN;
-    s_BindCapPendingMod = SDL_SCANCODE_UNKNOWN;
-    if (keys != NULL)
-    {
-        SDL_memcpy(s_BindCapPrev, keys, sizeof(s_BindCapPrev));
-    }
-    else
-    {
-        SDL_memset(s_BindCapPrev, 0, sizeof(s_BindCapPrev));
-    }
-    { /* and neither does the mouse button that opened the row */
-        extern u32 portInputMouseButtons(void);
-        s_BindCapPrevMouse = portInputMouseButtons();
-    }
-    /* ...nor wheel notches still queued from BEFORE arming: the wheel drain releases a
-     * flick one notch per two polls (videoWheelDrain), so the tail of the scroll that reached
-     * this row would otherwise be captured the instant it is armed */
-    sWheelUpNotches = 0;
-    sWheelDownNotches = 0;
-}
-
-void portVideoBindCaptureCancel(void)
-{
-    s_BindCapArmed = 0;
-    s_BindCapCode = SDL_SCANCODE_UNKNOWN;
-    s_BindCapPendingMod = SDL_SCANCODE_UNKNOWN;
-}
-
-s32 portVideoBindCaptureArmed(void)
-{
-    return s_BindCapArmed;
-}
-
-/** 1 when something was captured, with its midas.ini name in `out`; disarms. An
-  * empty `out` means Escape: cancel, do not bind. */
-s32 portVideoBindCaptureTake(char *out, s32 len)
-{
-    SDL_Scancode codes[BIND_MAX_KEYS];
-    s32 i;
-
-    if (!s_BindCapArmed || s_BindCapCode == SDL_SCANCODE_UNKNOWN)
-    {
-        return 0;
-    }
-    if (s_BindCapCode == SDL_SCANCODE_ESCAPE)
-    {
-        portVideoBindCaptureCancel();
-        if (len > 0)
-        {
-            out[0] = '\0';
-        }
-        return 1;
-    }
-    for (i = 0; i < BIND_MAX_KEYS; i++)
-    {
-        codes[i] = SDL_SCANCODE_UNKNOWN;
-    }
-    codes[0] = s_BindCapCode;
-    videoBindToText(codes, out, (int) len);
-    portVideoBindCaptureCancel();
-    return 1;
-}
-
-/** Called from videoPollPad while armed: latch the first new press. */
-static void videoBindCaptureScan(const Uint8 *keys, u32 mbuttons)
-{
-    int i;
-
-    if (!s_BindCapArmed || s_BindCapCode != SDL_SCANCODE_UNKNOWN)
-    {
-        return;
-    }
-    for (i = 0; i < SDL_NUM_SCANCODES; i++)
-    {
-        if (keys[i] && !s_BindCapPrev[i])
-        {
-            if (i == SDL_SCANCODE_ESCAPE)
-            {
-                s_BindCapCode = SDL_SCANCODE_ESCAPE;   /* the cancel */
-                return;
-            }
-            if (videoBindCapIsModifier(i))
-            {   /* not yet - see after the loop */
-                if (s_BindCapPendingMod == SDL_SCANCODE_UNKNOWN)
-                {
-                    s_BindCapPendingMod = (SDL_Scancode) i;
-                }
-                continue;
-            }
-            s_BindCapPendingMod = SDL_SCANCODE_UNKNOWN; /* a chord: the modifier was not the answer */
-            if (keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT]
-                || keys[SDL_SCANCODE_LGUI] || keys[SDL_SCANCODE_RGUI])
-            {
-                continue;   /* Alt+Enter / Alt+F4 / Win+x are shortcuts, not binds */
-            }
-            if (!videoBindCaptureRefused((SDL_Scancode) i))
-            {
-                s_BindCapCode = (SDL_Scancode) i;
-                return;
-            }
-        }
-    }
-    if (s_BindCapPendingMod != SDL_SCANCODE_UNKNOWN && !keys[s_BindCapPendingMod])
-    {   /* a modifier pressed and let go on its own, with the window
-         * still focused, is the answer; one released by a focus loss
-         * (SDL_ResetKeyboard after Alt+Tab / the Windows key) is not */
-        const SDL_Scancode m = s_BindCapPendingMod;
-
-        s_BindCapPendingMod = SDL_SCANCODE_UNKNOWN;
-        if (videoHasFocus())
-        {
-            s_BindCapCode = m;
-            return;
-        }
-    }
-    /* SDL mask bit i = SDL button i+1: bits 0..4 are Left..X2 (the held bind
-     * codes); bits 5+ are X11 side buttons, never the wheel, which
-     * videoBindCaptureWheel captures. */
-    for (i = 0; i < BIND_MOUSE_BUTTONS; i++)
-    {
-        const u32 bit = 1u << i;
-        if ((mbuttons & bit) && !(s_BindCapPrevMouse & bit))
-        {
-            s_BindCapCode = (SDL_Scancode) (BIND_MOUSE_BASE + i);
-            return;
-        }
-    }
-    SDL_memcpy(s_BindCapPrev, keys, sizeof(s_BindCapPrev));
-    s_BindCapPrevMouse = mbuttons;
-}
-
-/** Called from videoGetPad after the wheel drain, while armed: a notch is
-  * captured as "Mouse Wheel Up"/"Down" and consumed with the rest
- * of its flick, so it neither moves the watch highlight nor fires the old wheel bind. */
-static void videoBindCaptureWheel(void)
-{
-    if (!s_BindCapArmed || s_BindCapCode != SDL_SCANCODE_UNKNOWN)
-    {
-        return;
-    }
-    if (!sWheelUpNow && !sWheelDownNow)
-    {
-        return;
-    }
-    s_BindCapCode = (SDL_Scancode) (BIND_MOUSE_BASE
-                                    + (sWheelUpNow ? BIND_WHEEL_UP : BIND_WHEEL_DOWN));
-    sWheelUpNow = 0;
-    sWheelDownNow = 0;
-    sWheelUpNotches = 0;
-    sWheelDownNotches = 0;
-}
-
-/** -1 = not a bind name; else the slot, with *isport saying which table. */
-static int videoFindBindSlot(const char *key, int *isport)
-{
-    int i;
-
-    for (i = 0; i < BIND_COUNT; i++)
-    {
-        if (SDL_strcasecmp(key, sBindInfo[i].name) == 0)
-        {
-            *isport = 0;
-            return i;
-        }
-    }
-    for (i = 0; i < portJoyPortBindCount() && i < PORT_BIND_MAX; i++)
-    {
-        if (SDL_strcasecmp(key, portJoyPortBindName(i)) == 0)
-        {
-            *isport = 1;
-            return i;
-        }
-    }
-    return -1;
-}
 
 s32 portVideoIniGetKey(const char *key, char *buf, s32 n)
 {
@@ -3950,7 +3164,6 @@ s32 portVideoIniGetKey(const char *key, char *buf, s32 n)
          * padN_style / layout / inputmode, p1_view, playerN_profile, the
          * backend switches...) has no integer getter - answer with the line
          * midas.ini holds, which is what `set` just wrote */
-        extern FILE *portRootFopen(const char *name, const char *mode);
         FILE *f = portRootFopen("midas.ini", "r");
         char line[256];
         s32 found = 0;
@@ -4120,7 +3333,12 @@ notoggle:
         }
         else
         {
-            return 0;
+
+            if (!portAudioSetOption(key, work))
+            {
+                return 0;
+            }
+            SDL_strlcpy(section, "[audio]", sizeof(section)); /* the audio thread adopts it at its next device open */
         }
     }
     keys[0] = key;
@@ -4135,643 +3353,14 @@ notoggle:
     return 1;
 }
 
-/**
- * Fill pad 0 from the keyboard map + mouse (left button = START, so menus
- * can be advanced remotely). SDL_GetKeyboardState/SDL_GetMouseState return
- * state cached by the frame pump - no extra event handling needed.
- */
-/* Wheel notch queue -> per-poll levels (sWheelUpNow/DownNow). Shared by the
- * live poll and the GE_NOINPUT harness path. */
-static void videoWheelDrain(void)
-{
-    /* Wheel: one notch is down for one poll only. A flick queues several
-     * notches, so a notch is emitted only when the previous poll was up, giving
-     * N edges over 2N polls instead of one held press. */
-    { /* Diagnostics only: GE_AUTOWHEEL=n,poll queues n wheel-down notches on
-       * that poll, and GE_WHEELALT=0 drains one notch per poll. */
-        static long awn = -1, awpoll, awalt = 1;
-        static u32 awpolls;
-        if (awn < 0)
-        {
-            const char *e = getenv("GE_AUTOWHEEL");
-            const char *a = getenv("GE_WHEELALT");
-            awn = 0;
-            if (e != NULL && sscanf(e, "%ld,%ld", &awn, &awpoll) != 2) awn = 0;
-            if (a != NULL && a[0] == '0') awalt = 0;
-        }
-        awpolls++;
-        if (awn > 0 && awpolls == (u32) awpoll)
-        {
-            long i;
-            for (i = 0; i < awn; i++) videoMouseWheel(-1);
-        }
-        if (!awalt)
-        {
-            sWheelUpPrev = 0;
-            sWheelDownPrev = 0;
-        }
-    }
-    sWheelUpNow = (sWheelUpNotches > 0) && !sWheelUpPrev;
-    sWheelDownNow = (sWheelDownNotches > 0) && !sWheelDownPrev;
-    sWheelUpPrev = sWheelUpNow;
-    sWheelDownPrev = sWheelDownNow;
-    if (sWheelUpNow) sWheelUpNotches--;
-    if (sWheelDownNow) sWheelDownNotches--;
-}
-
-void videoGetPad(OSContPad *pad)
-{
-    /* GE_NOINPUT=1: automated capture runs must not pick up stray clicks
-     * (they steer the attract into menus mid-capture). */
-    static int noinput = -1;
-    u16 buttons = 0;
-
-    if (noinput < 0)
-    {
-        noinput = getenv("GE_NOINPUT") != NULL;
-    }
-
-    if (s_VideoInitDone && noinput)
-    {
-        u8 pdown[PORT_BIND_MAX];
-        SDL_memset(pdown, 0, sizeof(pdown));
-        if (getenv("GE_AUTOWHEEL") != NULL)
-        {
-            /* Wheel-flick test harness under GE_NOINPUT: run the wheel drain (synthetic
-             * notches only - no SDL wheel events reach a headless run) and
-             * scan just the WHEEL codes of the Port binds, so the flick
-             * repro works while real keys/buttons stay ignored. */
-            int i, k;
-            int n = portJoyPortBindCount();
-            if (n > PORT_BIND_MAX) n = PORT_BIND_MAX;
-            videoWheelDrain();
-            for (i = 0; i < n; i++)
-            {
-                for (k = 0; k < BIND_MAX_KEYS; k++)
-                {
-                    SDL_Scancode m = sPortBindings[i][k];
-                    /* wheel codes only (mbuttons 0, keys never read for them) */
-                    if (m >= BIND_MOUSE_BASE && videoCodeDown(m, NULL, 0))
-                    {
-                        pdown[i] = 1;
-                        break;
-                    }
-                }
-            }
-        }
-        portJoyPortPoll(pdown); /* nothing held; GE_JOYPORT_AUTO still fires */
-    }
-    if (s_VideoInitDone && noinput && getenv("GE_FAKEMOUSE") != NULL)
-    {
-        /* GE_NOINPUT + GE_FAKEMOUSE: keep the synthetic mouse alive (it lives
-         * in portInputMouseUpdate) while real keys/buttons stay ignored - a
-         * headless run on a desktop where someone else is typing. */
-        extern void portInputMouseUpdate(void);
-        portInputMouseUpdate();
-    }
-    if (s_VideoInitDone && !noinput)
-    {
-        extern void portInputMouseUpdate(void);
-        extern u32 portInputMouseButtons(void);
-        const Uint8 *keys = SDL_GetKeyboardState(NULL);
-        u32 mbuttons;
-        int stickx = 0;
-        int sticky = 0;
-        int slotN64 = 0; /* player 1's slot is N64-driven: analog_* stay off the stick */
-        int i, k;
-        const Uint8 *rawKeys = keys; /* unblanked, for the mouse unlock bind */
-        u32 rawMb;
-        int kbmOnly;                 /* blanked by p1_hybrid=0 alone */
-
-        portInputMouseUpdate(); /* capture/release + sample look delta */
-        mbuttons = portInputMouseButtons();
-        rawMb = mbuttons;
-        { /* Watch/sheet rebinding (when armed) and its Delete unbind. While the
-           * console is open the keyboard and mouse are the prompt's, so these
-           * scanners only copy the real state into their previous-state
-           * snapshots (also on the poll after close), and an armed capture
-           * takes the first new press after. */
-            static int sConWasOpen;
-            static int sFocusWas = 1;
-            const int conNow = portConIsOpen() != 0;
-            const int focusNow = videoHasFocus();
-
-            /* nor while the window is unfocused, and not on the first
-             * poll back - the click that returns to the game is not a bind */
-            if (conNow || sConWasOpen || !focusNow || !sFocusWas)
-            {
-                SDL_memcpy(s_BindCapPrev, keys, sizeof(s_BindCapPrev));
-                s_BindCapPrevMouse = mbuttons;
-                s_DelPrev = keys[SDL_SCANCODE_DELETE] != 0;
-                if (!focusNow)
-                {
-                    s_BindCapPendingMod = SDL_SCANCODE_UNKNOWN; /* its release is the focus loss's */
-                }
-            }
-            else
-            {
-                videoBindCaptureScan(keys, mbuttons); /* watch rebinding, when armed */
-                videoDeleteScan(keys);                /* ...and its unbind key */
-            }
-            sConWasOpen = conNow;
-            sFocusWas = focusNow;
-        }
-        kbmOnly = !portConIsOpen() && !s_BindCapArmed && !portBindCooldownActive()
-                  && portInputP1KbmMuted() && portStageRunning() && portP1ControlsLive();
-        if (portConIsOpen() || (portInputP1KbmMuted() && portStageRunning() && portP1ControlsLive())
-            || s_BindCapArmed || portBindCooldownActive())
-        {
-            /* Armed, or just finished: the keyboard belongs to the capture.
-             * videoBindCaptureScan has already seen the real keys, so the bind
-             * still lands; everything else those keys would do is blocked (e.g.
-             * WASD moving the watch highlight).
-             *
-             * Also zeroed with P1 hybrid off (a pad owns player 1 alone,
-             * input_pc.c portInputP1KbmMuted; gated on controls being live so
-             * the frontend keeps the keyboard) and while the console is open
-             * (the sources are zeroed rather than skipping the block, so the
-             * wheel still drains and portInputMouseUpdate, F1 and window focus
-             * keep working). */
-            static const Uint8 sNoKeys[SDL_NUM_SCANCODES];
-
-            /* WHAT IS DOWN NOW IS HELD OVER when the blank lifts - see below */
-            SDL_memcpy(sHeldOverKeys, keys, SDL_NUM_SCANCODES);
-            sHeldOverMouse = mbuttons;
-            sHeldOverAny = 1;
-            keys = sNoKeys;
-            mbuttons = 0;
-            s_LookDigitalX = 0;
-            s_LookDigitalY = 0;
-        }
-        else if (s_TextActive)
-        {   /* Typing on the on-screen keyboard (front.c portOskTick): keys are
-             * text, reaching the name through SDL_TEXTINPUT and the pump's
-             * Backspace/Return/Escape latch, never the binds (else WASD would
-             * walk the grid and Return add a character). Keys only: the mouse
-             * still clicks cells, and keys are held over like the arm above so
-             * nothing still down when typing stops lands as a press. */
-            static const Uint8 sNoKeys[SDL_NUM_SCANCODES];
-
-            SDL_memcpy(sHeldOverKeys, keys, SDL_NUM_SCANCODES);
-            sHeldOverAny = 1;
-            keys = sNoKeys;
-            sHeldOverMouse &= mbuttons;
-            mbuttons &= ~sHeldOverMouse;
-        }
-        else if (sHeldOverAny)
-        {   /* A blank must not end in a press: the blank above zeroes keyboard
-             * and mouse (bind-capture blackout, console, p1_hybrid off), so a
-             * button still down when it lifted looked like a fresh press and
-             * confirmed menus under it. Whatever was down during the blank
-             * stays blanked until really released (the pad's s_PadCapHold rule,
-             * input_pc.c). */
-            int any = 0;
-
-            for (i = 0; i < SDL_NUM_SCANCODES; i++)
-            {
-                if (sHeldOverKeys[i])
-                {
-                    if (keys[i]) any = 1;
-                    else sHeldOverKeys[i] = 0;
-                }
-            }
-            sHeldOverMouse &= mbuttons;
-            if (sHeldOverMouse != 0) any = 1;
-            if (any)
-            {
-                for (i = 0; i < SDL_NUM_SCANCODES; i++)
-                {
-                    sFiltKeys[i] = (Uint8) (keys[i] && !sHeldOverKeys[i]);
-                }
-                keys = sFiltKeys;
-                mbuttons &= ~sHeldOverMouse;
-            }
-            else
-            {
-                sHeldOverAny = 0;
-            }
-        }
-        if (keys[SDL_SCANCODE_F1] && !portVideoMouseUnlockBound())
-        {   /* mouse_unlock EMPTY: F1 is the fixed grab toggle again
-             * (input_pc.c inputFixedKeyDown), so a bind elsewhere must not
-             * fire alongside it. Bound, F1 is an ordinary key and stays. */
-            if (keys != sFiltKeys)
-            {
-                SDL_memcpy(sFiltKeys, keys, SDL_NUM_SCANCODES);
-            }
-            sFiltKeys[SDL_SCANCODE_F1] = 0;
-            keys = sFiltKeys;
-        }
-        { /* `moved` is per poll and several polls can run between one tick and the next mouse
-           * report, so latch it until the watch layer reads it (else the
-           * crosshair shows only after a click). */
-            extern void portInputMouseWindowPos(s32 *x, s32 *y, s32 *moved);
-            s32 mv;
-            portInputMouseWindowPos(NULL, NULL, &mv);
-            if (mv) sMouseMovedLatch = 1;
-        }
-
-        videoWheelDrain(); /* one EDGE per notch (helper above) */
-        if (portConIsOpen() || (portInputP1KbmMuted() && portStageRunning() && portP1ControlsLive()))
-        {
-            /* the notch is drained (never banked) but nothing sees it: the
-             * wheel levels are what videoCodeDown reads for the WHEEL bind
-             * codes, which keys/mbuttons cannot mask. p1_hybrid=0 with a pad
-             * as player 1 mutes it in play like the keys */
-            sWheelUpNow = 0;
-            sWheelDownNow = 0;
-        }
-        videoBindCaptureWheel();              /* watch rebinding: the wheel, when armed */
-        if (s_BindCapArmed || portBindCooldownActive())
-        {   /* the blackout covers the wheel too - the rest of a flick
-             * after a wheel capture must not fire the bind just made */
-            sWheelUpNow = 0;
-            sWheelDownNow = 0;
-        }
-        if (sWheelUpNow) sWheelLatch++;       /* portMouseWheelSteps */
-        if (sWheelDownNow) sWheelLatch--;
-        { /* raw left button edge/level -> portMouseClick* */
-            int down = (mbuttons & SDL_BUTTON_LMASK) != 0;
-            if (down && !sMouseClickPrev) sMouseClickLatched = 1;
-            sMouseClickPrev = down;
-            sMouseClickHeld = down;
-        }
-
-        { /* Port suite (joy_port.c): one "down" per action, then its poll */
-            u8 pdown[PORT_BIND_MAX];
-            int n = portJoyPortBindCount();
-            if (n > PORT_BIND_MAX) n = PORT_BIND_MAX;
-            SDL_memset(pdown, 0, sizeof(pdown));
-            for (i = 0; i < n; i++)
-            {
-                for (k = 0; k < BIND_MAX_KEYS; k++)
-                {
-                    if (videoCodeDown(sPortBindings[i][k], keys, mbuttons))
-                    {
-                        pdown[i] = 1;
-                        break;
-                    }
-                }
-            }
-            {   /* Mouse unlock: a press edge straight off the key (not
-                 * joy_port's per-player latch) so it toggles the grab on every
-                 * menu, via portVideoMouseUnlockPressed (joy_port.c
-                 * PORTACT_MOUSE_UNLOCK). */
-                extern s32 portJoyPortActMouseUnlock(void);
-                const int mu = (int) portJoyPortActMouseUnlock();
-                int down = (mu >= 0 && mu < n) ? pdown[mu] : 0;
-
-                if (kbmOnly && mu >= 0 && mu < n)
-                {   /* p1_hybrid=0 blanks the keyboard for the whole of
-                     * play, but the pointer stays grabbed - the key that frees
-                     * it must still work, so read it off the real state */
-                    for (k = 0; k < BIND_MAX_KEYS && !down; k++)
-                    {
-                        down = videoCodeDown(sPortBindings[mu][k], rawKeys, rawMb) != 0;
-                    }
-                }
-
-                if (down && !sMouseUnlockPrev)
-                {
-                    sMouseUnlockLatched = 1;
-                }
-                sMouseUnlockPrev = down;
-                if (mu >= 0 && mu < n)
-                {
-                    pdown[mu] = 0;   /* nothing in joy_port consumes it: do not leave a press latched there */
-                }
-            }
-            {   /* CLASSIC MODE TOGGLE: the same straight-off-the-key edge
-                 * (joy_port.c PORTACT_CLASSIC_TOGGLE); keys are already blank
-                 * here with the console open or during a bind capture */
-                extern s32 portJoyPortActClassicToggle(void);
-                const int ct = (int) portJoyPortActClassicToggle();
-                const int down = (ct >= 0 && ct < n) ? pdown[ct] : 0;
-
-                if (down && !sClassicTogglePrev && portStageRunning())
-                {   /* in a stage only: a press on a menu must not wait in the
-                     * latch and flip it at the next mission start */
-                    sClassicToggleLatched = 1;
-                }
-                sClassicTogglePrev = down;
-                if (ct >= 0 && ct < n)
-                {
-                    pdown[ct] = 0;
-                }
-            }
-            portJoyPortPoll(pdown);
-        }
-
-        { /* mouse-originated aim edge -> portMouseAimPressed() */
-            int now = 0;
-            for (k = 0; k < BIND_MAX_KEYS; k++)
-            {
-                if (sBindings[BIND_R][k] >= BIND_MOUSE_BASE
-                    && videoCodeDown(sBindings[BIND_R][k], keys, mbuttons))
-                {
-                    now = 1;
-                    break;
-                }
-            }
-            if (now && !sMouseAimPrev) sMouseAimLatched = 1;
-            sMouseAimPrev = now;
-        }
-
-        { /* spec section 6: is this poll's START held by Return ALONE? Another
-           * key on the start bind still toggles the watch (a deliberate
-           * rebind); keys is the blanked table while the console is open. */
-            int viaret = 0;
-            int viaother = 0;
-            for (k = 0; k < BIND_MAX_KEYS; k++)
-            {
-                if (videoCodeDown(sBindings[BIND_START][k], keys, mbuttons))
-                {
-                    if (sBindings[BIND_START][k] == SDL_SCANCODE_RETURN) viaret = 1;
-                    else viaother = 1;
-                }
-            }
-            if (viaret && !viaother)
-            {
-                sReturnStartPolled = 1;
-            }
-        }
-
-        sMouseBindMask = 0;
-        /* The keyboard shares player 1's slot, and the game judges that slot by
-         * the pad's input mode. With pad1_inputmode=n64 the port block that
-         * cancels WASD's C-button half never runs, so in n64 mode the analog_*
-         * binds stay off the stick. */
-        {
-            extern s32 portInputPadIsN64(s32 slot);
-            slotN64 = portInputPadIsN64(0);
-        }
-        for (i = 0; i < BIND_COUNT; i++)
-        {
-            int down = 0;
-            int viamouse = 0;
-            for (k = 0; k < BIND_MAX_KEYS; k++)
-            {
-                if (videoCodeDown(sBindings[i][k], keys, mbuttons))
-                {
-                    down = 1;
-                    if (sBindings[i][k] >= BIND_MOUSE_BASE)
-                    {
-                        viamouse = 1;
-                    }
-                    break;
-                }
-            }
-            if (!down)
-            {
-                continue;
-            }
-            { /* watch (pause) menu up: a MOUSE-driven L / R (aim = right
-               * click) must not flip pages or the abort choice - the mouse
-               * layer owns those; the watch_prev/watch_next Port binds carry
-               * the trigger role (joy_port.c). Keyboard/pad L / R untouched. */
-                extern s32 g_portWatchMouseOpen;
-                if (viamouse && g_portWatchMouseOpen && (i == BIND_L || i == BIND_R))
-                {
-                    continue;
-                }
-            }
-            if (sBindInfo[i].mask != 0)
-            {
-                if (slotN64 && i >= BIND_C_UP && i <= BIND_C_RIGHT && videoKeyIsMoveKey(sBindings[i][k]))
-                {   /* G081: a raphnet (or pad1_inputmode=n64) as player 1 made W
-                     * also C-up, which tilts the view on 1.1 / 1.3; the key walks
-                     * instead (bondview2.c reads it through portVideoKbdDigitalMove) */
-                    continue;
-                }
-                buttons |= sBindInfo[i].mask;
-                if (viamouse)
-                {
-                    sMouseBindMask |= sBindInfo[i].mask;
-                }
-            }
-            else
-            {
-                switch (i)
-                {
-                case BIND_ANALOG_UP:    sticky += 85; break;
-                case BIND_ANALOG_DOWN:  sticky -= 85; break;
-                case BIND_ANALOG_LEFT:  stickx -= 85; break;
-                /* Left and right held together: left wins, as Rare's C-left /
-                 * C-right steps do on 1.2. LEFT is read first (bind order). */
-                case BIND_ANALOG_RIGHT: if (stickx >= 0) { stickx += 85; } break;
-                }
-            }
-        }
-        /* the same keys as DIGITAL steps for the port drive block
-         * (portVideoKbdDigitalMove): stickx / sticky only ever hold the
-         * analog_* keys' +-85, so their signs are the key state */
-        s_KbdDigX = (stickx > 0) - (stickx < 0);
-        s_KbdDigY = (sticky > 0) - (sticky < 0);
-        if (slotN64)
-        {   /* an N64 slot reads the stick by Rare's styles (turn / look on
-             * 1.2 / 1.4): the Move keys reach the game only as steps */
-            stickx = 0;
-            sticky = 0;
-        }
-        pad->stick_x = (s8) stickx;
-        pad->stick_y = (s8) sticky;
-        s_KbdStickDown = (stickx != 0 || sticky != 0);   /* portVideoKbdStickDown */
-
-        {   /* the LOOK keys are not N64 controls and must not touch the pad -
-             * bondviewProcessInput reads them through portVideoLookDigital */
-            s32 lx = 0;
-            s32 ly = 0;
-            s32 b;
-
-            for (b = BIND_LOOK_UP; b <= BIND_LOOK_RIGHT; b++)
-            {
-                for (k = 0; k < BIND_MAX_KEYS; k++)
-                {
-                    if (videoCodeDown(sBindings[b][k], keys, mbuttons))
-                    {
-                        if (b == BIND_LOOK_UP)         ly += 85;
-                        else if (b == BIND_LOOK_DOWN)  ly -= 85;
-                        else if (b == BIND_LOOK_LEFT)  lx -= 85;
-                        else                           lx += 85;
-                        break;
-                    }
-                }
-            }
-            s_LookDigitalX = lx;
-            s_LookDigitalY = ly;
-        }
-
-        { /* GE_DUMP_BOND: 1Hz input probe - names the dead link when keys
-           * fail on a platform (raw scancode states vs mapped buttons). */
-            static int dump = -1;
-            static u32 probepolls;
-            if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-            probepolls++;
-            if (dump && (probepolls % 60) == 0)
-            {
-                fprintf(stderr, "in: btn=%04x sx=%d sy=%d raw q=%d e=%d spc=%d ret=%d up=%d mouse=%d\n",
-                        buttons, stickx, sticky,
-                        keys[SDL_SCANCODE_Q], keys[SDL_SCANCODE_E], keys[SDL_SCANCODE_SPACE],
-                        keys[SDL_SCANCODE_RETURN], keys[SDL_SCANCODE_UP],
-                        (int)(SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK));
-                fflush(stderr);
-            }
-        }
-    }
-
-    {
-        /* GE_AUTOSTART=1 (bring-up): press START for 10 polls every 120
-         * (START confirms every screen through to mission start), so a headless
-         * run follows the human path to the Dam load.
-         * GE_AUTOSTART_AFTER=n / GE_AUTOSTART_UNTIL=n bound the spam to a
-         * poll window - AFTER lets the attract demo play first (reproduces
-         * the second stage load of a manual run), UNTIL stops the
-         * in-mission pause cycling so GE_AUTOFIRE=n (hold Z in bursts from
-         * poll n) can exercise the gunfire path. */
-        static int autostart = -1;
-        static long startafter, startuntil, fireafter, startperiod = 120; /* GE_AUTOSTART_PERIOD=n: press cadence (pause-spam tests) */
-        static u32 polls;
-        if (autostart < 0)
-        {
-            const char *e;
-            autostart = getenv("GE_AUTOSTART") != NULL;
-            e = getenv("GE_AUTOSTART_AFTER");
-            startafter = (e != NULL) ? atol(e) : 0;
-            e = getenv("GE_AUTOSTART_UNTIL");
-            startuntil = (e != NULL) ? atol(e) : 0x7FFFFFFF;
-            e = getenv("GE_AUTOFIRE");
-            fireafter = (e != NULL) ? atol(e) : 0;
-            e = getenv("GE_AUTOSTART_PERIOD");
-            if (e != NULL && atol(e) >= 12) { startperiod = atol(e); }
-        }
-        polls++;
-        if (autostart && polls >= (u32) startafter && polls <= (u32) startuntil)
-        {
-            if ((polls % (u32) startperiod) == (u32) startperiod - 1)
-            {
-                /* capture what this menu shows one frame before START lands */
-                extern int ge_shot_force;
-                ge_shot_force = 1;
-            }
-            if ((polls % (u32) startperiod) < 10)
-            {
-                buttons |= CONT_START;
-            }
-        }
-        if (fireafter > 0 && polls >= (u32) fireafter && (polls % 120) < 30)
-        {
-            buttons |= CONT_G; /* Z trigger: fire */
-        }
-        {
-            /* GE_AUTOLOOK=n: hold full stick-down (look up in GE's default
-             * control style) from poll n - reproduces sky-overhead views in
-             * automated runs. Negative n = stick-up instead. */
-            static long lookafter = -12345;
-            if (lookafter == -12345)
-            {
-                const char *e = getenv("GE_AUTOLOOK");
-                lookafter = (e != NULL) ? atol(e) : 0;
-            }
-            if (lookafter > 0 && polls >= (u32) lookafter)
-            {
-                pad->stick_y = -80;
-            }
-            else if (lookafter < 0 && polls >= (u32) (-lookafter))
-            {
-                pad->stick_y = 80;
-            }
-        }
-        {
-            /* GE_XHAIRAT=poll:value - set crosshair_color ONCE at that poll,
-             * live, no ini write (GE_CONCMD fires before the sprite is loaded). */
-            static long xpoll = -1;
-            static char xval[16];
-
-            if (xpoll == -1)
-            {
-                const char *e = getenv("GE_XHAIRAT");
-
-                xpoll = 0;
-                if (e != NULL && sscanf(e, "%ld:%15s", &xpoll, xval) != 2)
-                {
-                    xpoll = 0;
-                }
-            }
-            if (xpoll > 0 && polls == (u32) xpoll)
-            {
-                portConLogf("ge: xhairat: crosshair_color=%s at poll %ld\n", xval, xpoll);
-                videoSetDisplayOption("crosshair_color", xval);
-            }
-        }
-        {
-            /* GE_AUTOSTICK=x,y,after,until: hold stick (x,y) for polls
-             * [after, until] - drives menus/cursor synthetically at the
-             * exact point keyboard analog lands, for automated repros of
-             * stick-value handling (menu-reversal hunt). */
-            static long asx, asy, asafter = -1, asuntil;
-            if (asafter == -1)
-            {
-                const char *e = getenv("GE_AUTOSTICK");
-                asafter = 0;
-                if (e != NULL)
-                {
-                    if (sscanf(e, "%ld,%ld,%ld,%ld", &asx, &asy, &asafter, &asuntil) != 4)
-                    {
-                        asafter = 0;
-                    }
-                }
-            }
-            if (asafter > 0 && polls >= (u32) asafter && polls <= (u32) asuntil)
-            {
-                pad->stick_x = (s8) asx;
-                pad->stick_y = (s8) asy;
-            }
-        }
-        {
-            /* GE_AUTOBTN=mask,after,until[,pulse]: OR a button mask (strtol
-             * base 0, so 0x10 = R trigger) into the pad for polls
-             * [after, until] - the button-side companion to GE_AUTOSTICK
-             * (built for the F6.3 lean-snap repro). pulse=1 taps the mask
-             * (8 polls on / 8 off) for edge-triggered actions like B
-             * skipping intro cameras. GE_AUTOBTN2 = an independent second
-             * phase with the same syntax. */
-            static long abmask[2], abafter[2] = {-1, -1}, abuntil[2], abpulse[2];
-            int abi;
-            for (abi = 0; abi < 2; abi++)
-            {
-                if (abafter[abi] == -1)
-                {
-                    const char *e = getenv(abi ? "GE_AUTOBTN2" : "GE_AUTOBTN");
-                    abafter[abi] = 0;
-                    if (e != NULL)
-                    {
-                        char *end;
-                        abmask[abi] = strtol(e, &end, 0);
-                        if (sscanf(end, ",%ld,%ld,%ld", &abafter[abi], &abuntil[abi], &abpulse[abi]) < 2)
-                        {
-                            abafter[abi] = 0;
-                        }
-                    }
-                }
-                if (abafter[abi] > 0 && polls >= (u32) abafter[abi] && polls <= (u32) abuntil[abi]
-                    && (!abpulse[abi] || (polls % 16) < 8))
-                {
-                    buttons |= (u16) abmask[abi];
-                }
-            }
-        }
-    }
-    pad->button = buttons;
-}
 
 /* Settings save to midas.ini the moment they change, so a folder Windows will not
  * let the game write loses every change without a word. Say so once at start. */
 static void videoIniWritableCheck(void)
 {
-    extern FILE *portRootFopen(const char *name, const char *mode);
     FILE *f;
 
-    if (getenv("GE_WINDOW") != NULL || getenv("GE_NOINISAVE") != NULL)
+    if (!videoIniSaveAllowed())
     {
         return; /* harness runs never write the ini */
     }
@@ -4788,6 +3377,120 @@ static void videoIniWritableCheck(void)
                      "Move the game folder somewhere you can write to, such as C:\\Games\\ProjectMidas. "
                      "Avoid Program Files. If the folder is under Documents or Desktop, Windows "
                      "Controlled Folder Access may be blocking it.");
+}
+
+/* why the video driver is what it is, for the log line after gfx_init */
+static const char *s_VideoDriverWhy = "SDL's choice";
+
+#if !defined(GE_XBOX) && !defined(_WIN32) && !defined(__APPLE__)
+/* a split-screen player (2-4) has a keyboard or mouse of its own on record
+ * (input_pc.c's Data/Devices/kbm<N>.gedevice [kbm] names) */
+static int videoKbmSlotOnRecord(void)
+{
+    extern const char *portInputKbmSlotRecPath(s32 slot);
+    s32 slot;
+
+    for (slot = 1; slot < VIDEO_KBM_SLOTS; slot++)
+    {
+        const char *path = portInputKbmSlotRecPath(slot);
+        char line[512];
+        int inkbm = 0;
+        int owned = 0;
+        FILE *f = (path != NULL) ? fopen(path, "r") : NULL;
+
+        if (f == NULL)
+        {
+            continue;
+        }
+        while (!owned && fgets(line, sizeof(line), f) != NULL)
+        {
+            char *v;
+
+            if (line[0] == '[')
+            {
+                inkbm = (SDL_strncasecmp(line, "[kbm]", 5) == 0);
+                continue;
+            }
+            if (!inkbm || (v = SDL_strchr(line, '=')) == NULL)
+            {
+                continue;
+            }
+            v++;
+            if ((SDL_strncmp(line, "keyboard=", 9) == 0 || SDL_strncmp(line, "mouse=", 6) == 0)
+                && *v != '\0' && *v != '\n' && *v != '\r')
+            {
+                owned = 1;
+            }
+        }
+        fclose(f);
+        if (owned)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
+/**
+ * The video driver when [display] video_driver is empty: SDL's own order
+ * (Wayland first where the compositor supports it), unless the session needs
+ * X11's per-device mice or window placement - a split-screen player with a
+ * keyboard or mouse of its own, or Player Windows on. Wayland gives one pointer
+ * per seat and cannot place windows, so then x11 (XWayland) when it is there.
+ */
+static void videoChooseDriver(void)
+{
+    if (s_CfgVideoDriverSet)
+    {
+        s_VideoDriverWhy = "midas.ini video_driver";
+        return;
+    }
+#if !defined(GE_XBOX) && !defined(_WIN32) && !defined(__APPLE__)
+    const char *env = getenv("SDL_VIDEO_DRIVER");
+    const char *why = NULL;
+    const char *dpy = getenv("DISPLAY");
+    int n, i, hasx11 = 0;
+
+    if (env != NULL && env[0] != '\0')
+    {
+        s_VideoDriverWhy = "SDL_VIDEO_DRIVER";
+        return;
+    }
+    if (s_CfgMpPlayerWindows)
+    {
+        why = "Player Windows is on";
+    }
+    else if (videoKbmSlotOnRecord())
+    {
+        why = "a split-screen player has a keyboard or mouse of its own";
+    }
+    if (why == NULL)
+    {
+        s_VideoDriverWhy = "SDL's choice: no split-screen keyboard/mouse, Player Windows off";
+        return;
+    }
+    n = SDL_GetNumVideoDrivers();
+    for (i = 0; i < n; i++)
+    {
+        if (SDL_strcmp(SDL_GetVideoDriver(i), "x11") == 0)
+        {
+            hasx11 = 1;
+        }
+    }
+    if (!hasx11 || dpy == NULL || dpy[0] == '\0')
+    {
+        portConLogf("ge: video: %s, but X11 is not available (%s) - SDL's choice; on Wayland every mouse is one pointer and windows cannot be placed\n",
+                    why, hasx11 ? "no DISPLAY" : "not in this SDL");
+        s_VideoDriverWhy = "SDL's choice: x11 wanted but unavailable";
+        return;
+    }
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
+    s_VideoDriverWhy = (why[0] == 'P') ? "x11 preferred: Player Windows is on"
+                                       : "x11 preferred: a split-screen player owns a keyboard or mouse";
+    portConLogf("ge: video: preferring x11 because %s (Wayland: one pointer per seat, no window placement); [display] video_driver= overrides\n",
+                why);
+#endif
 }
 
 s32 videoInit(void)
@@ -4815,9 +3518,42 @@ s32 videoInit(void)
             }
         }
     }
+    if (getenv("GE_NOVIDEO") != NULL)
+    {   /* a Fair Host server (net/netfair.c): SDL and a GL context stay up so
+         * every window / input query has its answer, but the window is never
+         * shown (gfx_sdl3.cpp) and no frame is drawn (pcsched.c) */
+        s_CfgFullscreen = VIDEO_FS_WINDOWED;
+        s_CfgWindowW = 320;
+        s_CfgWindowH = 240;
+        s_CfgMsaa = 1;
+        s_CfgHdr = 0;
+        s_CfgRenderThread = 0;
+        portConLogf("ge: video: GE_NOVIDEO - a hidden window, nothing drawn\n");
+    }
 
     set.wapi = &gfx_sdl;
     set.rapi = &gfx_opengl_api;
+#ifndef GE_XBOX
+    {   /* [display] renderer, GE_RENDERER=gl|gpu overriding it. gfx_sdl_init
+         * decides: a GPU that cannot start leaves the GL backend in charge
+         * (gfx_sdlgpu.cpp gpu_init takes over the table then). */
+        extern void gfx_sdl_renderer_request(int gpu, int hdr, int paper_white);
+        const char *e = getenv("GE_RENDERER");
+        int gpu = s_CfgRenderer;
+
+        if (e != NULL && e[0] != '\0')
+        {
+            gpu = (SDL_strcasecmp(e, "gpu") == 0 || SDL_strcasecmp(e, "vulkan") == 0 || SDL_strcasecmp(e, "metal") == 0);
+        }
+#ifdef GE_GPU
+        if (gpu)
+        {
+            set.rapi = &gfx_sdlgpu_api;
+        }
+#endif
+        gfx_sdl_renderer_request(gpu, s_CfgHdr, s_CfgHdrPaperWhite);
+    }
+#endif
     {   /* "Project Midas - <branch> - Build <count>-<date>" (sysstubs.c) */
         extern const char *portPlatformName(void);
         extern const char *portBuildString(void);
@@ -4844,6 +3580,11 @@ s32 videoInit(void)
     set.window_settings.fullscreen = s_CfgFullscreen != VIDEO_FS_WINDOWED;
     set.window_settings.fullscreen_is_exclusive = s_CfgFullscreen == VIDEO_FS_EXCLUSIVE;
     set.window_settings.maximized = false;
+    {   /* a full-density drawable on macOS and scaled Wayland outputs (Windows and X11
+         * are 1:1 anyway); GE_HIDPI=0 keeps the compositor-scaled window */
+        const char *e = getenv("GE_HIDPI");
+        set.window_settings.allow_hidpi = (e == NULL || e[0] != '0');
+    }
     set.window_settings.x = 100;
     set.window_settings.y = 100;
     set.window_settings.display = s_CfgWindowDisplay;
@@ -4924,11 +3665,38 @@ s32 videoInit(void)
      * happens between the banner and the first `ge: input:` line (window + GL
      * context, controller backends). */
     portConLogf("ge: video: creating window + GL context\n");
+    videoChooseDriver();
     gfx_init(&set);
     portConLogf("ge: video: window + GL context up\n");
+#ifndef GE_XBOX
+    {
+        extern struct SDL_GPUDevice *gfx_sdl_gpu_device(void);
+
+        if (gfx_sdl_gpu_device() != NULL)
+        {
+#ifdef GE_GPU
+            portConLogf("ge: video: renderer: gpu (%s)\n", gfx_sdlgpu_driver_name());
+#endif
+            /* gfx_pc's periodic glGetError poll has no GL to ask. putenv, as
+             * gfx_pc reads it with the C library's getenv (on Windows SDL's
+             * setenv only reaches the Win32 block). */
+            static char glpoll_off[] = "GE_GLPOLL=0";
+
+            putenv(glpoll_off);
+        }
+        else
+        {
+            portConLogf("ge: video: renderer: gl\n");
+        }
+    }
+#endif
+#ifndef GE_XBOX
+    portConLogf("ge: video: video driver: %s (%s)\n", SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?",
+                s_VideoDriverWhy);
+#endif
     gfx_sdl.set_fullscreen_changed_callback(videoOnFullscreenChanged); /* Port Options: keep the ini value honest after Alt+Enter */
 
-    if (!s_CfgWindowSaveArmed && getenv("GE_WINDOW") == NULL && getenv("GE_NOINISAVE") == NULL)
+    if (!s_CfgWindowSaveArmed && videoIniSaveAllowed())
     {
         s_CfgWindowSaveArmed = 1;
         atexit(videoSaveWindowIni);
@@ -4938,16 +3706,18 @@ s32 videoInit(void)
      * than 60 the gfx pacer is turned off, because portPumpEvents already
      * paces the loop and two pacers on separate clocks lose frames. */
     gfx_set_target_fps((portTickHz() != 60 || s_CfgMaxFps < 0) ? 0 : s_CfgMaxFps); /* -1 = hw pacing paces itself */
-    gfx_set_vsync(s_CfgVsync);
+    gfx_set_vsync(videoSwapInterval());
 
     /* The effective timing/display settings in one line, since the ini may
      * differ after coupling and GE_* overrides; swap = the interval the driver
      * really granted. */
     {
         extern void sysLogSystemInfo(void);
+        int swap = 0;
         sysLogSystemInfo();
+        swap = gfx_sdl.get_swap_interval(); /* GL's or the GPU swapchain's */
         portConLogf("ge: video: config: maxfps=%d vsync=%d (swap interval %d) tickhz=%d limiter=%d fullscreen=%d msaa=%d low_res=%d filtering=%s render_thread=%d\n",
-                s_CfgMaxFps, s_CfgVsync, SDL_GL_GetSwapInterval(), (int) portTickHz(),
+                s_CfgMaxFps, s_CfgVsync, swap, (int) portTickHz(),
                 (portTickHz() != 60 || s_CfgMaxFps < 0) ? 0 : s_CfgMaxFps,
                 s_CfgFullscreen, s_CfgMsaa, s_CfgLowRes, s_CfgFiltering, s_CfgRenderThread);
     }
@@ -4962,7 +3732,7 @@ s32 videoInit(void)
         portInputInit(); /* SDL controllers + mouse (input_pc.c) */
     }
 
-    SDL_StopTextInput();
+    portTextSdlStop();
 
     portRenderThreadStart(); /* item 15: must be the LAST init step - it moves GL off this thread */
 
@@ -5012,6 +3782,7 @@ void videoSubmitCommands(Gfx *cmds)
         {
             gfx_ge_aspect_pin = 0u;   /* MP wide frame: fully anamorphic */
         }
+        videoPlayerWindowsFrame();   /* player windows + this frame's view rects */
         s_FrameNum++;
 
         { /* bring-up probe (GE_DUMP_BOND): which presentation regime */
@@ -5038,315 +3809,6 @@ void videoEndFrame(void)
     }
 }
 
-/* ==== Render-submit pipelining (optimisation-inventory item 15) ====
- *
- * A dedicated thread owns the GL context and runs the whole GL frame
- * (start_frame / gfx_run / end_frame / swap) while the sim thread hands it the
- * finished display list and simulates the next tick. fps still equals tps; no
- * frame is invented.
- *
- * Why it is safe:
- *  - the master DL / dyn heap is double-buffered (dynSwapBuffers) and boss.c
- *  admits a new frame only at pendingGfx < 2;
- *  - stage teardown waits for pendingGfx == 0, so loads never change segments
- *  under an in-flight frame;
- *  - game state read by videoStartFrame/videoSubmitCommands (viGetX/viGetY,
- *  aspect-pin inputs) is snapshotted at submit time;
- *  - sim-thread GL entry points (texture-cache invalidation, vsync) are
- *  deferred to the render thread (gfx_pc.cpp gfx_async_*);
- *  - SDL window events keep pumping on the main thread, which owns the window.
- *
- * The render thread never touches OS message queues (the shim is single-thread
- * cooperative): it bumps a counter and portPumpEvents posts the DONE messages
- * on the sim thread (pcsched.c), preserving pendingGfx accounting.
- *
- * Known edges: fullscreen toggles happen on the main thread while the render
- * thread may be mid-frame (a transient artifact at worst), and the multi-GPU
- * glGetString probe in handle_events reads "?" in this mode. */
-
-struct PortRtTask
-{
-    Gfx *cmds;
-    s16 viX, viY;   /* viGetX/viGetY at submit - native viewport for this frame */
-    u32 pin;        /* gfx_ge_aspect_pin for this frame */
-    u32 lowRes;     /* gfx_low_res for this frame (Low Res gate, mission frames
-                     * only); snapshotted at submit like the pin, since the
-                     * render thread otherwise never sees the sync-path gate. */
-};
-
-static SDL_Thread *s_RtThread;
-static SDL_mutex *s_RtMtx;
-static SDL_cond *s_RtCondTask;   /* task placed in the slot (or quit) */
-static SDL_cond *s_RtCondSlot;   /* slot emptied - submitter may refill */
-static SDL_cond *s_RtCondDone;   /* a frame finished (swap returned) - wakes the pump's vsync lock */
-static struct PortRtTask s_RtTask;
-static s32 s_RtTaskPending;
-static s32 s_RtCompleted;        /* finished frames not yet drained by the pump */
-static s32 s_RtQuit;
-static s32 s_RtActive;
-static s32 s_RtSeenTickHz = -2; /* s_CfgTickHz / s_CfgRenderThread the last */
-static s32 s_RtSeenMode = -2;   /* decision saw (portRenderThreadFollowTick) */
-static s32 s_RtAtexitArmed;     /* atexit(portRenderThreadStop) once per process */
-
-s32 portRenderAsyncActive(void)
-{
-    return s_RtActive;
-}
-
-static int portRenderThreadProc(void *arg)
-{
-    extern void gfx_sdl_gl_make_current(void);
-    extern void gfx_sdl_gl_release_current(void);
-    extern void gfx_async_apply_pending(void);
-    extern uint32_t gfx_ge_aspect_pin;
-
-    (void) arg;
-    gfx_sdl_gl_make_current();
-
-    for (;;)
-    {
-        struct PortRtTask t;
-
-        SDL_LockMutex(s_RtMtx);
-        while (!s_RtTaskPending && !s_RtQuit)
-        {
-            SDL_CondWait(s_RtCondTask, s_RtMtx);
-        }
-        if (!s_RtTaskPending)
-        {
-            SDL_UnlockMutex(s_RtMtx);
-            break; /* quit, nothing queued */
-        }
-        t = s_RtTask;
-        s_RtTaskPending = 0;
-        SDL_CondSignal(s_RtCondSlot);
-        SDL_UnlockMutex(s_RtMtx);
-
-        /* the render-side halves of videoStartFrame/videoSubmitCommands,
-         * fed from the task snapshot instead of live game state */
-        if (t.viX > 0 && t.viY > 0)
-        {
-            gfx_current_native_viewport.width = t.viX;
-            gfx_current_native_viewport.height = t.viY;
-            gfx_current_native_aspect = (f32) t.viX / (f32) t.viY;
-        }
-        gfx_ge_aspect_pin = t.pin;
-        gfx_low_res = t.lowRes; /* render-thread half of the Low Res gate */
-        gfx_async_apply_pending(); /* deferred cache invalidations + vsync */
-        gfx_start_frame();
-        gfx_run(t.cmds);
-        gfx_end_frame();
-
-        SDL_LockMutex(s_RtMtx);
-        s_RtCompleted++;
-        if (s_RtCondDone != NULL)
-        {
-            SDL_CondSignal(s_RtCondDone);
-        }
-        SDL_UnlockMutex(s_RtMtx);
-    }
-    /* let go of GL: a live stop binds it on the sim thread next, and GLX/EGL
-     * refuse a context still current on another thread - even a dead one */
-    gfx_sdl_gl_release_current();
-    return 0;
-}
-
-/* sim thread (schedSubmitTask): snapshot the frame's game-state inputs and
- * queue it. Blocks only if the slot is still full, i.e. the render thread
- * has not yet PICKED UP the previous frame - with pendingGfx < 2 that wait
- * is the pipeline's natural backpressure and stays sub-frame. */
-void videoSubmitAsync(Gfx *cmds)
-{
-    extern s16 viGetX(void);
-    extern s16 viGetY(void);
-    struct PortRtTask t;
-
-    t.cmds = cmds;
-    t.viX = viGetX();
-    t.viY = viGetY();
-    t.pin = (portWideFactor() > 1.001f) ? (videoSceneWideFresh() ? 1u : 2u) : 0u;
-    if (t.pin == 1u && videoSceneMpFresh())
-    {
-        t.pin = 0u; /* MP wide frame: fully anamorphic (mirror videoSubmitCommands) */
-    }
-    t.lowRes = videoRenderLines(t.viY); /* mirror videoStartFrame */
-    s_FrameNum++;
-
-    SDL_LockMutex(s_RtMtx);
-    while (s_RtTaskPending)
-    {
-        SDL_CondWait(s_RtCondSlot, s_RtMtx);
-    }
-    s_RtTask = t;
-    s_RtTaskPending = 1;
-    SDL_CondSignal(s_RtCondTask);
-    SDL_UnlockMutex(s_RtMtx);
-}
-
-/* sim thread (portPumpEvents): how many frames finished since last asked -
- * the pump posts one DONE message per count. */
-s32 portRenderDrainCompletions(void)
-{
-    s32 n;
-
-    if (s_RtMtx == NULL) /* never started; after a live stop the pump must still
-                          * post the DONEs of the (up to 2) frames it finished */
-    {
-        return 0;
-    }
-    SDL_LockMutex(s_RtMtx);
-    n = s_RtCompleted;
-    s_RtCompleted = 0;
-    SDL_UnlockMutex(s_RtMtx);
-    return n;
-}
-
-/* vsync lock: the wait below can sleep (its condvar exists) - without it the
- * pump would spin instead of sleeping, so no lock */
-s32 portRenderCanWaitCompletion(void)
-{
-    return s_RtMtx != NULL && s_RtCondDone != NULL;
-}
-
-/* sim thread (portPumpEvents, vsync lock): 1 as soon as a finished frame is
- * waiting to be drained - already, or within `ms` - else 0 on timeout. The
- * frame finishing is the swap returning, i.e. the display's own clock. */
-s32 portRenderWaitCompletion(u32 ms)
-{
-    s32 done;
-
-    if (s_RtMtx == NULL || s_RtCondDone == NULL)
-    {
-        return 0;
-    }
-    SDL_LockMutex(s_RtMtx);
-    if (s_RtCompleted == 0 && ms != 0)
-    {
-        SDL_CondWaitTimeout(s_RtCondDone, s_RtMtx, ms);
-    }
-    done = (s_RtCompleted != 0);
-    SDL_UnlockMutex(s_RtMtx);
-    return done;
-}
-
-/* atexit: registered after videoSaveWindowIni so it runs before it, joining the
- * render thread before teardown. Never join ourselves: a render-side
- * sysFatalError is ge-render's own exit(1), and on Windows that wait never
- * returns and hangs the watchdog's _exit(3) and the close box. */
-static void portRenderThreadStop(void)
-{
-    if (s_RtThread == NULL)
-    {
-        return;
-    }
-#ifndef GE_XBOX /* no render thread on the console, and its SDL shim has no thread ids */
-    if (SDL_ThreadID() == SDL_GetThreadID(s_RtThread))
-    {
-        return; /* exit() from the render thread itself: let the teardown run on */
-    }
-#endif
-    SDL_LockMutex(s_RtMtx);
-    s_RtQuit = 1;
-    SDL_CondSignal(s_RtCondTask);
-    SDL_UnlockMutex(s_RtMtx);
-    SDL_WaitThread(s_RtThread, NULL);
-    s_RtThread = NULL;
-    s_RtActive = 0;
-}
-
-/* the [display] render_thread rule, one copy: -1 auto = ON when tickhz != 60 */
-static s32 portRenderThreadWanted(void)
-{
-    const char *e = getenv("GE_RENDERTHREAD");
-    s32 mode = (e != NULL) ? atoi(e) : s_CfgRenderThread;
-
-    return (mode == 1) || (mode != 0 && portTickHz() != 60);
-}
-
-/* called from the tail of videoInit, after every init-time GL call - and
- * from portRenderThreadFollowTick between frames, on a live tick change */
-static void portRenderThreadStart(void)
-{
-    extern void gfx_sdl_gl_release_current(void);
-    extern void gfx_sdl_gl_make_current(void);
-    extern void gfx_set_async_mode(int on);
-    const char *e = getenv("GE_RENDERTHREAD");
-
-    s_RtSeenTickHz = s_CfgTickHz;   /* the inputs this decision saw */
-    s_RtSeenMode = s_CfgRenderThread;
-    s_RtActive = portRenderThreadWanted();
-    if (!s_RtActive)
-    {
-        portConLogf("ge: video: render thread OFF (%s; tickhz=%d)\n",
-                (e != NULL) ? "GE_RENDERTHREAD" : (s_CfgRenderThread >= 0) ? "midas.ini render_thread" : "auto",
-                (int) portTickHz());
-        return;
-    }
-
-    /* once per process: a live restart reuses them, and the drain reads s_RtMtx */
-    if (s_RtMtx == NULL)      { s_RtMtx = SDL_CreateMutex(); }
-    if (s_RtCondTask == NULL) { s_RtCondTask = SDL_CreateCond(); }
-    if (s_RtCondSlot == NULL) { s_RtCondSlot = SDL_CreateCond(); }
-    if (s_RtCondDone == NULL) { s_RtCondDone = SDL_CreateCond(); } /* optional: NULL = no vsync lock */
-    if (s_RtMtx == NULL || s_RtCondTask == NULL || s_RtCondSlot == NULL)
-    {
-        portConLogf("ge: video: render thread primitives failed - staying synchronous\n");
-        s_RtActive = 0;
-        return;
-    }
-
-    s_RtQuit = 0; /* a live restart after portRenderThreadStop */
-    gfx_set_async_mode(1);
-    gfx_sdl_gl_release_current();
-    s_RtThread = SDL_CreateThread(portRenderThreadProc, "ge-render", NULL);
-    if (s_RtThread == NULL)
-    {
-        portConLogf("ge: video: render thread failed (%s) - staying synchronous\n", SDL_GetError());
-        gfx_set_async_mode(0);
-        gfx_sdl_gl_make_current();
-        s_RtActive = 0;
-        return;
-    }
-    if (!s_RtAtexitArmed) { s_RtAtexitArmed = 1; atexit(portRenderThreadStop); }
-    portConLogf("ge: video: render thread ON (%s; tickhz=%d)\n",
-            (e != NULL) ? "GE_RENDERTHREAD" : (s_CfgRenderThread >= 0) ? "midas.ini render_thread" : "auto",
-            (int) portTickHz());
-}
-
-/** pcsched.c schedSubmitTask, once per frame before choosing sync or async:
-  * re-apply the render_thread rule when the tick or key moved.
- * Only here, never from the option setter, because the console runs from the
- * SDL event watch, which in synchronous mode fires inside gfx_start_frame. */
-void portRenderThreadFollowTick(void)
-{
-    extern void gfx_sdl_gl_make_current(void);
-    extern void gfx_set_async_mode(int on);
-    extern void gfx_async_apply_pending(void);
-    s32 want;
-
-    if (!s_VideoInitDone || (s_CfgTickHz == s_RtSeenTickHz && s_CfgRenderThread == s_RtSeenMode))
-    {
-        return;
-    }
-    s_RtSeenTickHz = s_CfgTickHz;
-    s_RtSeenMode = s_CfgRenderThread;
-    want = portRenderThreadWanted();
-    if (want == s_RtActive)
-    {
-        return; /* 120 -> 240, 60 -> hw, forced modes: same answer */
-    }
-    if (want)
-    {
-        portRenderThreadStart(); /* the boot handoff, between frames; logs ON */
-        return;
-    }
-    portRenderThreadStop();    /* joins: queued frames finish, the thread releases GL */
-    gfx_sdl_gl_make_current();
-    gfx_set_async_mode(0);
-    gfx_async_apply_pending(); /* texture/room-cache voids + vsync latched since its last frame */
-    portConLogf("ge: video: render thread OFF (%s; tickhz=%d)\n",
-            (s_CfgRenderThread >= 0) ? "midas.ini render_thread" : "auto", (int) portTickHz());
-}
 
 /**
  * midas.ini [display] adzy (env GE_ADZY overrides, as the other knobs do).
@@ -5406,23 +3868,37 @@ s32 portUnlockAll(void)
  * Multiplayer Player Options row and the Gameplay Options aim rule all feed
  * bondview2.c's auto-aim getters, which ask this first. The mouse only ever
  * drives player 1, and only while mouse look is on and no controller has
- * taken player 1 (input_pc.c portInputP1Device / portInputP1KbmMuted).
+ * taken player 1 (input_pc.c portInputP1Device / portInputP1KbmMuted). A pad
+ * whose gyro applies (padN_gyro, input_pc.c portInputSlotHasDirectAim) is the
+ * same precise device, so its player gets the rule too, in any slot.
  */
 s32 portMouseBlocksAutoAim(s32 player)
 {
     extern s32 portInputP1Device(void);     /* input_pc.c: 0 = keyboard and mouse own player 1 */
     extern s32 portInputP1KbmMuted(void);
     extern s32 portInputOptionGet(const char *key, s32 *out);
+    extern s32 portInputSlotHasDirectAim(s32 slot);   /* input_pc.c: a gyro aims this slot now */
     extern s32 get_is_ramrom_flag(void);    /* demo playback */
     s32 mouse = 1;
 
     /* a demo replays a recorded N64 pad, so it keeps the Auto-Aim it was
      * recorded with, whatever the live player 1 device is */
-    if (s_CfgMouseAutoAim || player != 0 || get_is_ramrom_flag() != 0)
+    s32 allow = s_CfgMouseAutoAim;
+    if (allow || get_is_ramrom_flag() != 0)
     {
         return 0;
     }
+    if (portInputSlotHasDirectAim(player))
+    {
+        return 1;   /* GYRO AIMING: as precise as the mouse, any player */
+    }
     portInputOptionGet("mouse", &mouse);
+    if (player != 0)
+    {   /* MULTIPLE MICE: a split-screen player with a mouse of its own */
+        extern s32 portInputSlotHasMouse(s32 slot);
+
+        return mouse && portInputSlotHasMouse(player);
+    }
     return mouse && portInputP1Device() == 0 && !portInputP1KbmMuted();
 }
 
@@ -5476,16 +3952,22 @@ s32 portClassicPillars(void)
     return s_CfgN64Aa && portClassicPart(CLASSIC_PART_PILLARS);
 }
 
+/* proto 109: ENFORCE PLAYER OPTIONS - `own`, or the online match's value for everyone (net.c) */
+#define VIDEO_PRULE(rule, own) (own)
+enum { VPR_AUTOAIM, VPR_LOOKAHEAD, VPR_SIGHT, VPR_AIMLOCK, VPR_ALWAYSXHAIR, VPR_HEADROLL, VPR_SHOWNAMES,
+       VPR_KILLFEED, VPR_KILLFEEDWEP };   /* = net.h NET_PRULE_* (video.c does not include net.h) */
+
 /** midas.ini [display] always_crosshair (GE_ALWAYSCROSSHAIR=0/1 forces) - the
  * PD "Show Target" plus in gunfire.c gunDrawSight. Read live per frame. */
 s32 portAlwaysCrosshair(void)
 {
     extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
     static s32 env = -1;
     s32 e = videoEnvKnob("GE_ALWAYSCROSSHAIR", &env);
 
     /* 2+ players read multiplayer's own key */
-    return (e == 2) ? (((getPlayerCount() >= 2) ? s_CfgMpAlwaysCrosshair : s_CfgAlwaysCrosshair) != 0) : e;
+    return (e == 2) ? ((portMultiRegime()) ? VIDEO_PRULE(VPR_ALWAYSXHAIR, s_CfgMpAlwaysCrosshair != 0) : (s_CfgAlwaysCrosshair != 0)) : e;
 }
 
 /** midas.ini [display] shadow_alpha (GE_SHADOWALPHA=N forces) - percent of the
@@ -5513,6 +3995,18 @@ s32 portMissionTimer(void)
     return (e == 2) ? (s_CfgMissionTimer != 0) : e;
 }
 
+/** midas.ini [display] mp_death_music (GE_MPDEATHMUSIC=0/1 forces): 1 = a
+ * player's death in a multiplayer game (local split-screen, online, Co-Op)
+ * plays the death jingle as Rare's; 0 = the match music plays on. This
+ * machine's setting, for all its views. The solo death music is not this. */
+s32 portMpDeathMusic(void)
+{
+    static s32 env = -1;
+    s32 e = videoEnvKnob("GE_MPDEATHMUSIC", &env);
+
+    return (e == 2) ? (s_CfgMpDeathMusic != 0) : e;
+}
+
 /** midas.ini [display] stereo_pan (GE_STEREOPAN=0/1 forces) - positional sfx
  * panning, propobj.c portSndApplyPan. Read live per sound post, so the
  * Extended Options toggle applies to the next sound either way. Solo is
@@ -5522,7 +4016,15 @@ s32 portStereoPan(void)
     static s32 env = -1;
     s32 e = videoEnvKnob("GE_STEREOPAN", &env);
 
-    return (e == 2) ? (s_CfgStereoPan != 0) : e;
+    if (e != 2)
+    {
+        return e;
+    }
+    if (s_CfgN64Aa && portClassicPart(CLASSIC_PART_MONO))
+    {   /* Classic Mode's Mono Effects part: effects centred, music untouched */
+        return 0;
+    }
+    return s_CfgStereoPan != 0;
 }
 
 /**
@@ -5576,10 +4078,12 @@ s32 portPlayerCrosshairOwn(s32 player)
 s32 portPlayerCrosshairColor(s32 player)
 {
     extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
     const s32 own = portPlayerCrosshairOwn(player);
 
-    return (getPlayerCount() >= 2 && own >= -1) ? own : s_CfgCrosshairColor;
+    return (portMultiRegime() && own >= -1) ? own : s_CfgCrosshairColor;
 }
+
 
 /** Set a player's own crosshair (-2 = follow the global) - live and in midas.ini. */
 void portPlayerCrosshairSet(s32 player, s32 rgb)
@@ -5758,20 +4262,62 @@ s32 portMpAimLock(void)
     static s32 env = -1;
     s32 e = videoEnvKnob("GE_AIMLOCK", &env);
 
-    return (e == 2) ? (s_CfgMpAimLock != 0) : e;
+    return (e == 2) ? VIDEO_PRULE(VPR_AIMLOCK, s_CfgMpAimLock != 0) : e;
 }
 
-/** midas.ini [display] mp_show_names - gunfire.c draws the viewport's player name. */
+/** midas.ini [display] mp_show_names - gunfire.c draws the viewport's player
+ * name (GE_MPSHOWNAMES=0|1 overrides, for headless shots). */
 s32 portMpShowNames(void)
 {
-    return s_CfgMpShowNames != 0;
+    static s32 env = -1;
+    s32 e = videoEnvKnob("GE_MPSHOWNAMES", &env);
+
+    return (e == 2) ? VIDEO_PRULE(VPR_SHOWNAMES, s_CfgMpShowNames != 0) : e;
+}
+
+/** midas.ini [display] mp_radar_height - radar.c draws a player a floor above /
+ * below as a triangle (GE_RADARHEIGHT=0|1 overrides offline). Online the host's,
+ * Co-Op included (netfront.c kNetRuleKeys bit 12). */
+s32 portMpRadarHeight(void)
+{
+    static s32 env = -1;
+    s32 e = videoEnvKnob("GE_RADARHEIGHT", &env);
+    const s32 own = (e == 2) ? (s_CfgMpRadarHeight != 0) : e;
+
+    return own;
+}
+
+/** midas.ini [display] mp_overhead_names - overhead_names.c draws the other
+ * players' names above them (GE_OVERHEADNAMES=0|1 overrides, for headless shots). */
+s32 portMpOverheadNames(void)
+{
+    static s32 env = -1;
+    s32 e = videoEnvKnob("GE_OVERHEADNAMES", &env);
+    /* 0 off, 1 on, 2 = "1st": only the leader's name, 3 = "Team": team mates only (overhead_names.c) */
+    const s32 own = (e == 2) ? ((s_CfgMpOverheadNames < 0 || s_CfgMpOverheadNames > 3) ? 1 : s_CfgMpOverheadNames) : e;
+
+    return own;
+}
+
+
+
+/** midas.ini [display] mp_3p_wide_top - with three players in a split,
+ * player 1 across the top and players 2 and 3 side by side below
+ * (GE_MP3PWIDE=0|1 overrides, for headless shots). */
+s32 portMp3pWideTop(void)
+{
+    static s32 env = -1;
+    s32 e = videoEnvKnob("GE_MP3PWIDE", &env);
+
+    return (e == 2) ? (s_CfgMp3pWideTop != 0) : e;
 }
 
 /** midas.ini [display] mp_sight_on_screen / mp_auto_aim as Rare's MP "Aim" row
  * index (front.c mp_sight_adjust_table: +1 = sight, +2 = auto-aim). */
 s32 portMpSightAdjust(void)
 {
-    return (s_CfgMpSight ? 1 : 0) + (s_CfgMpAutoAim ? 2 : 0);
+    s32 autoaim = s_CfgMpAutoAim;
+    return (VIDEO_PRULE(VPR_SIGHT, s_CfgMpSight != 0) ? 1 : 0) + (autoaim ? 2 : 0);
 }
 
 /** midas.ini [display] no_head_roll (GE_NOHEADROLL=0/1 forces) - bondview2.c
@@ -5779,16 +4325,168 @@ s32 portMpSightAdjust(void)
 s32 portNoHeadRoll(void)
 {
     extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
     static s32 env = -1;
     s32 e = videoEnvKnob("GE_NOHEADROLL", &env);
 
     /* 2+ players read multiplayer's own Head Roll row (default On = vanilla);
      * no_head_roll stays solo's. */
-    if (e == 2 && getPlayerCount() >= 2)
+    if (e == 2 && portMultiRegime())
     {
-        return s_CfgMpHeadRoll == 0;
+        return !VIDEO_PRULE(VPR_HEADROLL, s_CfgMpHeadRoll != 0);
     }
     return (e == 2) ? (s_CfgNoHeadRoll != 0) : e;
+}
+
+/** chrai.c AI_EndLevel: the mission ended on its own (not the outro skip), so
+ * the title-stage load holds the dark screen for [display] outro_hold ms (the
+ * Outro Hold Tweak). Never in a demo. */
+void portOutroHoldArm(void)
+{
+    s_OutroHoldArmed = (s_CfgOutroHold > 0 && !videoDemoActive());
+}
+
+/** boss.c, after a stage load: the armed outro hold in ms, once; 0 = none. */
+f32 portOutroHoldTakeMs(void)
+{
+    const int armed = s_OutroHoldArmed;
+
+    s_OutroHoldArmed = 0;
+    return armed ? (f32) s_CfgOutroHold : 0.0f;
+}
+
+/** gfx_sdl3.cpp swap: 1 = the CPU waits for the GPU each frame ([display]
+ * gpu_sync, the Renderer page). Read every frame, so it applies at once. */
+int portGpuSync(void)
+{
+    return s_CfgGpuSync;
+}
+
+/** port_save.c best times: 1 = show the hundredths where they are kept
+ * (always: Murk 2026-11-01). */
+s32 portBestTimeHundredths(void)
+{
+    return 1;   /* always on (Murk 2026-11-01): no option */
+}
+
+/** front.c cheat menu: 1 = a LOCKED view lists the cheats still to earn, with
+ * their unlock condition ([display] cheat_hints, Tweaks). */
+s32 portCheatHints(void)
+{
+    return s_CfgCheatHints;
+}
+
+/** front.c character select: 1 = a character picture comes from Characters/HD, the photo
+ * unfiltered; 0 = the default set, baked to the ROM portraits' look ([display] mp_char_hires,
+ * Tweaks; port_textures.c portTexCharPicture). GE_CHARHIRES=0/1 forces (harness). */
+/** front.c legal screen: 1 = on to the folders (MENU_FILE_SELECT), not the Nintendo / Rare /
+ * gun barrel / GoldenEye logo run ([display] skip_intro, Tweaks; Murk 2026-12-18) */
+s32 portSkipIntro(void)
+{
+    return s_CfgSkipIntro != 0;
+}
+
+s32 portMpCharHiRes(void)
+{   /* GE_CHARHIRES=0/1 forces (harness captures) */
+    static s32 env = -1;
+    s32 e = videoEnvKnob("GE_CHARHIRES", &env);
+
+    return (e == 2) ? (s_CfgMpCharHiRes != 0) : e;
+}
+
+/** front.c difficulty screen: 1 = the License to Kill and Dark LTK rows show
+ * when 007 does ([display] difficulty_presets, Tweaks; default off, Murk
+ * 2026-11-06). GE_DIFFPRESETS=0/1 forces (harness). */
+s32 portDifficultyPresetsOn(void)
+{
+    static s32 env = -1;
+    s32 e = videoEnvKnob("GE_DIFFPRESETS", &env);
+
+    return (e == 2) ? (s_CfgDiffPresets != 0) : e;
+}
+
+/** True while a demo plays or records: those must see the vanilla world. */
+static s32 videoDemoActive(void)
+{
+    extern s32 get_is_ramrom_flag(void);
+    extern s32 get_recording_ramrom_flag(void);
+
+    return get_is_ramrom_flag() != 0 || get_recording_ramrom_flag() != 0;
+}
+
+/** chraction.c guard fire: 1 = a guard's hit also needs a clear line through
+ * the room geometry (the Shoot-Through Fix, Fixes). Never in a demo. */
+s32 portFixGuardShootThrough(void)
+{   /* part of the Shoot-Through Fix (Murk 2026-11-01): one switch for both sides */
+    return portFixShootThrough() && !videoDemoActive();
+}
+
+/** prop.c Train setup: 1 = the bomb script's PAL / JP "dying or dead" tests
+ * ([display] fix_xenia_time, the Fixes page). Never in a demo. */
+s32 portFixXeniaTime(void)
+{
+    return s_CfgFixXeniaTime && !videoDemoActive();
+}
+
+/** prop.c Cradle setup: 1 = Trevelyan's AI list 0x0410 waits a tick after
+ * his teleport ([display] fix_cradle_trevelyan, the Fixes page; Wreck's
+ * patch). Never in a demo. */
+s32 portFixCradleTrev(void)
+{
+    return s_CfgFixCradleTrev && !videoDemoActive();
+}
+
+/** port_mpcheats.c portFixBodyHeight, Co-Op: 1 = a teammate's body is drawn at
+ * its player's real height ([display] fix_body_height, the Fixes page). A
+ * multiplayer match has its own switch (Gameplay Options). */
+s32 portFixBodyHeightCoop(void)
+{
+    return s_CfgFixBodyHeight;
+}
+
+/** chraction.c bodyChooseHead: how many consecutive heads from the level's
+ * random cursor a male guard may get ([display] more_guard_heads, Tweaks; Rare's
+ * 4, a Footsteps cart's 8). Never fewer than the cart's own, and the cart's
+ * own in a demo, which replays the vanilla world. One RNG draw either way. */
+s32 portRandomHeadSpan(void)
+{
+    const s32 cart = 4;
+
+    if (videoDemoActive() || !s_CfgMoreHeads)
+    {
+        return cart;
+    }
+    return 25;   /* More Guard Heads: the whole stock list */
+}
+
+/** bondview2.c port-driven movement: 1 = a stick's diagonal reaches full
+ * forward and full sideways (always, outside demos; was the Analog
+ * Strafe-Run Tweak). Never in demo playback. */
+s32 portAnalogStrafeRun(void)
+{   /* always on (Murk 2026-11-01): no option */
+    extern s32 get_is_ramrom_flag(void);
+
+    return get_is_ramrom_flag() == 0;
+}
+
+/** propobj.c pickups: 1 = take items while looking more than 45 degrees down
+ * ([display] pickup_any_pitch, the Pickups at Any Angle Tweak). Solo only:
+ * looking down to walk over armour is a multiplayer technique. Never in demo
+ * playback. */
+s32 portPickupAnyPitch(void)
+{
+    extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
+    extern s32 get_is_ramrom_flag(void);
+
+    return s_CfgPickupAnyPitch && !portMultiRegime() && get_is_ramrom_flag() == 0;
+}
+
+/** How many bullet holes explosion.c keeps at once ([display] more_bullet_holes,
+ * the Bullet Holes Tweak); read at stage start (initexplosioncasing.c). */
+s32 portBulletHoleLimit(void)
+{
+    return s_CfgMoreHoles ? 1000 : 100;   /* More Bullet Holes, or Rare's 100 */
 }
 
 /** How many explosions explosion.c's explosionCreate may have live at once:
@@ -5798,8 +4496,9 @@ s32 portNoHeadRoll(void)
 s32 portExplosionCap(void)
 {
     extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
     extern s32 get_is_ramrom_flag(void);
-    const s32 on = (getPlayerCount() >= 2) ? s_CfgMpUnlimitedExplosions : s_CfgUnlimitedExplosions;
+    const s32 on = (portMultiRegime()) ? s_CfgMpUnlimitedExplosions : s_CfgUnlimitedExplosions;
 
     return (on && get_is_ramrom_flag() == 0) ? 100 : 6;
 }
@@ -5819,9 +4518,12 @@ s32 portMpFriendlyFireOff(void)
 s32 portMpLtkHealthActive(void)
 {
     extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
     extern s32 get_is_ramrom_flag(void);
 
-    return s_CfgMpLtkHealth && getPlayerCount() >= 2 && get_is_ramrom_flag() == 0;
+    extern s32 portCoopActive(void);    /* front.c: a deathmatch rule, never a Co-Op mission's (Murk 2026-12-04) */
+
+    return s_CfgMpLtkHealth && portMultiRegime() && !portCoopActive() && get_is_ramrom_flag() == 0;
 }
 
 /** midas.ini [display] mp_no_armor: prop.c leaves the body armour pickups out of
@@ -5829,9 +4531,12 @@ s32 portMpLtkHealthActive(void)
 s32 portMpNoArmorActive(void)
 {
     extern s32 getPlayerCount(void);
+    extern s32 portMultiRegime(void);   /* player.c: getPlayerCount() >= 2, or a 1-seat Co-Op */
     extern s32 get_is_ramrom_flag(void);
 
-    return s_CfgMpNoArmor && getPlayerCount() >= 2 && get_is_ramrom_flag() == 0;
+    extern s32 portCoopActive(void);    /* front.c: a Co-Op mission keeps its armor (Murk 2026-12-04) */
+
+    return s_CfgMpNoArmor && portMultiRegime() && !portCoopActive() && get_is_ramrom_flag() == 0;
 }
 
 /** midas.ini [display] mp_spawn_weapon - bondview2.c portMpSpawnWithWeapon, 2+ players. */

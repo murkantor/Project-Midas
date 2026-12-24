@@ -1,7 +1,7 @@
 //TODO: Autogenerate me
 #include "file_resource_id_enums.h"
 
-struct fileentry file_resource_table[] = {
+struct fileentry file_resource_table[OBJ_INDEX_MAX] = {   /* PORT: sized, so the spare rows exist (zero) */
     {NULLFILE, "", 0},
     {BG_SEV_ALL_P, "bg/bg_sev_all_p.seg", &bg_sev_all_p_seg},
     {BG_SILO_ALL_P, "bg/bg_silo_all_p.seg", &bg_silo_all_p_seg},

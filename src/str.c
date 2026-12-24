@@ -1,12 +1,30 @@
 #include "str.h"
 
-char *strcpy(char *dst, const char *src) {
+/* PORT: Rare's ctype helpers are file-local on PC. Only this file calls them,
+ * and exported they collide with the C library's: a MinGW static link (the
+ * SDL_GPU shader libraries pull in msvcrt's isalpha/isspace/toupper) refuses
+ * the duplicates, and on Linux they replaced libc's for the whole process. */
+#define PORT_STR_CTYPE static
+
+/* PORT: the libc-named functions below are Rare's, not libc's (this strncpy
+ * writes n+1 bytes for a short source, strtol is 32-bit). On an ELF build the
+ * exe exported every one a shared library references, so they replaced libc's
+ * for the whole process: the Vulkan loader/driver then overran the heap inside
+ * SDL_CreateGPUDevice (glibc abort, Steam Deck renderer=gpu). Hidden keeps
+ * them for the game's own calls and out of the dynamic symbol table. */
+#if defined(__ELF__)
+#define PORT_NOEXPORT __attribute__((visibility("hidden")))
+#else
+#define PORT_NOEXPORT
+#endif
+
+PORT_NOEXPORT char *strcpy(char *dst, const char *src) {
     unsigned char *ptr = dst;
     while(*ptr++ = *src++);
     return dst;
 }
 
-char *strncpy(char *dst, const char *src, size_t n) {
+PORT_NOEXPORT char *strncpy(char *dst, const char *src, size_t n) {
     unsigned char *ptr = dst;
     while((*ptr++ = *src++)) { 
         if (--n == 0) {
@@ -19,14 +37,14 @@ char *strncpy(char *dst, const char *src, size_t n) {
     return dst;
 }
 
-char *strcat(char *dst, const char *src) {
+PORT_NOEXPORT char *strcat(char *dst, const char *src) {
     unsigned char *ptr = dst;
     while (*ptr) { ptr++; };
     while(*ptr++ = *src++);
     return dst;
 }
 
-int strcmp(const char* str1, const char* str2) {
+PORT_NOEXPORT int strcmp(const char* str1, const char* str2) {
     unsigned int var;
     unsigned char c1;
     unsigned char c2;
@@ -46,7 +64,7 @@ int strcmp(const char* str1, const char* str2) {
     }
 }
 
-int strncmp(const char *str1, const char *str2, size_t n) {
+PORT_NOEXPORT int strncmp(const char *str1, const char *str2, size_t n) {
     unsigned int var;
     unsigned char c1;
     unsigned char c2;
@@ -70,7 +88,7 @@ int strncmp(const char *str1, const char *str2, size_t n) {
     }
 }
 
-unsigned char toupper(unsigned char c) {
+PORT_STR_CTYPE unsigned char toupper(unsigned char c) {
     if ((c >= 'a') && (c <= 'z')) {
         return ('A' + c - 'a');
     } else {
@@ -78,21 +96,21 @@ unsigned char toupper(unsigned char c) {
     }
 }
 
-int isdigit(unsigned char c) {
+PORT_STR_CTYPE int isdigit(unsigned char c) {
     return ((c >= '0') && (c <= '9'));
 }
 
-int isalpha(unsigned char c) {
+PORT_STR_CTYPE int isalpha(unsigned char c) {
     return (((c >= 'a') && (c <= 'z')) || 
             ((c >= 'A') && (c <= 'Z')));
 }
 
-int isspace(unsigned char c) {
+PORT_STR_CTYPE int isspace(unsigned char c) {
     return ((c == ' ') || (c == '\t') || (c == '\n') || (c == '\f') || (c == '\v'));
 }
 
-#define	ULONG_MAX ((unsigned long)(~0L)) /* 0xFFFFFFFF */
-long int strtol(const char *str, char **endptr, int base) {
+#define	ULONG_MAX 0xFFFFFFFFu /* the N64 limit: long is 64-bit on Linux x64 */
+PORT_NOEXPORT long int strtol(const char *str, char **endptr, int base) {
     int neg;
     unsigned char *ptr;
     unsigned int cutoff;
@@ -163,7 +181,7 @@ long int strtol(const char *str, char **endptr, int base) {
             if (overflow) {
                 return -1;
             }
-            return (neg ? -accum : accum);
+            return (long) (s32) (neg ? -accum : accum); /* 32-bit result on every host */
         }
     }
     if (endptr != NULL) {

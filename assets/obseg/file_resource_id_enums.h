@@ -873,6 +873,9 @@ typedef enum FILEINDEXID
 
 
 #define OBJ_INDEX_END OBENDSEG+1
-#define OBJ_INDEX_MAX OBENDSEG+10
+/* PORT: Rare's 10 became 138 - spare rows for a cart that ADDS files to a full directory
+ * (romdata.c romdataFilesApplyCart: Tournament Edition's eight more arenas had no slot, and
+ * picking one crashed in the setup load, 2026-12-18) */
+#define OBJ_INDEX_MAX (OBENDSEG+138)
 
 #endif

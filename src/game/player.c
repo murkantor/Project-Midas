@@ -6,6 +6,12 @@
 #include "unk_092E50.h"
 #include "bondview.h"
 #include "lv.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "boss.h"
+#include "gun.h"
+#include "propobj.h"
+#include "port_game.h"
+#include "game_internal.h"
 
 struct player *g_playerPointers[4];
 struct player_data g_playerPlayerData[4];
@@ -18,7 +24,7 @@ struct player_data *g_playerPerm;
 
 s32 player_num;
 s32 random_byte;
-PLAYER_ID array_PLAYER_IDs[4];
+PLAYER_ID array_PLAYER_IDs[MAX_PLAYER_COUNT];
 //s32 dword_CODE_bss_8007A0C4;
 //s32 dword_CODE_bss_8007A0C8;
 //s32 dword_CODE_bss_8007A0CC;
@@ -60,6 +66,16 @@ void default_player_perspective_and_height(void)
   g_playerPlayerData[PLAYER_3].handicap = value;
   g_playerPlayerData[PLAYER_4].player_perspective_height = value;
   g_playerPlayerData[PLAYER_4].handicap = value;
+#if MAX_PLAYER_COUNT > 4
+  { /* PORT: online seats 4-7 */
+    s32 i;
+    for (i = 4; i < MAX_PLAYER_COUNT; i++)
+    {
+      g_playerPlayerData[i].player_perspective_height = value;
+      g_playerPlayerData[i].handicap = value;
+    }
+  }
+#endif
 }
 
 void reset_play_data_ptrs(void)
@@ -76,6 +92,16 @@ void reset_play_data_ptrs(void)
     array_PLAYER_IDs[PLAYER_2] = 1;
     array_PLAYER_IDs[PLAYER_3] = 2;
     array_PLAYER_IDs[PLAYER_4] = 3;
+#if MAX_PLAYER_COUNT > 4
+    { /* PORT: online seats 4-7 */
+        s32 i;
+        for (i = 4; i < MAX_PLAYER_COUNT; i++)
+        {
+            g_playerPointers[i] = NULL;
+            array_PLAYER_IDs[i] = i;
+        }
+    }
+#endif
 }
 
 void init_player_data_ptrs_construct_viewports(s32 playercount)
@@ -86,6 +112,12 @@ void init_player_data_ptrs_construct_viewports(s32 playercount)
     g_playerPointers[PLAYER_2] = NULL;
     g_playerPointers[PLAYER_3] = NULL;
     g_playerPointers[PLAYER_4] = NULL;
+#if MAX_PLAYER_COUNT > 4
+    for (i = 4; i < MAX_PLAYER_COUNT; i++)
+    {
+        g_playerPointers[i] = NULL;   /* PORT: online seats 4-7 */
+    }
+#endif
     random_byte = (s32) (randomGetNext() & 0xFF);
     if (playercount > 0)
     {
@@ -102,16 +134,77 @@ void init_player_data_ptrs_construct_viewports(s32 playercount)
     set_cur_player_viewport_size(viGetViewLeft(), viGetViewTop());
 }
 
+#define playerSlotShown(i) (g_playerPointers[i] != NULL)
+#define playerSlotShownN(i, n) (g_playerPointers[i] != NULL)
+#define playerSlotLiveN() 0
+
 s32 getPlayerCount(void)
 {
     s32 count = 0;
     s32 i;
-    for (i = 0; i < 4; i++) {
-        if (g_playerPointers[i] != NULL) {
+    for (i = 0; i < MAX_PLAYER_COUNT; i++) {
+        if (playerSlotShown(i)) {
             count++;
         }
     }
     return count;
+}
+
+/* SOLO REGIME: Rare's getPlayerCount() == 1 means "a solo mission" (the solo
+ * watch, the body built into the gun buffers and dropped at the swirl's end,
+ * the solo death camera, the save's options). An online Co-Op can seat ONE
+ * player (Murk 2026-11-06, solo testing): that is still Co-Op - the Co-Op
+ * watch, a kept body, lives and respawns, per-seat settings the host also
+ * reads - so the gameplay tests ask this instead and a 1-seat Co-Op takes
+ * the multiplayer path every 2+ seat Co-Op takes. Layout / presentation
+ * tests (one full screen) keep the plain count. */
+s32 portSoloRegime(void)
+{
+    return portRegimeCount() == 1 && !portCoopActive();
+}
+
+/* ONE-SEAT ONLINE DEATHMATCH (docs/port/netplay-oneseat.md; Murk 2026-11-08
+ * "True one player"): online, a deathmatch with one held seat counts ONE
+ * (net.c netLiveSeatCount) - one pass, one score, one name, no parked
+ * "player 2". Rare's count tests that mean "solo mission or multiplayer?"
+ * (the setup, the casings / scorches / smoke buffers sized at the load, the
+ * status text, the SP damage modifiers, the radar, the fog entry, ...) ask
+ * this instead: such a match is a multiplayer match with one player, so it
+ * reads as the 2+ seats the stage was loaded with - every machine, the whole
+ * match, also when a friend joins (1 -> 2 changes no regime). Offline, and
+ * in any match with 2+ seats, it IS getPlayerCount(). */
+s32 portRegimeCount(void)
+{
+    const s32 n = getPlayerCount();
+    return n;
+}
+
+s32 portMultiRegime(void)
+{
+    return !portSoloRegime();
+}
+
+/* THE CREDITS STAGE: Rare's LEVELID_CUBA tests (a render buffer of its own, a black first-person fade,
+ * no world pass) are the ending's. Tournament Edition plays Complex's mirrored version as its stage 54
+ * - Cuba's number (Murk 2026-12-17: Complex M Bridge had black borders and squashed views) - so a
+ * deathmatch never counts; solo and Co-Op do (Co-Op can reach the ending). */
+s32 portStageIsCredits(void)
+{
+    return bossGetStageNum() == LEVELID_CUBA && (portSoloRegime() || portCoopActive());
+}
+
+/* SEAT TOTAL: the seats the stage was loaded with. Offline it IS
+ * getPlayerCount(). Online the shown count is the highest held seat + 1
+ * (net.c netLiveSeatCount) and FALLS when the highest seats leave - but the
+ * kill rows those seats made (kill_counts[seat][victim]) stay: every sum of a
+ * player's deaths or kills that stopped at the shown count lost them - an
+ * eliminated player came back in (lv.c Lives, the respawn gate, Co-Op's out
+ * of lives) and a kill on a departed seat left its killer's score. Those sums
+ * walk this instead (a spare / parked seat's rows are 0). GE_NETSEATTOTAL=0
+ * (net.c) restores the shown count. */
+s32 portSeatTotal(void)
+{
+    return getPlayerCount();
 }
 
 void initBONDdataforPlayer(s32 player_num)
@@ -123,11 +216,8 @@ void initBONDdataforPlayer(s32 player_num)
     assert(players[num]==NULL); //according to assert, this file name is "player.c"
 #endif
     default_hand = g_DefaultHandStateTemplate;
-#if defined(VERSION_US) || defined(VERSION_JP)
-    g_playerPointers[player_num] = mempAllocBytesInBank(0x2A80U, MEMPOOL_STAGE);
-#elif defined(VERSION_EU)
-    g_playerPointers[player_num] = mempAllocBytesInBank(0x2A70U, MEMPOOL_STAGE);
-#endif
+    /* 0x2A80 on N64; the struct is wider with 8-byte pointers */
+    g_playerPointers[player_num] = mempAllocBytesInBank((sizeof(struct player) + 0xf) & ~0xf, MEMPOOL_STAGE);
 
 #ifdef DEBUG
     assert(players[num]!=NULL);
@@ -507,8 +597,10 @@ s32 getPlayerPointerIndex(PropRecord* prop)
 {
     s32 i;
 
-    for(i = 0; i < getPlayerCount(); i++) {
-        if (g_playerPointers[i]->prop == prop) {
+    /* every slot, not the shown count: a netgame's parked spare still owns
+     * its viewer prop (propsTick reaches it) and must resolve to itself */
+    for(i = 0; i < MAX_PLAYER_COUNT; i++) {
+        if (g_playerPointers[i] != NULL && g_playerPointers[i]->prop == prop) {
            return i;
         }
     }
@@ -555,9 +647,44 @@ f32 get_cur_player_fovy(void) {
 }
 
 
+/* PORT: the item's own prop, never the flag a carrier holds as the knife - for a dropped item and
+ * the weapon catalog, which ask with whoever happens to be the current player (a knife dropped
+ * beside a carrier's machine came up as a flag: review 2026-12-15) */
+static s32 s_PropPlain;
+
+PROP getPropForHeldItem(ITEM_IDS arg0);
+
+s32 portPropForItemPlain(s32 item)
+{
+    s32 prop;
+
+    s_PropPlain++;
+    prop = (s32) getPropForHeldItem((ITEM_IDS) item);
+    s_PropPlain--;
+    return prop;
+}
+
 PROP getPropForHeldItem(ITEM_IDS arg0)
 {
     PROP ret = -1;
+    {   /* PORT prototype: Capture the Flag - the knife a carrier holds is the flag (game_modes.c) */
+        extern s32 portModeCtfKnife(void);
+        extern s32 portModeCtfCarrying(s32 seat);
+
+        if (arg0 == ITEM_KNIFE && !s_PropPlain && portModeCtfKnife() && portModeCtfCarrying(get_cur_playernum()))
+        {
+            return PROP_FLAG;
+        }
+    }
+    {   /* this cart's own item -> prop map, when it re-pointed one
+         * (cartconst.c: its jump table and `li v0` cases) */
+        s32 p;
+
+        if (portCartPropForItem(arg0, &p))
+        {
+            return (PROP) p;
+        }
+    }
     switch (arg0)
     {
         case ITEM_KNIFE:         ret = PROP_CHRKNIFE;         break; /* weapon_multi_hunting_knife */
@@ -629,27 +756,44 @@ void shuffle_player_ids(void) {
     s32 i;
     u32 random;
     PLAYER_ID temp;
+#if MAX_PLAYER_COUNT > 4
+    /* PORT (8-player online): shuffle every allocated seat. With seats 0-3
+     * only (offline, any 2-4 player netgame) n stays 4 and the shuffle draws
+     * exactly Rare's 3 randoms - demos and the RNG stream are unchanged. */
+    s32 n = 4;
 
-    for (i = 0; i < 4; i ++) {
+    for (i = 4; i < MAX_PLAYER_COUNT; i++) {
+        if (g_playerPointers[i] != NULL) {
+            n = i + 1;
+        }
+    }
+#else
+    const s32 n = 4;
+#endif
+
+    for (i = 0; i < MAX_PLAYER_COUNT; i ++) {   /* all: no stale 8-seat order behind a 4-seat shuffle */
         array_PLAYER_IDs[i] = i;
     }
 
-    for (i = 0; i < 3; i ++) {
+    for (i = 0; i < n - 1; i ++) {
         random = randomGetNext();
         temp = array_PLAYER_IDs[i];
-        array_PLAYER_IDs[i] = array_PLAYER_IDs[i + random % (4 - i)];
-        array_PLAYER_IDs[i + random % (4 - i)] = temp;
+        array_PLAYER_IDs[i] = array_PLAYER_IDs[i + random % (n - i)];
+        array_PLAYER_IDs[i + random % (n - i)] = temp;
     }
 }
+
 
 s32 get_player_position_in_shuffled(s32 current_player_num) {
     s32 i;
     s32 position = 0;
+    const s32 live = playerSlotLiveN();
 
-    for (i = 0; i < 4; i++) {
+    (void) live;
+    for (i = 0; i < MAX_PLAYER_COUNT; i++) {
         if (current_player_num != array_PLAYER_IDs[i])
         {
-            if (g_playerPointers[array_PLAYER_IDs[i]] != NULL)
+            if (playerSlotShownN(array_PLAYER_IDs[i], live))
             {
                 position++;
             }
@@ -666,9 +810,11 @@ s32 get_player_position_in_shuffled(s32 current_player_num) {
 s32 get_nth_player_from_shuffled(PLAYER_ID id)
 {
     s32 i;
+    const s32 live = playerSlotLiveN();
 
-    for (i = 0; i < 4; i++) {
-        if (g_playerPointers[array_PLAYER_IDs[i]] != NULL) {
+    (void) live;
+    for (i = 0; i < MAX_PLAYER_COUNT; i++) {
+        if (playerSlotShownN(array_PLAYER_IDs[i], live)) {
             if (id == 0) {
                return array_PLAYER_IDs[i];
             }

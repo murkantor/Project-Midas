@@ -1,8 +1,6 @@
 #include <ultra64.h>
-#ifndef TARGET_N64
 #include <stdio.h>  /* music heap guard / GE_SNDDBG */
 #include <stdlib.h> /* GE_SNDSCALE */
-#endif
 #include <PR/libaudio.h>
 #include "inflate/inflate.h"
 #include "audi.h"
@@ -14,6 +12,7 @@
 #include "ramrom.h"
 #include "snd.h"
 #include <macro.h>
+#include "port_game.h"
 
 /**
  * EU .data, offset from start of data_seg : 0x3570
@@ -35,26 +34,86 @@
  * Similar to NUM_MUSIC_TRACKS, but also counts "NONE" track
  * and control sequence.
  */
-#define MAX_NUM_MUSIC_TRACKS_W_NONE  (NUM_MUSIC_TRACKS + 2)
+/* PORT: a cart can carry more tracks than retail's 63 (Tournament Edition:
+ * 85, with an 86-entry volume table its code moved to 0x80058340 -
+ * romdata_tables.c cdataMusicTables serves it). The per-track arrays get
+ * room for PORT_MUSIC_TRACKS_CAP; the init loop fills as many as the cart's
+ * sequence bank lists. */
+#define PORT_MUSIC_TRACKS_CAP 128
+#define MAX_NUM_MUSIC_TRACKS_W_NONE  (PORT_MUSIC_TRACKS_CAP + 2)
 
 /**
  * Bytes allocated by call to mempAllocBytesInBank. This sets up a local heap,
  * the rest of the memory allocations in this file come from this heap.
  */
-#ifndef TARGET_N64
-/* On N64 the audio thread drains a stopping sequence player while the game
- * thread waits; on PC the pump runs on this thread, so the wait must pump the
- * sequencer itself (one ~16ms audio frame per pump). Capped, so a stuck player
- * ends in a late hard stop rather than a stall. */
+/* PC: the whole track load (romCopy, decompressdata, alCSeqNew, alCSPSetSeq)
+ * runs under the AL lock, so the ge-audio thread's sequencer never reads a
+ * sequence buffer or its pointers while they are being rewritten. */
+#define MUSIC_LOAD_LOCK()   OSIntMask musicMask = osSetIntMask(OS_IM_NONE)
+#define MUSIC_LOAD_UNLOCK() osSetIntMask(musicMask)
+
+/* Stop a sequence player right now, under the AL lock: what the SDK's own
+ * AL_SEQP_STOP_EVT does (free the voices), plus the STOPPING flush, for a
+ * player the audio thread did not drain in time. The dequeued nextEvent is
+ * turned into the harmless API heartbeat so a stale sequence reference is
+ * never followed into the next track's data. */
+static void portCSPHardStop(ALCSPlayer *seqp)
+{
+    extern void __unmapVoice(ALSeqPlayer *seqp, ALVoice *voice);
+    extern void __seqpStopOsc(ALSeqPlayer *seqp, ALVoiceState *vs);
+    OSIntMask mask = osSetIntMask(OS_IM_NONE);
+    ALVoiceState *vs;
+
+    /* queued play/stop requests are stale now, whatever the state reads: a
+     * PLAY left behind would start the player again after this returns */
+    alEvtqFlushType(&seqp->evtq, AL_SEQP_SEQ_EVT);
+    alEvtqFlushType(&seqp->evtq, AL_SEQP_PLAY_EVT);
+    alEvtqFlushType(&seqp->evtq, AL_SEQP_STOPPING_EVT);
+    alEvtqFlushType(&seqp->evtq, AL_SEQP_STOP_EVT);
+    if (seqp->state != AL_STOPPED)
+    {
+        alEvtqFlushType(&seqp->evtq, AL_SEQ_REF_EVT);
+        alEvtqFlushType(&seqp->evtq, AL_CSP_NOTEOFF_EVT);
+        alEvtqFlushType(&seqp->evtq, AL_SEQP_MIDI_EVT);
+
+        for (vs = seqp->vAllocHead; vs != 0; vs = seqp->vAllocHead)
+        {
+            alSynStopVoice(seqp->drvr, &vs->voice);
+            alSynFreeVoice(seqp->drvr, &vs->voice);
+            if (vs->flags)
+            {
+                __seqpStopOsc((ALSeqPlayer *)seqp, vs);
+            }
+            __unmapVoice((ALSeqPlayer *)seqp, &vs->voice);
+        }
+        if (seqp->nextEvent.type == AL_SEQ_REF_EVT)
+        {
+            seqp->nextEvent.type = AL_SEQP_API_EVT;
+        }
+        seqp->state = AL_STOPPED;
+    }
+    osSetIntMask(mask);
+}
+
+/* Bound on portMusicKillAll's spins (~500 ms of frames, longer than any
+ * release tail) so a stuck player costs a short hard stop rather than a stall;
+ * with no audio thread (headless) the spins pass at once. */
+#define PORT_CSP_WAIT_FRAMES 30
+
+/* On N64 the game thread spun here while the audio thread drained the
+ * stopping player's release tail (4-6 frames). On PC the ge-audio thread runs
+ * in real time too, so that spin would hold the game thread for 70-100 ms on
+ * every in-level track switch (the X-music transitions). The player is hard
+ * stopped at once instead: the stop lands this frame, and the flush inside
+ * covers a SEQ/PLAY pair still queued from an earlier play, which is why a
+ * player that already reads AL_STOPPED needs no frame rendered first. */
 static void portCSPWaitStopped(void *player)
 {
-    extern void portAudioPumpForce(void);
-    s32 spins;
-
-    for (spins = 0; alCSPGetState(player) != 0 && spins < 512; spins++)
+    if (getenv("GE_SNDDBG") && alCSPGetState(player) != 0)
     {
-        portAudioPumpForce();
+        fprintf(stderr, "ge: music: track stop waited 0 frames (state %d): hard stop\n", alCSPGetState(player));
     }
+    portCSPHardStop(player);
 }
 
 #define MUSIC_WAIT_STOPPED(p) portCSPWaitStopped(p)
@@ -65,20 +124,12 @@ static void portCSPWaitStopped(void *player)
  * because AL_SEQP_STOPPING_EVT is ignored unless the player is playing and
  * queues behind any pending PLAY. */
 #define MUSIC_STOP_NEEDED(p) (1)
-#else
-#define MUSIC_WAIT_STOPPED(p) while (alCSPGetState(p)) ;
-#define MUSIC_STOP_NEEDED(p) (alCSPGetState(p) == 1)
-#endif
 
-#ifdef TARGET_N64
-#define MUSIC_ALLOCATION_BYTES   0x2E000
-#else
 /* On PC this heap also holds the real ctl images and the full synth graph
  * including the reverb delay line, and alHeapAlloc has no bounds check, so
  * running out silently corrupts memory. 4x the N64 budget gives generous
  * headroom. */
-#define MUSIC_ALLOCATION_BYTES   (4 * 0x2E000)
-#endif
+#define MUSIC_ALLOCATION_BYTES   (6 * 0x2E000)   /* PORT: was 4x */
 #define MUSIC_MEMP_BANK                6
 
 /**
@@ -102,17 +153,10 @@ static void portCSPWaitStopped(void *player)
  * pan/volume updates and causing sounds to cut out. Together with snd.c
  * portSndPostEvent's queue policy this gives them room (PC only; the N64 pools
  * are a hardware budget). */
-#ifdef TARGET_N64
-#define MUSIC_SFX_EVENT_HEADROOM 1
-#else
 /* GE_SNDEVTQ=0 puts the vanilla 1:1 sizing back, with the rest of the
  * queue policy (snd.c portSndPostEvent) - the A/B for the whole change. */
 #define MUSIC_SFX_EVENT_HEADROOM (portSndEvtqPolicy() ? 2 : 1)
-#endif
 
-#ifdef TARGET_N64
-#define MUSIC_POOL_SCALE 1
-#else
 /*
  * PC mix pools: every voice/sound pool above is multiplied by GE_SNDSCALE
  * (default 2, clamped 1..4; 1 = vanilla N64):
@@ -139,7 +183,6 @@ static s32 portMusicPoolScale(void)
     return scale;
 }
 #define MUSIC_POOL_SCALE portMusicPoolScale()
-#endif
 
 // 
 // carnivorous shared default midi allocations from editor:
@@ -551,6 +594,8 @@ s16 g_musicDefaultTrackVolume[MAX_NUM_MUSIC_TRACKS_W_NONE] = {
     0xFFFF
 };
 
+#define portMusicVolTable() g_musicDefaultTrackVolume
+
 ALHeap g_musicHeap;
 
 /**
@@ -719,6 +764,109 @@ void musicSeqFileNew(RareALSeqBankFile *file, u8 *base)
     }
 }
 
+/* PORT: ONE CART'S AUDIO - its sound effect bank, instrument bank and sequence
+ * table, read from the LIVE cart into the music heap (the segment names below
+ * resolve through the live cart's segment table). musicSeqPlayerInit's own
+ * code, moved out. */
+static void musicLoadCartAudio(void)
+{
+    ALBankFile *sfxBank;
+    ALBankFile *instrumentBank;
+    u32 ui;
+    s32 tblSegmentRomStartAddress = (s32)&_musicsampletblSegmentRomStart;
+    u32 tblSegmentSize;
+    u32 size;
+
+    if (MUSIC_CONFIG_USE_SFX_BANK)
+    {
+        size = (u32)&_sfxtblSegmentRomStart - (u32)&_sfxctlSegmentRomStart;
+
+        sfxBank = alHeapAlloc(&g_musicHeap, 1, size);
+        romCopy(sfxBank, &_sfxctlSegmentRomStart, size);
+        alBnkfNew(sfxBank, (u8 *)&_sfxtblSegmentRomStart);
+        g_musicSfxBufferPtr = sfxBank->bankArray[0];
+    }
+
+    if (MUSIC_CONFIG_USE_INSTRUMENT_BANK)
+    {
+        size = (u32)&_instrumentstblSegmentRomStart - (u32)&_instrumentsctlSegmentRomStart;
+
+        instrumentBank = alHeapAlloc(&g_musicHeap, 1, size);
+        romCopy(instrumentBank, &_instrumentsctlSegmentRomStart, size);
+        alBnkfNew(instrumentBank, (u8 *)&_instrumentstblSegmentRomStart);
+        g_musicInstrumentBufferPtr = instrumentBank->bankArray[0];
+    }
+
+    // this area based on auReadSeqFileHeader
+
+    // is this sizeof(RareALSeqBankFile) ? which implies the struct isn't right...
+    size = 0x10;
+    g_musicDataTable = alHeapAlloc(&g_musicHeap, 1, size);
+    romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, size);
+
+    /* The segment is the real big-endian music.sbk, so every multibyte header
+     * field read here (and by musicSeqFileNew's rebase) must be byte-swapped
+     * first. Swap the probe copy's seqCount now, then the whole header after
+     * the full-table copy below. */
+    g_musicDataTable->seqCount =
+        (u16)((g_musicDataTable->seqCount >> 8) | (g_musicDataTable->seqCount << 8));
+
+    tblSegmentSize = (sizeof(RareALSeqData) * g_musicDataTable->seqCount) + 4;
+#if IS_64_BIT
+    /* The file's entries are 8 bytes (a 4-byte address slot); a RareALSeqData
+     * is 16 here, so copy the raw table aside and expand it entry by entry. */
+    {
+        u16 count = g_musicDataTable->seqCount;
+        u8 *raw = alHeapAlloc(&g_musicHeap, 1, ALIGN16_a(8 * count + 4));
+
+        romCopy(raw, (void *)tblSegmentRomStartAddress, ALIGN16_a(8 * count + 4));
+        g_musicDataTable = alHeapAlloc(&g_musicHeap, 1, tblSegmentSize);
+        g_musicDataTable->seqCount = count;
+        g_musicDataTable->unk = 0;
+        for (ui = 0; ui < count; ui++)
+        {
+            const u8 *r = raw + 4 + ui * 8;
+            RareALSeqData *e = &g_musicDataTable->seqArray[ui];
+
+            e->address = (u8 *)(uintptr_t)(((u32)r[0] << 24) | ((u32)r[1] << 16) | ((u32)r[2] << 8) | r[3]);
+            e->uncompressed_len = (u16)(((u16)r[4] << 8) | r[5]);
+            e->len = (u16)(((u16)r[6] << 8) | r[7]);
+        }
+    }
+#else
+    g_musicDataTable = alHeapAlloc(&g_musicHeap, 1, tblSegmentSize);
+    romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, ALIGN16_a(tblSegmentSize));
+
+    g_musicDataTable->seqCount =
+        (u16)((g_musicDataTable->seqCount >> 8) | (g_musicDataTable->seqCount << 8));
+    for (ui = 0; ui < g_musicDataTable->seqCount; ui++)
+    {
+        RareALSeqData *e = &g_musicDataTable->seqArray[ui];
+        u32 a = (u32)e->address;
+
+        e->address = (u8 *)((a >> 24) | ((a >> 8) & 0xFF00u) |
+                            ((a & 0xFF00u) << 8) | (a << 24));
+        e->uncompressed_len =
+            (u16)((e->uncompressed_len >> 8) | (e->uncompressed_len << 8));
+        e->len = (u16)((e->len >> 8) | (e->len << 8));
+    }
+#endif
+
+    // end auReadSeqFileHeader
+
+    musicSeqFileNew(g_musicDataTable, (u8*)&_musicsampletblSegmentRomStart);
+}
+
+/** Sequences on the cart (track numbers 0 .. this - 1; 0 is silence). */
+s32 portMusicTracks(void)
+{
+    return (g_musicDataTable != NULL) ? (s32) g_musicDataTable->seqCount : 0;
+}
+
+void musicTrack1Stop(void);
+void musicTrack2Stop(void);
+void musicTrack3Stop(void);
+
 /**
  * 7630	70006A30
  *     loads sound and music banks into memory segment 6
@@ -751,9 +899,6 @@ void musicSeqPlayerInit(void)
         return;
     }
 
-#ifdef TARGET_N64
-    p = (u8 *)mempAllocBytesInBank(MUSIC_ALLOCATION_BYTES, MEMPOOL_PERMANENT);
-#else
     /* the grown PC heap does not fit the N64-sized PERMANENT bank
      * (mempAllocBytesInBank hung at boot) - use a static arena instead;
      * the music heap is allocated exactly once and never freed */
@@ -762,88 +907,60 @@ void musicSeqPlayerInit(void)
 
         p = portMusicArena;
     }
-#endif
 
     mempAddress = p;
     do
-    {
-        *p++ = 0;
+    {   /* PORT: only a byte that is not zero is written - the arena starts
+         * zeroed (static), and a page the banks never fill is then never
+         * touched: no RAM for it (a dedicated server's 0.7 MB, 2026-11-20).
+         * The arena ends the same: all zero. */
+        if (*p != 0)
+        {
+            *p = 0;
+        }
+        p++;
     } while (p < mempAddress + MUSIC_ALLOCATION_BYTES);
 
     alHeapInit(&g_musicHeap, mempAddress, MUSIC_ALLOCATION_BYTES);
 
-    if (MUSIC_CONFIG_USE_SFX_BANK)
-    {
-        size = (u32)&_sfxtblSegmentRomStart - (u32)&_sfxctlSegmentRomStart;
-
-        sfxBank = alHeapAlloc(&g_musicHeap, 1, size);
-        romCopy(sfxBank, &_sfxctlSegmentRomStart, size);
-        alBnkfNew(sfxBank, (u8 *)&_sfxtblSegmentRomStart);
-        g_musicSfxBufferPtr = sfxBank->bankArray[0];
-    }
-
-    if (MUSIC_CONFIG_USE_INSTRUMENT_BANK)
-    {
-        size = (u32)&_instrumentstblSegmentRomStart - (u32)&_instrumentsctlSegmentRomStart;
-
-        instrumentBank = alHeapAlloc(&g_musicHeap, 1, size);
-        romCopy(instrumentBank, &_instrumentsctlSegmentRomStart, size);
-        alBnkfNew(instrumentBank, (u8 *)&_instrumentstblSegmentRomStart);
-        g_musicInstrumentBufferPtr = instrumentBank->bankArray[0];
-    }
-
-    // this area based on auReadSeqFileHeader
-
-    // is this sizeof(RareALSeqBankFile) ? which implies the struct isn't right...
-    size = 0x10;
-    g_musicDataTable = alHeapAlloc(&g_musicHeap, 1, size);
-    romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, size);
-
-#ifndef TARGET_N64
-    /* The segment is the real big-endian music.sbk, so every multibyte header
-     * field read here (and by musicSeqFileNew's rebase) must be byte-swapped
-     * first. Swap the probe copy's seqCount now, then the whole header after
-     * the full-table copy below. */
-    g_musicDataTable->seqCount =
-        (u16)((g_musicDataTable->seqCount >> 8) | (g_musicDataTable->seqCount << 8));
-#endif
-
-    tblSegmentSize = (sizeof(RareALSeqData) * g_musicDataTable->seqCount) + 4;
-    g_musicDataTable = alHeapAlloc(&g_musicHeap, 1, tblSegmentSize);
-    romCopy(g_musicDataTable, (void *)tblSegmentRomStartAddress, ALIGN16_a(tblSegmentSize));
-
-#ifndef TARGET_N64
-    g_musicDataTable->seqCount =
-        (u16)((g_musicDataTable->seqCount >> 8) | (g_musicDataTable->seqCount << 8));
-    for (ui = 0; ui < g_musicDataTable->seqCount; ui++)
-    {
-        RareALSeqData *e = &g_musicDataTable->seqArray[ui];
-        u32 a = (u32)e->address;
-
-        e->address = (u8 *)((a >> 24) | ((a >> 8) & 0xFF00u) |
-                            ((a & 0xFF00u) << 8) | (a << 24));
-        e->uncompressed_len =
-            (u16)((e->uncompressed_len >> 8) | (e->uncompressed_len << 8));
-        e->len = (u16)((e->len >> 8) | (e->len << 8));
-    }
-#endif
-
-    // end auReadSeqFileHeader
-
-    musicSeqFileNew(g_musicDataTable, (u8*)&_musicsampletblSegmentRomStart);
+    musicLoadCartAudio();
     
-    size = TRACK_1_DATA_SEQ_SIZE_BYTES;
-    g_musicXTrack1SeqData = alHeapAlloc(&g_musicHeap, 1, size);
-
-    size = TRACK_2_DATA_SEQ_SIZE_BYTES + TRACK_3_DATA_SEQ_SIZE_BYTES;
-    g_musicXTrack2SeqData = alHeapAlloc(&g_musicHeap, 1, size);
-    
-    g_musicXTrack3SeqData = (u8*)g_musicXTrack2SeqData + TRACK_2_DATA_SEQ_SIZE_BYTES;
+    {
+        /* SIZE THE BUFFERS FROM THIS CART. Each player inflates a whole
+         * track into its buffer with no bound (decompressdata), staging the
+         * compressed bytes at buffer + ALIGN16(ulen) + ALIGN16(tracks) -
+         * ALIGN16(clen). Stock tracks fit the retail sizes (largest 6109);
+         * a mod's do not - RickrollEye has 15 tracks over 6344, up to 24900,
+         * its ASM enlarges the buffers on the N64 - and the intro track then
+         * ran through the synthesizer's filter structs that follow in the
+         * arena (AV in alAudioFrame calling outputFilter->setParam). Every
+         * buffer is at least the largest track this cart holds. */
+        s32 need = 0, b1, b2, b3;
+        for (ui = 0; ui < g_musicDataTable->seqCount; ui++)
+        {
+            s32 n = ALIGN16_a(g_musicDataTable->seqArray[ui].uncompressed_len) + ALIGN16_a(NUM_MUSIC_TRACKS);
+            if (n > need)
+            {
+                need = n;
+            }
+        }
+        b1 = need > TRACK_1_DATA_SEQ_SIZE_BYTES ? need : TRACK_1_DATA_SEQ_SIZE_BYTES;
+        b2 = need > TRACK_2_DATA_SEQ_SIZE_BYTES ? need : TRACK_2_DATA_SEQ_SIZE_BYTES;
+        b3 = need > TRACK_3_DATA_SEQ_SIZE_BYTES ? need : TRACK_3_DATA_SEQ_SIZE_BYTES;
+        if (need > TRACK_1_DATA_SEQ_SIZE_BYTES)
+        {
+            fprintf(stderr, "ge: music: this cart's longest track needs %d bytes - sequence buffers %d/%d/%d (retail %d/%d/%d)\n",
+                    need, b1, b2, b3, TRACK_1_DATA_SEQ_SIZE_BYTES, TRACK_2_DATA_SEQ_SIZE_BYTES, TRACK_3_DATA_SEQ_SIZE_BYTES);
+        }
+        g_musicXTrack1SeqData = alHeapAlloc(&g_musicHeap, 1, b1);
+        g_musicXTrack2SeqData = alHeapAlloc(&g_musicHeap, 1, b2 + b3);
+        g_musicXTrack3SeqData = (u8*)g_musicXTrack2SeqData + b2;
+    }
 
     // This 'for' loops seems to load track offsets, and lengths one time at init.
     // devkit example does this on demand.
     // see auSeqPlayerSetFile in n64devkit\ultra\usr\src\pr\demos_old\nnsample1\audio.c
-    for (ui = 0; ui < NUM_MUSIC_TRACKS; ui++)
+    for (ui = 0; ui < g_musicDataTable->seqCount && ui < PORT_MUSIC_TRACKS_CAP; ui++)
     {
         g_musicTrackLength[ui] = g_musicDataTable->seqArray[ui].uncompressed_len;
         g_musicTrackCompressedLength[ui] = g_musicDataTable->seqArray[ui].len;
@@ -911,7 +1028,6 @@ void musicSeqPlayerInit(void)
     sfxSeqpConfig.heap = &g_musicHeap;
     
     sndNewPlayerInit(&sfxSeqpConfig);
-#ifndef TARGET_N64
     /* alHeapAlloc has no bounds check (see MUSIC_ALLOCATION_BYTES): with
      * the scaled pools, prove the arena held everything. */
     {
@@ -924,7 +1040,6 @@ void musicSeqPlayerInit(void)
                     used, g_musicHeap.len, MUSIC_POOL_SCALE);
         }
     }
-#endif
     amStartAudioThread();
 }
 
@@ -940,6 +1055,24 @@ void musicSeqPlayerInit(void)
  * 
  * @param track: track number to play.
  */
+extern void portConLogf(const char *fmt, ...);
+/* PORT: a cart's music tables can name tracks past the loaded sequence table.
+ * Such a track plays nothing instead of reading past the table. */
+static s32 portMusicTrackMissing(s32 track)
+{
+    static s32 said;
+
+    if (g_musicDataTable != NULL && track >= (s32) g_musicDataTable->seqCount) {
+        if (!said) {
+            said = 1;
+            portConLogf("ge: music: track %d is past the loaded sequence table (%d tracks) - silent; not in this cart's music\n",
+                        (int) track, (int) g_musicDataTable->seqCount);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 void musicTrack1Play(s32 track)
 {
     u32 trackSizeBytes;
@@ -953,6 +1086,10 @@ void musicTrack1Play(s32 track)
     {
         return;
     }
+    if (portMusicTrackMissing(track))
+    {
+        return;
+    }
 
     if (g_musicXTrack1CurrentTrackNum)
     {
@@ -962,6 +1099,7 @@ void musicTrack1Play(s32 track)
     g_musicXTrack1CurrentTrackNum = track;
 
     MUSIC_WAIT_STOPPED(g_musicXTrack1SeqPlayer);
+
 
     romAddress = g_musicDataTable->seqArray[g_musicXTrack1CurrentTrackNum].address;
 
@@ -978,13 +1116,19 @@ void musicTrack1Play(s32 track)
     thing.seqData = g_musicXTrack1SeqData;
     temp_a0 = (u8*)((t3 + (s32)thing.seqData) - trackSizeBytes);
 
-    romCopy(temp_a0, romAddress, trackSizeBytes);
-    decompressdata(temp_a0, thing.seqData, &hlist);
+    {
+        MUSIC_LOAD_LOCK();
 
-    alCSeqNew(&g_musicXTrack1Seq, g_musicXTrack1SeqData);
-    alCSPSetSeq(g_musicXTrack1SeqPlayer, &g_musicXTrack1Seq);
-    musicTrack1ApplySeqpVol(musicTrack1GetVolume());
-    alCSPPlay(g_musicXTrack1SeqPlayer);
+        romCopy(temp_a0, romAddress, trackSizeBytes);
+        decompressdata(temp_a0, thing.seqData, &hlist);
+
+        alCSeqNew(&g_musicXTrack1Seq, g_musicXTrack1SeqData);
+        alCSPSetSeq(g_musicXTrack1SeqPlayer, &g_musicXTrack1Seq);
+        musicTrack1ApplySeqpVol(musicTrack1GetVolume());
+        alCSPPlay(g_musicXTrack1SeqPlayer);
+
+        MUSIC_LOAD_UNLOCK();
+    }
 }
 
 /**
@@ -1141,6 +1285,10 @@ void musicTrack2Play(s32 track)
     {
         return;
     }
+    if (portMusicTrackMissing(track))
+    {
+        return;
+    }
 
     if (g_musicXTrack2CurrentTrackNum)
     {
@@ -1150,6 +1298,7 @@ void musicTrack2Play(s32 track)
     g_musicXTrack2CurrentTrackNum = track;
 
     MUSIC_WAIT_STOPPED(g_musicXTrack2SeqPlayer);
+
 
     romAddress = g_musicDataTable->seqArray[g_musicXTrack2CurrentTrackNum].address;
 
@@ -1166,13 +1315,19 @@ void musicTrack2Play(s32 track)
     thing.seqData = g_musicXTrack2SeqData;
     temp_a0 = (u8*)((t3 + (s32)thing.seqData) - trackSizeBytes);
 
-    romCopy(temp_a0, romAddress, trackSizeBytes);
-    decompressdata(temp_a0, thing.seqData, &hlist);
+    {
+        MUSIC_LOAD_LOCK();
 
-    alCSeqNew(&g_musicXTrack2Seq, g_musicXTrack2SeqData);
-    alCSPSetSeq(g_musicXTrack2SeqPlayer, &g_musicXTrack2Seq);
-    musicTrack2ApplySeqpVol(musicTrack2GetVolume());
-    alCSPPlay(g_musicXTrack2SeqPlayer);
+        romCopy(temp_a0, romAddress, trackSizeBytes);
+        decompressdata(temp_a0, thing.seqData, &hlist);
+
+        alCSeqNew(&g_musicXTrack2Seq, g_musicXTrack2SeqData);
+        alCSPSetSeq(g_musicXTrack2SeqPlayer, &g_musicXTrack2Seq);
+        musicTrack2ApplySeqpVol(musicTrack2GetVolume());
+        alCSPPlay(g_musicXTrack2SeqPlayer);
+
+        MUSIC_LOAD_UNLOCK();
+    }
 }
 
 /**
@@ -1329,6 +1484,10 @@ void musicTrack3Play(s32 track)
     {
         return;
     }
+    if (portMusicTrackMissing(track))
+    {
+        return;
+    }
 
     if (g_musicXTrack3CurrentTrackNum)
     {
@@ -1338,6 +1497,7 @@ void musicTrack3Play(s32 track)
     g_musicXTrack3CurrentTrackNum = track;
 
     MUSIC_WAIT_STOPPED(g_musicXTrack3SeqPlayer);
+
 
     romAddress = g_musicDataTable->seqArray[g_musicXTrack3CurrentTrackNum].address;
 
@@ -1354,13 +1514,19 @@ void musicTrack3Play(s32 track)
     thing.seqData = g_musicXTrack3SeqData;
     temp_a0 = (u8*)((t3 + (s32)thing.seqData) - trackSizeBytes);
 
-    romCopy(temp_a0, romAddress, trackSizeBytes);
-    decompressdata(temp_a0, thing.seqData, &hlist);
+    {
+        MUSIC_LOAD_LOCK();
 
-    alCSeqNew(&g_musicXTrack3Seq, g_musicXTrack3SeqData);
-    alCSPSetSeq(g_musicXTrack3SeqPlayer, &g_musicXTrack3Seq);
-    musicTrack3ApplySeqpVol(musicTrack3GetVolume());
-    alCSPPlay(g_musicXTrack3SeqPlayer);
+        romCopy(temp_a0, romAddress, trackSizeBytes);
+        decompressdata(temp_a0, thing.seqData, &hlist);
+
+        alCSeqNew(&g_musicXTrack3Seq, g_musicXTrack3SeqData);
+        alCSPSetSeq(g_musicXTrack3SeqPlayer, &g_musicXTrack3Seq);
+        musicTrack3ApplySeqpVol(musicTrack3GetVolume());
+        alCSPPlay(g_musicXTrack3SeqPlayer);
+
+        MUSIC_LOAD_UNLOCK();
+    }
 }
 
 /**
@@ -1492,7 +1658,6 @@ void musicTrack3FadeIn(f32 fadeTime, u16 volume)
     }
 }
 
-#ifndef TARGET_N64
 /**
  * PC: hard-stop every music sequence player and drain it to AL_STOPPED,
  * regardless of the music state machine. Called at mission load (mp_music.c
@@ -1506,7 +1671,6 @@ void musicTrack3FadeIn(f32 fadeTime, u16 volume)
  */
 void portMusicKillAll(void)
 {
-    extern void portAudioPumpForce(void);
     ALCSPlayer *players[3];
     s32 live[3];
     s32 spins;
@@ -1518,6 +1682,7 @@ void portMusicKillAll(void)
         return;
     }
 
+
     players[0] = g_musicXTrack1SeqPlayer;
     players[1] = g_musicXTrack2SeqPlayer;
     players[2] = g_musicXTrack3SeqPlayer;
@@ -1527,7 +1692,7 @@ void portMusicKillAll(void)
         live[i] = alCSPGetState(players[i]);
     }
 
-    for (spins = 0; spins < 128; spins++)
+    for (spins = 0; spins < PORT_CSP_WAIT_FRAMES; spins++)
     {
         any = 0;
 
@@ -1540,15 +1705,22 @@ void portMusicKillAll(void)
             }
         }
 
-        /* One pump even when all three already read stopped: it flushes
-         * a PLAY/SEQ pair that is still queued (the leak signature) so
-         * the stop posted behind it actually lands. */
-        portAudioPumpForce();
-
         if (!any)
         {
-            break;
+            break; /* the hard stop below flushes a PLAY/SEQ pair still queued */
         }
+
+        if (!portAudioWaitFrames(1))
+        {
+            break; /* no audio thread, or no frame in time: hard stop below */
+        }
+    }
+
+    /* Whatever still reads live after the bounded wait is stopped here, so
+     * the next play never loads over a sequence the player is reading. */
+    for (i = 0; i < 3; i++)
+    {
+        portCSPHardStop(players[i]);
     }
 
     if (getenv("GE_SNDDBG"))
@@ -1566,7 +1738,6 @@ void portMusicKillAll(void)
     g_musicXTrack2CurrentTrackNum = 0;
     g_musicXTrack3CurrentTrackNum = 0;
 }
-#endif
 
 /**
  * 8514	70007914
@@ -1646,3 +1817,4 @@ void musicFadeTick(void)
         }
     }
 }
+

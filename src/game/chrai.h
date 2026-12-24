@@ -161,12 +161,19 @@ Rotate Image:
 #define HUNDRED_PERCENT_CHANCE 0xFFFF
 
 #define SFX_RELATED_LEN 8
-#define MAX_PROPS 600
+/* PC: an expanded mod places more objects than retail's 600 (Goldfinger's
+ * Dam: the 628th object found no prop and its model was never made) - its
+ * own code grows the pool in the expansion pak; here memory is free */
+#define MAX_PROPS 2048
 #define PTR_LIST_OBJECT_LOOKUP_INDICES_LEN 512
 #define BSS_8007161C_LEN 256
 #define BSS_8007161C_DATA_LEN 16
 #define MAX_WEAPON_SLOTS 30
 #define MAX_HAT_SLOTS 10
+#define VANILLA_WEAPON_SLOTS 30
+#define VANILLA_HAT_SLOTS 10
+extern s32 g_PortWeaponSlots;   /* propobj.c: live pool sizes (see above) */
+extern s32 g_PortHatSlots;
 #define MAX_AMMO_CRATES 20
 #define PROJECTILES_ARR_MAX 20
 #define PROXIMITYARRMAX 30 /*canonical name for max mines*/

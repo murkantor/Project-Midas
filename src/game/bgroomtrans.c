@@ -7,12 +7,11 @@ file bgroomtrans.c
 #include "bg.h"
 #include "bgroomtrans.h"
 #include "matrixmath.h"
+#include "port_game.h"
 
-#ifndef TARGET_N64
 #include <stdio.h>  /* GE_ROOM_AUDIT matrix-pool watch (see bg.c) */
 #include <string.h> /* drawn-set change detection */
 static s32 s_MtxPoolInitialized; /* scan is meaningless on BSS-zero arrays */
-#endif
 
 #ifdef VERSION_EU
 #define AMT300 100
@@ -30,18 +29,14 @@ s32 roomIndices[AMT300]; //mtxbufferroom
 s32 roomOwners[AMT300];
 Mtx roomMatrices[AMT300];
 
-#ifndef TARGET_N64
 /* MP fix: each room matrix bakes in one player's view origin, so with split
  * screen a single per-room binding (field_36, unused on PC) got stolen
  * mid-frame and rooms drew displaced; PC keeps one binding per player, and each
  * slot records its owner. */
 #define PORT_MTX_MAXROOMS 512
-static s16 s_RoomMtxIdByPlayer[4][PORT_MTX_MAXROOMS];
+static s16 s_RoomMtxIdByPlayer[MAX_PLAYER_COUNT][PORT_MTX_MAXROOMS];
 static u8 s_RoomSlotPlayer[AMT300];
-#define ROOM_MTXID(room) s_RoomMtxIdByPlayer[get_cur_playernum() & 3][room]
-#else
-#define ROOM_MTXID(room) g_BgRoomInfo[room].field_36
-#endif
+#define ROOM_MTXID(room) s_RoomMtxIdByPlayer[get_cur_playernum() & MAX_PLAYER_MASK][room]
 
 
 /**
@@ -74,10 +69,9 @@ void initializeRoomData(void)
         g_BgRoomInfo[i].field_36 = -1;
     }
 
-#ifndef TARGET_N64
     {
         s32 pl;
-        for (pl = 0; pl < 4; pl++) {
+        for (pl = 0; pl < MAX_PLAYER_COUNT; pl++) {
             for (i = 0; i < PORT_MTX_MAXROOMS; i++) {
                 s_RoomMtxIdByPlayer[pl][i] = -1;
             }
@@ -87,7 +81,6 @@ void initializeRoomData(void)
         }
     }
     s_MtxPoolInitialized = 1;
-#endif
 }
 
 
@@ -114,12 +107,8 @@ void assignRoomIndexToRoomID(int mtx,int room)
     assert(mtxbufferroom[mtx] == -1);
 #endif
 
-#ifndef TARGET_N64
     ROOM_MTXID(room) = (s16)mtx;
-    s_RoomSlotPlayer[mtx] = (u8)(get_cur_playernum() & 3);
-#else
-    g_BgRoomInfo[room].field_36 = mtx;
-#endif
+    s_RoomSlotPlayer[mtx] = (u8)(get_cur_playernum() & MAX_PLAYER_MASK);
     roomIndices[mtx] = room;
 }
 
@@ -137,13 +126,9 @@ void removeRoomIndexFromRoomID(int mtx,int room)
     assert(mtxbufferroom[mtx] == room);
 #endif
 
-#ifndef TARGET_N64
     /* clear the BINDER's map entry, not necessarily the current player's -
      * resetRoomState evicts slots bound by any player */
     s_RoomMtxIdByPlayer[s_RoomSlotPlayer[mtx]][room] = -1;
-#else
-    g_BgRoomInfo[room].field_36 = -1;
-#endif
     roomIndices[mtx] = -1;
 }
 
@@ -181,10 +166,8 @@ s32 findAvailableRoomIndex(void)
         }
     }
 
-#ifndef TARGET_N64
     { /* GE_ROOM_AUDIT: the fallback below overwrites slot 0 without unbinding its old room,
        * which then renders with the wrong matrix (warped rooms); this reports it. */
-        extern s32 portRoomAuditEnabled(void);
         if (portRoomAuditEnabled()) {
             fprintf(stderr,
                     "roomaudit: *** MTX POOL EXHAUSTED (all %d slots busy) - slot 0 (room %d) stomped\n",
@@ -192,7 +175,6 @@ s32 findAvailableRoomIndex(void)
             fflush(stderr);
         }
     }
-#endif
 
     return 0;
 }
@@ -236,7 +218,6 @@ s32 setupRoomTransformationMatrix(s32 room)
 
     mtx = ROOM_MTXID(room);//mtxid
 
-#ifndef TARGET_N64
     /* the pool-exhaustion fallback in findAvailableRoomIndex stomps slot 0
      * without clearing the evicted tenant's binding; treat a binding whose
      * slot now serves another room as unbound (do NOT remove - the slot
@@ -245,7 +226,6 @@ s32 setupRoomTransformationMatrix(s32 room)
         ROOM_MTXID(room) = -1;
         mtx = -1;
     }
-#endif
 
     if ((mtx == -1) || (g_CurrentPlayer->curRoomIndex != roomOwners[mtx]))
     {
@@ -265,12 +245,22 @@ s32 setupRoomTransformationMatrix(s32 room)
     }
     else
     {
+        extern s32 portOrthoActive(void);
+
         roomStatusFlags[mtx] = 0;
         #ifdef DEBUG
         assert(g_BgRoomInfo[room].mtxid == mtx);
         //assert(mtxbufferroom[mtx] == room);
         #endif
-        return mtx;
+        if (!portOrthoActive())
+        {
+            return mtx;
+        }
+        /* PORT: GE_ORTHO map captures (harness_ortho.c) draw every room every
+         * frame, so a cached matrix never aged out: it stayed relative to
+         * where the player was when it was made, and a player who moved after
+         * spawning shifted the whole map (160 units between two Egypt runs).
+         * Recomputed each frame, in its own slot. */
     }
 
     roomOwners[mtx] = g_CurrentPlayer->curRoomIndex;
@@ -293,7 +283,6 @@ s32 setupRoomTransformationMatrix(s32 room)
 }
 
 
-#ifndef TARGET_N64
 /* GE_ROOM_AUDIT draw-time watch: records every room drawn this frame (logged by
  * portRoomMtxDrawnFlush when the set changes) and checks each room matrix at
  * draw time, to tell portal-culling faults from transform faults. */
@@ -301,12 +290,10 @@ static u8 s_DrawnRoomBits[64]; /* 512 rooms / 8 */
 
 static void portRoomMtxCheckAtDraw(s32 roomID, s32 slot)
 {
-    extern s32 portRoomAuditEnabled(void);
     struct player *p;
     f32 ex, ey, ez, dx, dy, dz;
     Mtxf unpacked;
     static u32 lastLogFrameByRoom[64]; /* coarse rate limit, keyed room&63 */
-    extern u32 portRoomAuditGetFrame(void);
     u32 frame;
 
     if (!portRoomAuditEnabled() || !s_MtxPoolInitialized) {
@@ -350,7 +337,6 @@ static void portRoomMtxCheckAtDraw(s32 roomID, s32 slot)
  * whose %d is broken on PC. */
 void portRoomMtxDrawnFlush(u32 frame)
 {
-    extern s32 portRoomAuditEnabled(void);
     static u8 prevBits[64];
     s32 i, count = 0;
 
@@ -378,7 +364,6 @@ void portRoomMtxDrawnFlush(u32 frame)
     memcpy(prevBits, s_DrawnRoomBits, sizeof(prevBits));
     memset(s_DrawnRoomBits, 0, sizeof(s_DrawnRoomBits));
 }
-#endif /* !TARGET_N64 */
 
 
 /**
@@ -391,9 +376,7 @@ Gfx * applyRoomMatrixToDisplayList(Gfx *gdl,int roomID)
     s32 roomIndex;
 
     roomIndex = setupRoomTransformationMatrix(roomID);
-#ifndef TARGET_N64
     portRoomMtxCheckAtDraw(roomID, roomIndex);
-#endif
     gSPMatrix(gdl++, &roomMatrices[roomIndex], G_MTX_MODELVIEW|G_MTX_LOAD|G_MTX_NOPUSH);
     return gdl;
 }
@@ -423,13 +406,11 @@ void getRoomPositionScaledByIndex(s32 roomID, coord3d *scaledPos)
 }
 
 
-#ifndef TARGET_N64
 /* GE_ROOM_AUDIT: per-frame check that the slot-to-room and room-to-slot matrix
  * bindings agree (a mismatch means a room draws with another room's matrix),
  * plus a once-a-second slot-occupancy log to spot pool leaks. */
 void portRoomMtxAuditScan(u32 frame)
 {
-    extern s32 getMaxNumRooms(void);
     s32 i;
     s32 inuse = 0;
     s32 maxrooms = getMaxNumRooms();
@@ -462,7 +443,7 @@ void portRoomMtxAuditScan(u32 frame)
     /* reverse direction: per-player bindings pointing at slots that disown them */
     {
         s32 pl;
-        for (pl = 0; pl < 4; pl++) {
+        for (pl = 0; pl < MAX_PLAYER_COUNT; pl++) {
             for (i = 1; i < maxrooms; i++) {
                 s32 mtx = s_RoomMtxIdByPlayer[pl][i];
 
@@ -564,5 +545,4 @@ void portRoomMtxAuditScan(u32 frame)
 
     fflush(stderr);
 }
-#endif /* !TARGET_N64 */
 

@@ -33,18 +33,18 @@
 #include <random.h>
 #include <snd.h>
 #include <ultra64.h>
+#include "port_game.h"
+#include "game_internal.h"
 
 // hack? used to match as called with 2 args, but decompiled code takes 1
 extern s32 objectiveGetStatus_WEAK(s32 objectiveNum, s32);
 
-#ifndef TARGET_N64
 /* PORT: GE_AIDBG=1 traces every AI list switch and AI PRINT (chrnum, list id,
  * resolved pointer), to find which code parks a chr in m_DeadAI and whether
  * ailistFindById() resolved the id. Added while debugging Natalya never
  * reacting to Bond in Archives. */
 s32 portAiDbg(void)
 {
-    extern char *getenv(const char *);
     static s32   on = -1;
     if (on < 0)
     {
@@ -52,7 +52,6 @@ s32 portAiDbg(void)
     }
     return on;
 }
-#endif
 
 // bss
 /**
@@ -75,18 +74,14 @@ void       audioPlayFromProp2(s32 slot)
         if (sfx->pos)
         {
             sfx->Volume = sub_GAME_7F0539E4(sfx->pos);
-#ifndef TARGET_N64
             portSndApplyPan(sfx->state, sfx->pos);
-#endif
         }
         else
         {
             if (sfx->Obj && sfx->Obj->prop)
             {
                 sfx->Volume = sub_GAME_7F0539E4(&sfx->Obj->runtime_pos);
-#ifndef TARGET_N64
                 portSndApplyPan(sfx->state, &sfx->Obj->runtime_pos);
-#endif
             }
         }
 
@@ -1134,7 +1129,7 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     else if (AircraftEntityp)
                     {
                         zero = 0; // debug value maybe?
-                        modelSetAnimation(AircraftEntityp->model, animation_table_ptrs2[anim_id], zero, startframe, 0.5f, (s32)ai->INTERPOL_TIME60);
+                        modelSetAnimation(AircraftEntityp->model, (struct ModelAnimation *)(uintptr_t)(u32)animation_table_ptrs2[anim_id], zero, startframe, 0.5f, (s32)ai->INTERPOL_TIME60);
                         if (endframe >= 0)
                         {
                             modelSetAnimEndFrame(AircraftEntityp->model, endframe);
@@ -2146,7 +2141,23 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                 {
                     AiIFBondInRoomWithPadRecord *ai     = AiListp + Offset;
                     u16                          pad_id = ntohs(ai->PAD);
-                    if (check_if_actor_is_at_preset(ChrEntityp, pad_id))
+                    /* GE_BONDINPAD=<pad>[,seat[,frame]] (soak harness): that pad's room
+                     * test passes (for that player only, from that g_GlobalTimer on) - Facility's Dr. Doak
+                     * spawn waits on Bond in the bathroom below the vent */
+                    static s32 harnesspad = -2;
+                    static s32 harnessseat = -1;
+                    static s32 harnessafter = 0;
+                    if (harnesspad == -2)
+                    {
+                        const char *e = getenv("GE_BONDINPAD");
+                        harnesspad = -1;
+                        if (e != NULL)
+                        {
+                            sscanf(e, "%d,%d,%d", &harnesspad, &harnessseat, &harnessafter);
+                        }
+                    }
+                    if ((harnesspad >= 0 && pad_id == harnesspad && (harnessseat < 0 || get_cur_playernum() == harnessseat) && g_GlobalTimer >= harnessafter)
+                        || check_if_actor_is_at_preset(ChrEntityp, pad_id))
                     {
     #ifdef ENABLE_LOG
                         osSyncPrintf("BOND IN ROOM\n");
@@ -2387,6 +2398,11 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     if (obj && obj->prop)
                     {
                         TICKOP op = propPickupByPlayer(obj->prop, FALSE);
+                        if (portCoopActive())
+                        {   /* the hand-over a script makes (Facility's decoder from Doak): to whom */
+                            printf("ge: coop: t=%d bond_collect_object tag %d -> player %d op %d (parent %p)\n", g_GlobalTimer,
+                                   (int) ai->OBJECT_TAG, get_cur_playernum() + 1, (int) op, (void *) obj->prop->parent);
+                        }
                         propExecuteTickOperation(obj->prop, op);
                     }
                     Offset += sizeof(AiBondCollectObjectRecord);
@@ -3361,15 +3377,12 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     }
         #endif
     #endif
-#ifndef TARGET_N64
                     if (portAiDbg())
                     {
-                        extern int printf(const char *, ...);
                         AIRecord *dbg = AiListp + Offset;
                         printf("ge: ai: chr %d PRINT %s\n",
                                ChrEntityp ? ChrEntityp->chrnum : -1, (char *) dbg->val);
                     }
-#endif
                     Offset += chraiitemsize(AiListp, Offset);
                     break;
                 }
@@ -3600,15 +3613,12 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                                 case ITEM_TASER:
 
                                     prop = chrGiveWeapon(ChrEntityp, PROP_CHRROCKETLAUNCH, ITEM_ROCKETLAUNCH, flags);
-#ifndef TARGET_N64
                                     {
-                                        extern s32 portTrueEnemyRocketsEnabled(void);
                                         if (portTrueEnemyRocketsEnabled())
                                         {
                                             break;
                                         }
                                     }
-#endif
                                     //! Bug, No Break! relying on chrGiveWeapon checking weapon already given
                                 case ITEM_TIMEDMINE:
                                 case ITEM_PROXIMITYMINE:
@@ -4109,6 +4119,9 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                         countdownTimerSetVisible(16, FALSE);
                     }
                     is_timer_active = FALSE;
+                    {
+                        portExitDbgNote(0, 0, 0);   /* GE_EXITDBG */
+                    }
                     Offset += sizeof(AiBondDisableControlRecord);
                     break;
                 }
@@ -4332,6 +4345,11 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
                     g_ForceBondMoveOffset.x           = ai->X_SPEED60;
                     g_ForceBondMoveOffset.y           = 0;
                     g_ForceBondMoveOffset.z           = ai->Z_SPEED60;
+                    {
+                        portExitDbgNote(1, (s32) ai->X_SPEED60, (s32) ai->Z_SPEED60);   /* GE_EXITDBG */
+                    }
+                    /* CO-OP: the walk is the script's player's alone (bondviewFrozenMoveBond) */
+                    g_PortForceMoveSeat = get_cur_playernum();
                     Offset += sizeof(AiBondSetLockedVelocityRecord);
                     break;
                 }
@@ -4609,3 +4627,4 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
     osSyncPrintf("SERIOUS AI ERROR!!!!!! Null ailist!\n");
 #endif
 } // ai()
+

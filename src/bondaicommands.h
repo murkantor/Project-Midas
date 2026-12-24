@@ -252,7 +252,7 @@
 #    define AI_ERR_NOTSUB (GAILIST_DEAD_AI)
 #    define AI_ERR_NOTCHR (GAILIST_DEAD_AI)
 #    define AI_ERR_NO_THIS 1
-#elif !defined(TARGET_N64)
+#else
 /* PORT: GCC rejects IDO's comma-expression "error banner" constants in static
  * initializers, so use their value (the trailing 1) directly to keep the
  * compiled-in setup bytes equal to the N64 data. */
@@ -260,12 +260,6 @@
 #    define AI_ERR_NOTSUB (1)
 #    define AI_ERR_NOTCHR (1)
 #    define AI_ERR_NO_THIS (1)
-#else
-#    define AI_ERR_SUB (('E','R','R','O','R',':',' ','A','I','_','L','I','S','T',' ','I','S',' ','A',' ','S','U','B','R','O','U','T','I','N','E',' ','O','R',' ','N','O','T',' ','F','O','R',' ','C','H','R'), 1)
-#    define AI_ERR_NOTSUB (('E','R','R','O','R',':',' ','A','I','_','L','I','S','T',' ','N','O','T',' ','A',' ','S','U','B','R','O','U','T','I','N','E',' ','O','R',' ','N','O','T',' ','F','O','R',' ','C','H','R'), 1)
-#    define AI_ERR_NOTCHR (('E','R','R','O','R',':',' ','A','I','_','L','I','S','T',' ','N','O','T',' ','F','O','R',' ','C','H','R'), 1)
-#    define AI_ERR_NO_THIS ((('E','R','R','O','R',':',' ','C','a','n','n','o','t',' ','C','a','l','l',' ','A','I','_','L','I','S','T',' ','w','i','t','h','o','u','t',' ','d','e','f','i','n','i','n','g',' ','T','H','I','S',' ','f','o','r',' ','r','e','t','u','r','n'),1))\
-
 #endif
 
 
@@ -280,19 +274,6 @@
  * eg
  * #define SETUPSUBROUTINES(ID) (ID == ACTIVATE_OBJECT) |\
  */
-#ifdef TARGET_N64
-#define isSubroutine(ID) ((ID == GAILIST_PLAY_IDLE_ANIMATION) |\
-                            (ID == GAILIST_BASH_KEYBOARD) | \
-                            (ID == GAILIST_ATTACK_BOND) | \
-                            (ID == GAILIST_RUN_TO_BOND) | \
-                            (ID == GAILIST_STARTLE_AND_RUN_TO_BOND) | \
-                            (ID == GAILIST_WAIT_ONE_SECOND) \
-                            IF(NOT(DEFINED(SETUPSUBROUTINES(ID))))\
-                            (\
-                                | SETUPSUBROUTINES(ID)\
-                            ))\
-
-#else
 /* PC port: the CPPLib DEFINED() trick pastes ")" with "_", an invalid token
  * GCC rejects. Setups define SETUPSUBROUTINES before including this header
  * (see comment above), so an include-time ifdef is equivalent. */
@@ -309,7 +290,7 @@
  * header, so GCC (unlike IDO) can't see it and CALL()'s guard silently compiled
  * to AI_ERR_NOTSUB, sending e.g. Natalya in Archives straight to her dead AI
  * list. Accepting any chr-list id keeps the bytes equal to the ROM; only the
- * compile-time "is a subroutine" check is lost (TARGET_N64 above keeps it). */
+ * compile-time "is a subroutine" check is lost. */
 #define isSubroutine(ID) ((ID == GAILIST_PLAY_IDLE_ANIMATION) |\
                             (ID == GAILIST_BASH_KEYBOARD) | \
                             (ID == GAILIST_ATTACK_BOND) | \
@@ -317,7 +298,6 @@
                             (ID == GAILIST_STARTLE_AND_RUN_TO_BOND) | \
                             (ID == GAILIST_WAIT_ONE_SECOND) | \
                             isChrAIListID(ID))
-#endif
 #endif
 
 
@@ -900,7 +880,6 @@ IF_VA(NOT(IS_EMPTY(CASE_VAL0)))(IF_VA(NOT(IS_EMPTY(CASE_VAL1)))(BREAK(FAIL_LBL) 
 
 #include "aicommands2.h"
 
-#ifndef TARGET_N64
 /* PC port: the generated CALL (aicommands2.h) expands to a doubled comma,
  * which IDO silently drops but GCC rejects. Redefine CALL with the trailing
  * comma moved into the THIS-undefined branch (_AI_CALL_NO_THIS); byte output is
@@ -909,7 +888,6 @@ IF_VA(NOT(IS_EMPTY(CASE_VAL0)))(IF_VA(NOT(IS_EMPTY(CASE_VAL1)))(BREAK(FAIL_LBL) 
 #define _AI_CALL_NO_THIS AI_ERR_NO_THIS ,
 #define CALL(AI_LIST_ID) \
                                   IF_ELSE (  DEFINED (  THIS )                     )  (  _AI_CALL_NO_THIS   )  (  (                    SetReturnAiList(THIS)SetChrAiList(CHR_SELF, (!isBGAIListID(AI_LIST_ID) && isSubroutine(AI_LIST_ID) ? AI_LIST_ID : AI_ERR_NOTSUB)) )  )
-#endif
 
 #if 1
 

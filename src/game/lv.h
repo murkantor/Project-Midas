@@ -47,9 +47,7 @@ extern s32 g_ClockTimer;
 extern s32 g_GlobalTimer;
 extern f32 g_GlobalTimerDelta;
 extern s32 g_GlobalTickCount;
-#ifndef TARGET_N64
 extern s32 g_PortTickSerial; /* +1 every lvlTick, sub-ticks included (door ring once-per-tick gate) */
-#endif
 extern u32 *ptr_font_DL;
 extern s32 dword_CODE_bss_8008C264;
 extern s32 dword_CODE_bss_8008C268;

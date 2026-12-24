@@ -9,13 +9,11 @@
 #include "dyn.h"
 #include "memp.h"
 #include <macro.h>
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bondview_r.h"
 
 #ifndef DEBUG
-    #ifdef TARGET_N64
-        #define osSyncPrintf()
-    #else
         #define osSyncPrintf(...) /* PC: gcc requires variadic for arg'd calls */
-    #endif
 #endif
 
 //i belong in a header, probably to another file

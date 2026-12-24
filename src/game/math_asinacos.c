@@ -1,5 +1,13 @@
 #include <ultra64.h>
 
+/* PORT: not exported, see PORT_NOEXPORT in src/str.c (this s16 acos/asin
+ * replaced libm's double ones for every shared library in the process) */
+#if defined(__ELF__)
+#define PORT_NOEXPORT __attribute__((visibility("hidden")))
+#else
+#define PORT_NOEXPORT
+#endif
+
 //data 
 //D:80032320
 u16 table_1[] = {
@@ -66,7 +74,7 @@ static s32 sub_GAME_7F05AB70(s32 arg0)
     return first - dd;
 }
 
-u16 acos(s16 arg0)
+PORT_NOEXPORT u16 acos(s16 arg0)
 {
     s32 phi_a0;
 
@@ -89,7 +97,7 @@ u16 acos(s16 arg0)
     return (u16)phi_a0;
 }
 
-s16 asin(s16 arg0)
+PORT_NOEXPORT s16 asin(s16 arg0)
 {
     s32 temp_v0;
     s32 phi_a0;

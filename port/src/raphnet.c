@@ -28,6 +28,7 @@
  * use SDL_hid_*, whose hidraw enumeration is unfiltered.
  */
 #include <stdio.h>
+#include <stdlib.h> /* getenv, atexit: SDL3's SDL_stdinc.h no longer pulls it in */
 #include <ultra64.h>
 
 /* NO SDL.h in the Windows branch: SDL_stdinc pulls the repo's
@@ -35,13 +36,13 @@
  * strlen declarations (known conflict). The Win32 HID transport needs
  * nothing from SDL anyway. */
 #ifndef _WIN32
-#include <SDL.h>
+#include <SDL3/SDL.h>
+extern void *memset(void *, int, size_t); /* SDL_memset is memset; the freestanding string.h lacks it */
 #endif
 
 #define RAPHNET_VID          0x289B
 #define RQ_RAW_SI_COMMAND    0x80
 #define RQ_SUSPEND_POLLING   0x03
-#define RQ_SET_VIBRATION     0x07
 #define N64_GET_STATUS       0x01
 #define RAPHNET_MAX_CHAN     2
 #define RAPHNET_REPORT     63   /* v3.4+; opening pre-3.4 falls back to 40 */
@@ -108,6 +109,14 @@ __declspec(dllimport) BOOLEAN __stdcall HidD_SetFeature(HANDLE h, PVOID buf, ULO
 __declspec(dllimport) BOOLEAN __stdcall HidD_GetFeature(HANDLE h, PVOID buf, ULONG len);
 
 static HANDLE s_Dev = INVALID_HANDLE_VALUE;
+/* Port-Netplay: cross-process RAW claim (Netplay-Boredom round 8, "the
+ * pulse"). Claimed ONCE per process on the first open attempt and held for
+ * the process lifetime - never re-waited on the reopen/health path, which
+ * runs on the raphnet worker thread (mutex ownership is per THREAD, so a
+ * re-claim from there would read our own main-thread claim as "another
+ * instance"). */
+static HANDLE s_SessionMutex = NULL;
+static int s_SessionMutexTried = 0;
 
 static int raphnetSendFeature(const u8 *buf, int len)
 {
@@ -137,6 +146,30 @@ static int raphnetOpen(void)
         return s_Dev != INVALID_HANDLE_VALUE;
     }
     s_Tried = 1;
+
+    /* Cross-process exclusivity: the device is opened FILE_SHARE_*, so a
+     * second instance (loopback netplay testing) can open the SAME vendor
+     * interface and the two processes' SetFeature/GetFeature pairs
+     * interleave - each side then reads the other's responses part of the
+     * time and input "pulses" (Murk round 8). First instance claims the
+     * session mutex and keeps it for its lifetime; later instances skip
+     * RAW entirely and fall back to keyboard/SDL. */
+    if (!s_SessionMutexTried)
+    {
+        s_SessionMutexTried = 1;
+        s_SessionMutex = CreateMutexA(NULL, FALSE, "ge_raphnet_raw_session");
+        if (s_SessionMutex != NULL && WaitForSingleObject(s_SessionMutex, 0) != WAIT_OBJECT_0)
+        {
+            CloseHandle(s_SessionMutex);
+            s_SessionMutex = NULL;
+            fprintf(stderr, "ge: raphnet: RAW owned by another ge instance - skipping\n");
+            return 0;
+        }
+    }
+    else if (s_SessionMutex == NULL)
+    {
+        return 0; /* lost the claim at boot - stay off the RAW path */
+    }
 
     HidD_GetHidGuid(&hidGuid);
     devs = SetupDiGetClassDevsA(&hidGuid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -210,6 +243,23 @@ static int raphnetOpen(void)
         s_Dev = INVALID_HANDLE_VALUE;
     }
     SetupDiDestroyDeviceInfoList(devs);
+    if (s_Dev != INVALID_HANDLE_VALUE && s_SessionMutexTried == 1)
+    {
+        /* the first attempt found the adapter: the claim is kept for the
+         * session. Without this the release below also ran on the worker
+         * thread's first failed REOPEN (the adapter unplugged), dropped the
+         * claim, and every later open returned 0 - no replug recovery. */
+        s_SessionMutexTried = 3;
+    }
+    if (s_Dev == INVALID_HANDLE_VALUE && s_SessionMutex != NULL && s_SessionMutexTried == 1)
+    {
+        /* no adapter after all on the FIRST (main-thread) attempt - free the
+         * claim for other instances. Reopen attempts keep whatever we hold. */
+        ReleaseMutex(s_SessionMutex);
+        CloseHandle(s_SessionMutex);
+        s_SessionMutex = NULL;
+        s_SessionMutexTried = 2; /* released: a later reopen must not re-claim from a worker thread */
+    }
     return s_Dev != INVALID_HANDLE_VALUE;
 }
 
@@ -248,7 +298,7 @@ static void raphnetCloseDev(void)
 }
 
 /* ==== other hosts: SDL's hidapi ========================================== */
-#elif SDL_VERSION_ATLEAST(2, 0, 18)
+#else
 
 #define RN_MEMSET SDL_memset
 #define RN_MEMCPY SDL_memcpy
@@ -290,10 +340,16 @@ static int raphnetOpen(void)
         }
         return 0;
     }
+    /* SDL3 lists only joystick-class interfaces by default; the RAW protocol
+     * answers on the adapter's vendor-defined one, so list everything. */
+    SDL_SetHint(SDL_HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS, "0");
     list = SDL_hid_enumerate(RAPHNET_VID, 0);
+    /* only for this call: SDL's own joystick scan reads the hint too, and the
+     * default keeps it off devices with bad drivers */
+    SDL_ResetHint(SDL_HINT_HIDAPI_ENUMERATE_ONLY_CONTROLLERS);
     for (d = list; d != NULL; d = d->next)
     {
-        s_Dev = SDL_hid_open_path(d->path, 0);
+        s_Dev = SDL_hid_open_path(d->path);
         if (s_Dev == NULL)
         {
             if (s_OpenRetries <= 1)
@@ -353,20 +409,6 @@ static void raphnetCloseDev(void)
         s_Dev = NULL;
     }
 }
-
-#else /* SDL too old, no backend */
-
-static int raphnetSendFeature(const u8 *buf, int len) { (void) buf; (void) len; return -1; }
-static int raphnetGetFeature(u8 *buf, int len) { (void) buf; (void) len; return -1; }
-static int raphnetOpen(void) { return 0; }
-static int raphnetIsOpen(void) { return 0; }
-static void raphnetCloseDev(void) {}
-#define RN_TICKS() 0u
-#define RN_USEC() 0ull
-static void rnNopDelay(int ms) { (void) ms; }
-#define RN_MEMSET(d, v, n) ((void) 0)
-#define RN_MEMCPY(d, s, n) ((void) 0)
-#define RN_DELAY(ms) rnNopDelay(ms)
 
 #endif
 

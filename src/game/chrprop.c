@@ -1,4 +1,5 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <assert.h>
 #include <bondgame.h>
 #include <bondtypes.h>
@@ -36,6 +37,9 @@
 #include "objective_status.h"
 #include "stan.h"
 #include "tex.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "lightfixture.h"
+#include "port_game.h"
 
 
 // bss
@@ -422,16 +426,11 @@ void chrpropDetach(PropRecord* prop) {
 }
 
 
-#ifndef TARGET_N64
 /* PORT: a model's translucent pass is authored for submission order (parts
  * back-to-front), but the renderer's deferred transparency pass re-sorts per
  * triangle and drew e.g. the Depot chair stem over its seat. So bracket every
- * model's alpha pass as one sort group (G_DXLU_GROUP_EXT, gfx_pc.cpp): order
+ * model's alpha pass as one sort group (PORT_DXLU_GROUP, port_gbiex.h): order
  * inside is kept and the model sorts as a unit at its mean depth. */
-#define PORT_DXLU_GROUP(gdl, mode) do { (gdl)->words.w0 = (u32) 0x49 << 24 /* G_DXLU_GROUP_EXT */; (gdl)->words.w1 = (mode); (gdl)++; } while (0)
-#else
-#define PORT_DXLU_GROUP(gdl, mode) do { } while (0)
-#endif
 
 /**
  * Address: 7F03A62C
@@ -441,6 +440,66 @@ Gfx *chrpropRender(Gfx * gdl, PropRecord *prop, s32 withalpha)
     u8 type;
 
     type = prop->type;
+
+    {   /* PORT: GE_ORTHO map captures (harness_ortho.c) show the level, not
+         * who is in it: no guards, no player, no explosions or smoke (Dam's
+         * player at the start came out as a starburst over the start tile) */
+        extern s32 portOrthoActive(void);
+
+        if (portOrthoActive())
+        {
+            if (type != PROP_TYPE_OBJ && type != PROP_TYPE_DOOR && type != PROP_TYPE_WEAPON)
+            {
+                return gdl;
+            }
+            /* ...nor what drives or flies around it (Dam's two start trucks
+             * drew as a 3000-unit slab across the start) */
+            if (prop->obj != NULL && (prop->obj->type == PROPDEF_VEHICHLE || prop->obj->type == PROPDEF_AIRCRAFT
+                                      || prop->obj->type == PROPDEF_TANK))
+            {
+                return gdl;
+            }
+            {   /* ...nor objects far from the shot's tile: with every object on screen
+                 * (propobj.c posIsOnScreen) one far away - in a room as big as Dam's
+                 * lake, which the room cull lets through - overflowed s15.16 about
+                 * the camera into starburst fans */
+                extern void portOrthoTile(f32 *cx, f32 *cz, f32 *hw);
+                f32 cx, cz, hw;
+
+                portOrthoTile(&cx, &cz, &hw);
+                hw += 3000.0f;
+                if (prop->pos.x < cx - hw || prop->pos.x > cx + hw || prop->pos.z < cz - hw || prop->pos.z > cz + hw)
+                {
+                    return gdl;
+                }
+            }
+            {   /* GE_ORTHOOBJY="lo,hi" (mapall's objects pass): only objects whose position
+                 * lies in a layer's height range - each object drawn whole, with its layer */
+                static s32 init;
+                static f32 lo = -1.0e9f, hi = 1.0e9f;
+
+                if (!init)
+                {
+                    const char *e = getenv("GE_ORTHOOBJY");
+
+                    init = 1;
+                    if (e != NULL)
+                    {
+                        sscanf(e, "%f,%f", &lo, &hi);
+                    }
+                }
+                if (prop->pos.y < lo || prop->pos.y >= hi)
+                {
+                    return gdl;
+                }
+                if (type == PROP_TYPE_DOOR && getenv("GE_ORTHOOBJONLY") != NULL)
+                {   /* doors come with their layer's own capture: drawn with no top cut,
+                     * Dam's security gate came out as a starburst */
+                    return gdl;
+                }
+            }
+        }
+    }
 
     if (type == PROP_TYPE_CHR)
     {
@@ -1644,6 +1703,7 @@ void chraiCheckUseHeldItem(s32 hand)
 /**
  * Address 0x7F03C294.
 */
+
 void chraiCheckUseHeldItems(void)
 {
     chraiCheckUseHeldItem(GUNRIGHT);
@@ -3085,6 +3145,10 @@ void roomGetProps(s32 *rooms)
     s32 room;
     s32 i;
     s32 j;
+    /* PORT: a mark per propnum replaces the "already in the list" scan, which made each call
+     * quadratic in the props of the rooms. The list and its order are unchanged. */
+    static u8 seen[MAX_PROPS];
+    s16 *ptr;
 
     room = *rooms;
 
@@ -3104,17 +3168,12 @@ void roomGetProps(s32 *rooms)
 
                 if (propnum >= 0)
                 {
-                    // Check if it's in the list already
-                    s16 *ptr = ptr_list_object_lookup_indices;
-
-                    while (ptr < writeptr)
+                    /* PORT: the list holds PTR_LIST_OBJECT_LOOKUP_INDICES_LEN entries with its -1; past that,
+                     * props are left out rather than written over the memory that follows it. */
+                    if (propnum < MAX_PROPS && !seen[propnum]
+                        && writeptr < ptr_list_object_lookup_indices + PTR_LIST_OBJECT_LOOKUP_INDICES_LEN - 1)
                     {
-                        if (*ptr == propnum) { break; }
-                        ptr++;
-                    }
-
-                    if (ptr == writeptr)
-                    {
+                        seen[propnum] = 1;
                         // Prop is not in the list, so insert it
                         *writeptr = propnum;
                         writeptr++;
@@ -3127,6 +3186,11 @@ void roomGetProps(s32 *rooms)
 
         rooms++;
         room = *rooms;
+    }
+
+    for (ptr = ptr_list_object_lookup_indices; ptr < writeptr; ptr++)
+    {
+        seen[*ptr] = 0;
     }
 
     *writeptr = -1;
@@ -3688,10 +3752,6 @@ void sub_GAME_7F03ECC0(f32 x1, f32 x2, f32 y1, f32 y2, f32 z1, f32 z2, Mtxf *m, 
 filterloop:
     if ((((i != minxi) && (i != maxxi)) && (i != maxzi)) && (i != minzi))
     {
-#ifdef TARGET_N64
-        rem[cnt] = i;
-        cnt++;
-#else
         /* when extreme indices coincide (axis-aligned boxes) more than 4
          * corners survive the filter and rem[4] overflows (sanitizer catch
          * #9). Downstream reads only rem[0..3], so keeping the first four
@@ -3701,7 +3761,6 @@ filterloop:
             rem[cnt] = i;
             cnt++;
         }
-#endif
     }
 
     i++;

@@ -7,10 +7,10 @@
   ---------------------------------------------------------------------*/
 
 #include <ultra64.h>
-#ifndef TARGET_N64
-#include <stdio.h> /* GE_DUMP_BOND glass hit-path probes */
+#include "port_util.h" /* portEnv*: cached environment switches */
+#include <stdio.h>
 #include <stdlib.h>
-#endif
+#include <stdarg.h>
 #include <math.h>
 #include <PR/libaudio.h>
 #include <assets/oddtextures.h>
@@ -54,12 +54,24 @@
 #include "tex.h"
 #include "textrelated.h"
 #include "vtxstore.h"
-#ifndef TARGET_N64
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "chrObjRandom.h"
+#include "debugmenu_handler.h"
+#include "dyn.h"
+#include "front.h"
+#include "loadobjectmodel.h"
+#include "othermodemicrocode.h"
+#include <string.h>
+#include "cartconst.h"     /* CART_ITEMSW: the pickup text's item switch as this cart's table has it */
+#include "port_game.h"
+#include "game_internal.h"
 #include "frametiming.h"   /* portAnimTicks / portLagStep: sub-field smoothing */
 #include "cheat.h"         /* cheatIsActive(CHEAT_PORT_UNLOCK_DOORS) - propdoorInteract */
+#include "port_hostptr.h"  /* PORT_IS_HOST_ADDR32 - the served monitor scripts' jump targets */
+#include "port_gbiex.h"    /* PORT_DXLU_GROUP: the no-split bracket round a prop with glued bullet holes */
 extern s32 g_PortFadeDbg;  /* the fade diagnostic (cl_fadedbg), defined beside posIsOnScreen */
 static void portFadeNote(PropRecord *prop, s32 state, s32 alpha, f32 foga);
-#endif
+extern s32 portPickupAnyPitch(void);   /* video.c [display] pickup_any_pitch; weak 0 */
 
 
 #if defined(VERSION_JP) || defined(VERSION_EU)
@@ -68,12 +80,10 @@ static void portFadeNote(PropRecord *prop, s32 state, s32 alpha, f32 foga);
 #define MONITOR_TIMER_DELTA g_GlobalTimerDelta
 #endif
 
-#ifndef TARGET_N64
 /* Monitor scripts count their pauses in whole fields, so their scrolls must too or
  * one-field steps smear across sub-ticks and drift from the pauses (murkantor/Project-Midas#27). */
 #undef MONITOR_TIMER_DELTA
 #define MONITOR_TIMER_DELTA ((portTickHz() != 60) ? (f32) g_ClockTimer : g_GlobalTimerDelta)
-#endif
 
 #if defined(VERSION_JP)
 #define OBJECT_INTERACTION_TIMER_DELTA g_JP_GlobalTimerDelta
@@ -98,6 +108,12 @@ static void portFadeNote(PropRecord *prop, s32 state, s32 alpha, f32 foga);
 
 //Horizontal friction applied when projectile is sliding.
 #define PROJECTILE_FRICTION_FACTOR      0.9f
+
+/* Landed grenade brake cadence for live play, in fields per frame; vanilla used
+ * the frame's own delta on every field of the slide, which tied the slide length
+ * to frame rate. 3.0 matches the N64's roughly 20 fps frame, the same as
+ * gunfire.c's PLAYER_LAUNCH_CADENCE, where 60Hz PC play would be 1.0. */
+#define GRENADE_SLIDE_CADENCE           3.0f
 
 #if defined(VERSION_EU)
 
@@ -189,6 +205,9 @@ static void portFadeNote(PropRecord *prop, s32 state, s32 alpha, f32 foga);
 /* 0x80030AF4 */ s32 g_RemoteMineOwnerTriggerFlag = 0;
 /* 0x80030AF8 */ s32 g_NextWeaponSlot = 0; // numbers between 0 and 30
 /* 0x80030AFC */ s32 g_NextHatSlot = 0;
+/* PORT: the live weapon / hat pool sizes (chrai.h), latched per stage by initobjects.c */
+s32 g_PortWeaponSlots = VANILLA_WEAPON_SLOTS;
+s32 g_PortHatSlots = VANILLA_HAT_SLOTS;
 /* 0x80030B00 */ ObjectRecord *g_LevelLoadPropSwitch = NULL;
 /* 0x80030B04 */ LockDoorRecord *g_LevelLoadPropLockDoor = NULL;
 /* 0x80030B08 */ ObjectRecord *g_LevelLoadPropSafeItem = NULL;
@@ -205,7 +224,7 @@ static void portFadeNote(PropRecord *prop, s32 state, s32 alpha, f32 foga);
 */
 f32 g_SoloAmmoMultiplier = 1.0;
 
-extern struct ModelAnimation *animation_table_ptrs2[];
+extern s32 animation_table_ptrs2[];
 
 struct tvcmd {
     u32 type;
@@ -240,6 +259,9 @@ void doorDeactivatePortal(DoorRecord *door);
 void doorSetOpenState(DoorRecord *door, s32 state);
 s32  sub_GAME_7F053894(coord3d *pos, f32 low, f32 high);
 void sub_GAME_7F053A3C(DoorRecord *door);
+static s32 portCoopSensorsOn(void);                 /* Co-Op cameras / proximity mines (objTick's helpers) */
+static s32 portProxMineCoopTriggered(PropRecord *prop);
+static void portProxMineDbgVanilla(PropRecord *prop, s32 triggered);
 
 // End forward declarations.
 
@@ -592,18 +614,13 @@ void lerp_rgba_s32_with_rgba_f32(rgba_s32* dest, s32 enable, rgba_f32* src)
 {
     if (enable == 1)
     {
-#ifndef TARGET_N64
         /* PORT: Rare's lerp left distant props brighter than the fogged walls
          * behind them, so compose this RDP fog colour (G_RM_FOG_PRIM_A) to give
          * the prop the room fog F at its depth, with sA = dest->a:
          *   fogA = sA + F(1 - sA), FOGRGB = ((1 - F) sA shade + F fog) / fogA
          * GE_PROPFOG_LERP=1 restores Rare's lerp. */
-        extern char *getenv(const char *);
         static int rarelerp = -1;
-        if (rarelerp < 0)
-        {
-            rarelerp = getenv("GE_PROPFOG_LERP") != NULL;
-        }
+        portEnvSet("GE_PROPFOG_LERP", &rarelerp);
         if (!rarelerp)
         {
             f32 fogf = src->a;
@@ -639,7 +656,6 @@ void lerp_rgba_s32_with_rgba_f32(rgba_s32* dest, s32 enable, rgba_f32* src)
             if (dest->a > 255) dest->a = 255;
             return;
         }
-#endif
         src->r *= 255.0f;
         src->g *= 255.0f;
         src->b *= 255.0f;
@@ -847,7 +863,7 @@ void sub_GAME_7F04088C(ObjectRecord *baseobj, struct coord3d *pos, Mtxf *matrix,
     {
         ObjectRecord *roomObj;
         f32 distfromTileCenter;
-        f32 byrefA;
+        struct rect4f *byrefA; /* PORT: receives the polygon pointer, 8 bytes on x64 */
         f32 byrefB;
         f32 byrefC;
         f32 byrefD;
@@ -1462,8 +1478,6 @@ bool projectileTestObjectCollisionRecursive(ObjectRecord *obj, coord3d *worldRay
 
     return found;
 }
-
-
 
 
 bool sub_GAME_7F041BB8(ChrRecord *chr, coord3d *arg1, coord3d *arg2, f32 arg3, coord3d *arg4, coord3d *arg5, coord3d *arg6, coord3d *arg7, f32 *arg8) {
@@ -2101,20 +2115,17 @@ s32 sub_GAME_7F042EB4(struct ObjectRecord *arg0, f32 *arg1, struct coord3d *arg2
  * offsets: 077A48, 7F042F18
  * (copied from Perfect Dark)
  */
-#ifndef TARGET_N64
 /* Set by chrlvApplySpeed around its call: chr steering runs once per whole
  * field, so field-paced callers integrate the action tick's whole fields rather
  * than portAnimTicks() (which made guards under-turn and drift off patrol paths
  * at high tick rates). Per-tick callers (doors, lifts, autoguns) keep sub-field
  * smoothing; at tickhz 60 and in demo replay both are the same. */
 s32 g_portApplySpeedFieldPaced; /* 2 = step exactly one whole field */
-#endif
 
 void chrobjApplySpeed(f32 *openPosition, f32 maxFrac, f32 *speedPtr, f32 accel, f32 decel, f32 maxSpeed)
 {
     f32 speed = *speedPtr;
     s32 i;
-#ifndef TARGET_N64
     /* Sub-field smoothing: whole fields step exactly as vanilla (s == 1),
      * then one trailing step scaled by the fractional remainder, so doors
      * and lifts move every tick instead of only on field ticks. */
@@ -2124,16 +2135,10 @@ void chrobjApplySpeed(f32 *openPosition, f32 maxFrac, f32 *speedPtr, f32 accel, 
     f32 frac = ticks - (f32) whole;
     s32 steps = whole + ((frac > 0.0f) ? 1 : 0);
 #define SPD(x) ((x) * s)
-#else
-#define steps g_ClockTimer
-#define SPD(x) (x)
-#endif
 
     for (i = 0; i < steps; i++)
     {
-#ifndef TARGET_N64
         f32 s = (i < whole) ? 1.0f : frac;
-#endif
         f32 limit = speed * speed * 0.5f / decel;
         f32 distRemaining = maxFrac - *openPosition;
         if (distRemaining > 0.0f)
@@ -2215,9 +2220,6 @@ void chrobjApplySpeed(f32 *openPosition, f32 maxFrac, f32 *speedPtr, f32 accel, 
 #undef SPD
 #undef steps
 }
-
-
-
 
 
 /**
@@ -2493,7 +2495,15 @@ ModelRenderData D_80030B34 = {NULL,
                                       CULLMODE_BOTH};
 
 
-
+#if IS_64_BIT
+/* A 64-bit compiler cannot truncate a symbol address into a u32 initializer,
+ * so jump targets start as 0 and portMonAnimFixup writes the pinned 32-bit
+ * address before the first monitor runs (32-bit builds verify the same table). */
+#undef MONJUMPTO
+#undef MONJUMPCHANCE
+#define MONJUMPTO(p) 0x9, 0
+#define MONJUMPCHANCE(p, x) 0xA, 0, x
+#endif
 
 //[80030B74	00	Bond]
 u32 monAnim00Bond[] = {
@@ -3211,6 +3221,7 @@ u32 monAnim35Taser[] = {
      MONLOOP()
 };
 
+
 /**
  * Address 0x80031FD0.
 */
@@ -3381,7 +3392,12 @@ void propExplode(PropRecord *prop, s32 /* enum EXPLOSION_DEF */ explosionType)
     Mtxf *mtx;
 
     prop_obj = prop->obj;
-    playernum = (prop_obj->runtime_bitflags & RUNTIMEBITFLAG_OWNER) >> RUNTIMEBITSHIFT_OWNER;
+    playernum = RUNTIMEBITS_OWNER_GET(prop_obj->runtime_bitflags);
+    {   /* netplay kill details (explosion.c): the blast below is this weapon's -
+         * a grenade, a rocket, a mine */
+
+        g_PortExplodeItemNext = (prop->type == PROP_TYPE_WEAPON) ? ((struct WeaponObjRecord *) prop_obj)->weaponnum : -1;
+    }
 
     if (prop->parent)
     {
@@ -3447,7 +3463,6 @@ void propExplode(PropRecord *prop, s32 /* enum EXPLOSION_DEF */ explosionType)
     return ret;
 #endif
 }
-
 
 
 /**
@@ -3549,7 +3564,7 @@ void chrobjWeaponTick(struct PropRecord* prop)
         {
             if (g_RemoteMineOwnerTriggerFlag)
             {
-                owner_player_number = (obj->runtime_bitflags & RUNTIMEBITFLAG_OWNER) >> RUNTIMEBITSHIFT_OWNER;
+                owner_player_number = RUNTIMEBITS_OWNER_GET(obj->runtime_bitflags);
                 owner_player_as_bitflag = (1 << owner_player_number);
                 if (g_RemoteMineOwnerTriggerFlag & owner_player_as_bitflag)
                 {
@@ -3621,6 +3636,15 @@ void chrobjWeaponTick(struct PropRecord* prop)
             }
             else if (weapon->timer == 1)
             {
+                if (portCoopSensorsOn())
+                {   /* Co-Op: any live player in range (propobj.c portProxMineCoopTriggered) */
+                    if (portProxMineCoopTriggered(prop))
+                    {
+                        weapon->timer = 0;
+                    }
+                }
+                else
+                {
                 player_prop = getCurrentPlayerProp();
 
                 diff_x = player_prop->pos.f[0] - prop->pos.f[0];
@@ -3630,6 +3654,8 @@ void chrobjWeaponTick(struct PropRecord* prop)
                 if ((diff_x * diff_x) + (diff_y * diff_y) + (diff_z * diff_z) < PROXIMITY_MINE_TRIGGER_DISTANCE)
                 {
                     weapon->timer = 0;
+                }
+                portProxMineDbgVanilla(prop, weapon->timer == 0);
                 }
             }
 
@@ -3652,7 +3678,6 @@ void chrobjWeaponTick(struct PropRecord* prop)
         }
     }
 }
-
 
 
 void objDropRecursively(PropRecord *prop)
@@ -3881,10 +3906,6 @@ s32 chrobjTestPolygonsTouchingOrOverlap2D(struct rect4f *arg0, s32 arg1, struct 
 }
 
 
-
-
-
-
 /**
  * Checks whether a point collision with a convex polygon is within the specified radius.
  * @param point: 3d point to test collision with polygon. Only (x,z) are used.
@@ -3936,12 +3957,10 @@ s32 chrobjTestPointPolygonCollision(struct coord3d *point, f32 collision_radius,
 }
 
 
-#ifndef TARGET_N64
 /* The truck's Bond-brush check (portVehiclePlayerBrush) re-runs the test with
  * one prop ignored, and needs to know which prop refused. */
 static PropRecord *s_portCollideSkip;
 static PropRecord *s_portCollideBlocker;
-#endif
 
 /**
  * NTSC address 0x7F0448A8.
@@ -3966,9 +3985,7 @@ s32 sub_GAME_7F0448A8(struct PropRecord *argProp)
     f32 top;
     f32 bottom;
 
-#ifndef TARGET_N64
     s_portCollideBlocker = NULL;
-#endif
     chraiGetCollisionBounds(argProp, &polygon2, &edges2, &chrTop, &chrBottom);
 
     if (edges2 <= 0)
@@ -3985,19 +4002,20 @@ s32 sub_GAME_7F0448A8(struct PropRecord *argProp)
     {
         PropRecord *prop = &propss[*temp_s0];
 
-#ifndef TARGET_N64
         if (prop == s_portCollideSkip)
         {
             continue;
         }
-#endif
 
         if (prop != argProp)
         {
             if ((prop->type == PROP_TYPE_VIEWER) || (prop->type == PROP_TYPE_CHR))
             {
                 temp_v0_2 = prop->obj;
-                if ((temp_v0_2 == NULL) || !((s32) temp_v0_2->model & 0x400))
+                /* PORT: obj is the ChrRecord here; ObjectRecord.model shares chrflags' N64
+                 * offset (0x14) only, so on 64-bit this tested a bit of chr->prop's address
+                 * and doors ignored some guards (Frigate demo 2 diverged from 32-bit) */
+                if ((temp_v0_2 == NULL) || !(prop->chr->chrflags & CHRFLAG_HIDDEN))
                 {
                     chrpropGetCollisionBounds(prop, &radius, &height, &arbitratyNumber);
 
@@ -4024,9 +4042,7 @@ s32 sub_GAME_7F0448A8(struct PropRecord *argProp)
 
                             if (var_s0 == 0)
                             {
-#ifndef TARGET_N64
                                 s_portCollideBlocker = prop;
-#endif
                                 if ((prop->type == PROP_TYPE_CHR) && (argProp->type == PROP_TYPE_DOOR))
                                 {
                                     prop->chr->hidden |= CHRHIDDEN_OFFSCREEN_PATROL;
@@ -4051,9 +4067,7 @@ s32 sub_GAME_7F0448A8(struct PropRecord *argProp)
                     && (chrBottom <= top)
                     && (chrobjTestPolygonsTouchingOrOverlap2D(polygon, edges, polygon2, edges2) != 0))
                 {
-#ifndef TARGET_N64
                     s_portCollideBlocker = prop;
-#endif
                     return 0;
                 }
             }
@@ -4063,6 +4077,44 @@ s32 sub_GAME_7F0448A8(struct PropRecord *argProp)
     return 1;
 }
 
+
+/* sub_GAME_7F0448A8's player / guard test for one prop: 1 = `other` (a player
+ * or a chr) stands in `argProp`'s way. ONLINE CO-OP (netent.c
+ * netCoopDoorClear): a client's door still stops for this machine's own
+ * player - the one thing it simulates ahead of the host */
+s32 portPropBlocksProp(PropRecord *argProp, PropRecord *other)
+{
+    struct rect4f *polygon2;
+    s32 edges2;
+    f32 chrTop;
+    f32 chrBottom;
+    f32 radius;
+    f32 height;
+    f32 low;
+    f32 ground;
+
+    if (other == NULL || argProp == NULL || other == argProp
+        || ((other->type != PROP_TYPE_VIEWER) && (other->type != PROP_TYPE_CHR)) || other->chr == NULL
+        || (other->chr->chrflags & CHRFLAG_HIDDEN))
+    {
+        return 0;
+    }
+    chraiGetCollisionBounds(argProp, &polygon2, &edges2, &chrTop, &chrBottom);
+    if (edges2 <= 0)
+    {
+        return 0;
+    }
+    chrpropGetCollisionBounds(other, &radius, &height, &low);
+    ground = sub_GAME_7F03CFE8(other);
+    low += ground;
+    height += ground;
+    if ((low > chrTop) || (chrBottom > height))
+    {
+        return 0;
+    }
+    return chrpropTestPointInPolygon(&other->pos, polygon2, edges2)
+        || chrobjTestPointPolygonCollision(&other->pos, radius, polygon2, edges2);
+}
 
 /**
  * Address: 7F044B38
@@ -4277,7 +4329,6 @@ s32 sub_GAME_7F044B38(ObjectRecord *obj)
 }
 
 
-#ifndef TARGET_N64
 /* PORT: windowed doors read their opaque distance from the raw 32-bit word at
  * DoorRecord+0xC4, but the port's little-endian _mkword/_mkshort swap its
  * halves, so door glass always drew fully clear. Reassemble the word in N64
@@ -4286,7 +4337,6 @@ static s32 doorGlassOpaqueDistWord(struct DoorRecord *door)
 {
     return ((s32) door->CullDist << 16) | ((s32) (u8) door->soundType << 8) | (s32) (u8) door->fadeTime60;
 }
-#endif
 
 s32 glassCalculateOpacity(coord3d *pos, f32 xludist, f32 opadist, f32 arg3)
 {
@@ -4314,7 +4364,6 @@ s32 glassCalculateOpacity(coord3d *pos, f32 xludist, f32 opadist, f32 arg3)
 }
 
 
-#ifndef TARGET_N64
 #define PORT_VEHICLE_CARRY_MAX 8
 #define PORT_VEHICLE_BRUSH_SLACK 0.01f /* float noise in a player's distance to the truck near x=17000 */
 
@@ -4594,7 +4643,499 @@ static s32 portVehiclePlayerBrush(PropRecord *prop, struct coord3d *from, f32 ro
 
     return clear;
 }
-#endif
+
+/* CO-OP AUTOGUNS (Murk, online 3P Aztec: "Auto guns didn't target clients").
+ * The turret's tick aims at getCurrentPlayerProp() and runs only in the
+ * world's pass (isSimOwner) - in solo that is Bond; with several players it
+ * is whichever pass the shuffle put first, so the target hopped between
+ * players and a player far from the turret held its aim on the others half
+ * the time. Here each turret picks its player by solo's own test, run for
+ * every live player: in range (aimdist), inside the turret's arc
+ * (unk88 / unk8C about rot_related), within 70 degrees of where it points
+ * unless it is already tracking (PROPFLAG_INMOTION), and a clear stan line
+ * to the player's tile. The player it holds stays while it still sees them,
+ * else the nearest seen; with none seen it keeps its last (the 2 s
+ * cooldown holds the aim on them, as solo) or takes the nearest. Every
+ * machine runs it (the client predicts the turret with the same code and
+ * positions); only the host's damage counts (record_damage_kills gates it).
+ * GE_COOPAUTOGUN=0: the pass's player again (the old behaviour), for an A/B. */
+#define PORT_AG_SLOTS 64
+static struct AutogunRecord *s_PortAgGun[PORT_AG_SLOTS];
+static s8 s_PortAgTarget[PORT_AG_SLOTS];
+
+static s32 portAutogunCoopOn(void)
+{
+    static s32 on = -1;
+
+    portEnvNot0("GE_COOPAUTOGUN", &on);
+    return on && portCoopActive() && getPlayerCount() > 1;
+}
+
+extern s32 chrCoopPlayerAlive(s32 p);   /* chr.c: a player in the match, with a body, not dead */
+
+static s32 portAutogunSlot(struct AutogunRecord *ag)
+{
+    s32 i, free = -1;
+
+    for (i = 0; i < PORT_AG_SLOTS; i++)
+    {
+        if (s_PortAgGun[i] == ag)
+        {
+            return i;
+        }
+        if (free < 0 && s_PortAgGun[i] == NULL)
+        {
+            free = i;
+        }
+    }
+    if (free < 0)
+    {
+        free = (s32) ((((size_t) ag) >> 4) % PORT_AG_SLOTS);   /* full: share a slot (a preference only) */
+    }
+    s_PortAgGun[free] = ag;
+    s_PortAgTarget[free] = -1;
+    return free;
+}
+
+/** stage load (objects are rebuilt): forget every turret's player */
+void portAutogunCoopReset(void)
+{
+    s32 i;
+
+    for (i = 0; i < PORT_AG_SLOTS; i++)
+    {
+        s_PortAgGun[i] = NULL;
+        s_PortAgTarget[i] = -1;
+    }
+}
+
+/** the player this turret aims at this tick (see above); getCurrentPlayerProp()
+ * outside Co-Op or with nobody up */
+static PropRecord *portAutogunTarget(PropRecord *prop, ObjectRecord *obj, struct AutogunRecord *ag)
+{
+    const s32 n = getPlayerCount();
+    s32 slot, last, p;
+    s32 seen = -1, nearest = -1;
+    f32 seend = 0.0f, neard = 0.0f;
+
+    if (!portAutogunCoopOn())
+    {
+        return getCurrentPlayerProp();
+    }
+    slot = portAutogunSlot(ag);
+    last = s_PortAgTarget[slot];
+    for (p = 0; p < n; p++)
+    {
+        PropRecord *pp;
+        StandTile *tile;
+        f32 dx, dy, dz, d2, yaw, rel;
+        s32 vis;
+
+        if (!chrCoopPlayerAlive(p))
+        {
+            continue;
+        }
+        pp = g_playerPointers[p]->prop;
+        dx = pp->pos.f[0] - obj->runtime_pos.f[0];
+        dy = (pp->pos.f[1] - obj->runtime_pos.f[1]) - 20.0f;
+        dz = pp->pos.f[2] - obj->runtime_pos.f[2];
+        d2 = (dx * dx) + (dz * dz);
+        if (obj->flags & PROPFLAG_DOOR_TWOWAY)
+        {
+            d2 += dy * dy;   /* the turret's 3D range, as the tick measures it */
+        }
+        if (nearest < 0 || d2 < neard)
+        {
+            nearest = p;
+            neard = d2;
+        }
+        if (d2 > ag->aimdist * ag->aimdist)
+        {
+            continue;
+        }
+        yaw = atan2f(dx, dz);
+        if (!((obj->flags & PROPFLAG_NO_AMMO) || (obj->flags & PROPFLAG_INMOTION)))
+        {
+            rel = yaw - ag->unk90;
+            if (rel < 0.0f)
+            {
+                rel += M_TAU_F;
+            }
+            if (rel > M_PI_F)
+            {
+                rel -= M_TAU_F;
+            }
+            if (!((rel < DegToRad(70)) && (rel > DegToRad(-70))))
+            {
+                continue;
+            }
+        }
+        rel = yaw - ag->rot_related;
+        if (rel < (-M_PI_F))
+        {
+            rel += M_TAU_F;
+        }
+        else if (rel >= M_PI_F)
+        {
+            rel -= M_TAU_F;
+        }
+        if (!((rel <= ag->unk88) && (ag->unk8C <= rel)))
+        {
+            continue;
+        }
+        tile = prop->stan;
+        bondviewUpdateGuardTankFlagsRelated(pp, 0);
+        vis = stanTestLineUnobstructed(&tile, prop->pos.f[0], prop->pos.f[2], pp->pos.f[0], pp->pos.f[2], 0x1B,
+                                       prop->pos.f[1], prop->pos.f[1], pp->pos.f[1], pp->pos.f[1]) != 0
+              && tile == pp->stan;
+        bondviewUpdateGuardTankFlagsRelated(pp, 1);
+        if (!vis)
+        {
+            continue;
+        }
+        if (seen != last && (seen < 0 || p == last || d2 < seend))
+        {
+            seen = p;
+            seend = d2;
+        }
+    }
+    if (seen >= 0)
+    {
+        last = seen;
+    }
+    else if (!chrCoopPlayerAlive(last))
+    {
+        last = nearest;
+    }
+    s_PortAgTarget[slot] = (s8) last;
+    return (last >= 0) ? g_playerPointers[last]->prop : getCurrentPlayerProp();
+}
+
+/** the player portAutogunTarget chose for this turret on its last aim tick,
+ * -1 = the pass's player (solo, the old behaviour, or nobody up) */
+static s32 portAutogunPeek(struct AutogunRecord *ag)
+{
+    s32 i;
+
+    if (!portAutogunCoopOn())
+    {
+        return -1;
+    }
+    for (i = 0; i < PORT_AG_SLOTS; i++)
+    {
+        if (s_PortAgGun[i] == ag)
+        {
+            return chrCoopPlayerAlive(s_PortAgTarget[i]) ? s_PortAgTarget[i] : -1;
+        }
+    }
+    return -1;
+}
+
+/* ---- objTick's autogun section, the port's parts ------------------------ */
+
+/* GE_AGRATE's cadence: the fields the current 30/s step covers (the damage a
+ * shot does scales with it, so DPS is unchanged) */
+static f32 s_AgFireDelta = 2.0f;
+
+/** GE_SNDDBG: one-shot position census so a harness can spawn in front of an
+ *  autogun (GE_SPAWNXYZ) */
+static void portAutogunCensus(PropRecord *prop, ObjectRecord *obj)
+{
+	static s32 snddbg = -1, census = 0;
+	static PropRecord *seen[64];
+	s32 ci, dup = 0;
+	if (snddbg < 0) { snddbg = getenv("GE_SNDDBG") != NULL; }
+	for (ci = 0; ci < census; ci++) { if (seen[ci] == prop) { dup = 1; break; } }
+	if (snddbg && census < 64 && !dup)
+	{
+		seen[census] = prop;
+		census++;
+		printf("ge: agpos %d pos=(%.0f %.0f %.0f) drone=%d\n", census, prop->pos.f[0], prop->pos.f[1], prop->pos.f[2], (obj->flags & PROPFLAG_IS_DRONE_GUN) != 0);
+	}
+}
+
+/** Turret fire is written per tick, so it fired faster at higher tick rates;
+ *  gate it to every second field of g_GlobalTimer so it fires at 30/s like
+ *  the console, never on sub-ticks or while paused. Damage uses the 2 fields
+ *  each step covers (s_AgFireDelta) so DPS is unchanged, and GE_AGRATE=60
+ *  restores per-tick firing. Returns whether turrets fire this tick. */
+static s32 portAutogunFireGate(void)
+{
+	static s32 s_AgLastFireGt = -1, s_AgStampGt = -1;
+	static s32 agrate = -1;
+	s32 agFire;
+
+	if (agrate < 0) { const char *e = getenv("GE_AGRATE"); agrate = (e && *e) ? atoi(e) : 30; }
+	if (agrate == 60)
+	{
+		agFire = (g_ClockTimer > 0);
+		s_AgFireDelta = g_GlobalTimerDelta;
+	}
+	else
+	{
+		agFire = (g_ClockTimer > 0) && ((g_GlobalTimer >> 1) != ((g_GlobalTimer - g_ClockTimer) >> 1));
+		if (agFire && s_AgStampGt != g_GlobalTimer)
+		{
+			s_AgFireDelta = (s_AgLastFireGt >= 0 && (g_GlobalTimer - s_AgLastFireGt) <= 4) ? (f32) (g_GlobalTimer - s_AgLastFireGt) : 2.0f;
+			s_AgLastFireGt = g_GlobalTimer;
+			s_AgStampGt = g_GlobalTimer;
+		}
+	}
+	return agFire;
+}
+
+/** Co-Op: make the turret's own target the current player for its hit. Returns
+ *  the pass's player to go back to, or -1 when nothing was swapped. */
+static s32 portAutogunAsTarget(s32 agTarget)
+{
+	if (agTarget >= 0 && agTarget != get_cur_playernum())
+	{
+		s32 agPass = get_cur_playernum();
+		set_cur_player(agTarget);
+		return agPass;
+	}
+	return -1;
+}
+
+/** ...and back to the pass's player. */
+static void portAutogunAsPass(s32 *agPass)
+{
+	if (*agPass >= 0)
+	{
+		set_cur_player(*agPass);
+		*agPass = -1;
+	}
+}
+
+/* CO-OP CAMERAS AND PROXIMITY MINES (the autogun's family, above). A CCTV
+ * camera's tick (objTick, the world's pass) and a proximity mine's
+ * (chrobjWeaponTick, the first pass only) test getCurrentPlayerProp() - in
+ * solo Bond, with several players whichever player boss.c's per-frame
+ * shuffle put first. A camera's alarm count therefore grew on ~1/n of the
+ * frames a player stood in its view (the alarm n times slower), and a mine
+ * only checked one random player per frame. In Co-Op (online and local
+ * split-screen) both test every live player with solo's own test: the
+ * camera counts a frame if it sees anyone, the mine goes off if anyone is in
+ * range. Solo and deathmatch keep the vanilla code. GE_COOPSENSORS=0: the
+ * pass's player again (the old behaviour), for an A/B. GE_CCTVDBG=1 logs
+ * each camera's count / who it sees and each mine's trigger. */
+static s32 portCoopSensorsOn(void)
+{
+    static s32 on = -1;
+
+    portEnvNot0("GE_COOPSENSORS", &on);
+    return on && portCoopActive() && getPlayerCount() > 1;
+}
+
+static s32 portCctvDbgOn(void)
+{
+    static s32 on = -1;
+
+    return portEnvIs1("GE_CCTVDBG", &on);
+}
+
+/** solo's camera test (objTick, PROPDEF_CCTV) for one player: in range,
+ * within 45 degrees of where the camera points, a clear stan line */
+static s32 portCctvSeesPlayer(PropRecord *prop, ObjectRecord *obj, struct CCTVRecord *cam, PropRecord *pp)
+{
+    const f32 xdiff = pp->pos.f[0] - obj->runtime_pos.f[0];
+    const f32 ydiff = pp->pos.f[1] - obj->runtime_pos.f[1];
+    const f32 zdiff = pp->pos.f[2] - obj->runtime_pos.f[2];
+    const f32 range = cam->unkE8;
+    f32 yaw, head, delta;
+    StandTile *tile;
+    s32 seen;
+
+    if ((range > 0.0f) && ((range * range) < (((xdiff * xdiff) + (ydiff * ydiff)) + (zdiff * zdiff))))
+    {
+        return 0;
+    }
+    if (obj->flags & PROPFLAG_INMOTION)
+    {
+        return 0;
+    }
+    yaw = atan2f(xdiff, zdiff);
+    head = cam->unkC8;
+    if (head < 0.0f)
+    {
+        head += M_TAU_F;
+    }
+    else if (head >= M_TAU_F)
+    {
+        head -= M_TAU_F;
+    }
+    head += cam->unkC4;
+    if (head >= M_TAU_F)
+    {
+        head -= M_TAU_F;
+    }
+    delta = yaw - head;
+    if (yaw < head)
+    {
+        delta += M_TAU_F;
+    }
+    delta -= M_PI_F;
+    if (delta < 0.0f)
+    {
+        delta += M_TAU_F;
+    }
+    if (delta > M_PI_F)
+    {
+        delta -= M_TAU_F;
+    }
+    if ((delta > DegToRad(45)) || (delta < DegToRad(-45)))
+    {
+        return 0;
+    }
+    tile = prop->stan;
+    bondviewUpdateGuardTankFlagsRelated(pp, 0);
+    seen = stanTestLineUnobstructed(&tile, prop->pos.f[0], prop->pos.f[2], pp->pos.f[0], pp->pos.f[2], 0x1B, 100.0f, 100.0f, 0.0f, 1.0f) != 0;
+    bondviewUpdateGuardTankFlagsRelated(pp, 1);
+    return seen;
+}
+
+/** Co-Op: a bit per live player this camera sees this tick */
+static s32 portCctvSeenMask(PropRecord *prop, ObjectRecord *obj, struct CCTVRecord *cam)
+{
+    s32 p, mask = 0;
+
+    for (p = 0; p < getPlayerCount(); p++)
+    {
+        if (chrCoopPlayerAlive(p) && portCctvSeesPlayer(prop, obj, cam, g_playerPointers[p]->prop))
+        {
+            mask |= 1 << p;
+        }
+    }
+    return mask;
+}
+
+/** GE_CCTVDBG: a camera's state every 60 ticks and its alarm */
+static void portCctvDbg(PropRecord *prop, ObjectRecord *obj, struct CCTVRecord *cam, s32 counted, s32 alarm)
+{
+    s32 seen;
+
+    if (!portCctvDbgOn() || g_ClockTimer <= 0 || (!alarm && (g_GlobalTimer % 60) != 0))
+    {
+        return;
+    }
+    seen = portCctvSeenMask(prop, obj, cam);   /* side-effect free: the flags are put back */
+    printf("ge: cctv gt=%d pos=(%.0f %.0f %.0f) timer=%d/%d seen=%x pass=%d coop=%d counted=%d%s\n", g_GlobalTimer,
+           obj->runtime_pos.f[0], obj->runtime_pos.f[1], obj->runtime_pos.f[2], cam->timer,
+           (s32) (CCTV_ALARM_FRAMES * F_80030B14), seen, (int) get_cur_playernum(), portCoopSensorsOn(), counted,
+           alarm ? " ALARM" : "");
+}
+
+/** Co-Op: is any live player inside this proximity mine's range */
+static s32 portProxMineCoopTriggered(PropRecord *prop)
+{
+    s32 p;
+
+    for (p = 0; p < getPlayerCount(); p++)
+    {
+        if (chrCoopPlayerAlive(p))
+        {
+            const PropRecord *pp = g_playerPointers[p]->prop;
+            const f32 dx = pp->pos.f[0] - prop->pos.f[0];
+            const f32 dy = pp->pos.f[1] - prop->pos.f[1];
+            const f32 dz = pp->pos.f[2] - prop->pos.f[2];
+
+            if ((dx * dx) + (dy * dy) + (dz * dz) < PROXIMITY_MINE_TRIGGER_DISTANCE)
+            {
+                if (portCctvDbgOn())
+                {
+                    printf("ge: proxmine gt=%d pos=(%.0f %.0f %.0f) player=%d pass=%d\n", g_GlobalTimer, prop->pos.f[0],
+                           prop->pos.f[1], prop->pos.f[2], (int) p, (int) get_cur_playernum());
+                }
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/** GE_CCTVDBG, the vanilla mine test (solo / DM / GE_COOPSENSORS=0): a tick a
+ * live player was in range but the pass's player was not (the mine waited),
+ * and the trigger */
+static void portProxMineDbgVanilla(PropRecord *prop, s32 triggered)
+{
+    s32 p, mask = 0;
+
+    if (!portCctvDbgOn())
+    {
+        return;
+    }
+    for (p = 0; p < getPlayerCount(); p++)
+    {
+        if (chrCoopPlayerAlive(p))
+        {
+            const PropRecord *pp = g_playerPointers[p]->prop;
+            const f32 dx = pp->pos.f[0] - prop->pos.f[0];
+            const f32 dy = pp->pos.f[1] - prop->pos.f[1];
+            const f32 dz = pp->pos.f[2] - prop->pos.f[2];
+
+            if ((dx * dx) + (dy * dy) + (dz * dz) < PROXIMITY_MINE_TRIGGER_DISTANCE)
+            {
+                mask |= 1 << p;
+            }
+        }
+    }
+    if (triggered || mask != 0)
+    {
+        printf("ge: proxmine%s gt=%d pos=(%.0f %.0f %.0f) inrange=%x pass=%d\n", triggered ? "" : "-wait", g_GlobalTimer,
+               prop->pos.f[0], prop->pos.f[1], prop->pos.f[2], mask, (int) get_cur_playernum());
+    }
+}
+
+/* ONLINE CO-OP (netent.c netentApplyAircraft): a client starts the host's
+ * aircraft anim mid-flight, at the host's frame and position. modelSetAnimation
+ * takes the next frame's root step from the model's root offset, anim
+ * translation scale and facing, which objTick sets before each anim tick
+ * (below) - set them first, as chrai.c AI_PlayAnimation's start finds them on
+ * the host after its first tick */
+void portAircraftAnimStart(ObjectRecord *obj, coord3d *pos, struct ModelAnimation *anim, f32 frame, f32 endframe)
+{
+    struct AircraftRecord *air = (struct AircraftRecord *) obj;
+
+    setsuboffset(air->model, pos);
+    if (anim == (struct ModelAnimation *)(uintptr_t)(u32)animation_table_ptrs2[1])
+    {
+        modelSetAnimTranslationScale(air->model, 10.438f);
+        setsubroty(air->model, M_PI_F);
+    }
+    else if (bossGetStageNum() == 22)
+    {
+        modelSetAnimTranslationScale(air->model, 1.0438f);
+        setsubroty(air->model, 2.3561945f);
+    }
+    else if (bossGetStageNum() == 26)
+    {
+        modelSetAnimTranslationScale(air->model, 1.0438f);
+        setsubroty(air->model, 3.9269907f);
+    }
+    else
+    {
+        modelSetAnimTranslationScale(air->model, 1.0438f);
+        setsubroty(air->model, 0.0f);
+    }
+    modelSetAnimation(air->model, anim, 0, frame, 0.5f, 0.0f);   /* chrai.c AI_PlayAnimation's */
+    if (endframe >= 0.0f)
+    {
+        modelSetAnimEndFrame(air->model, endframe);
+    }
+    if (air->model->framea == air->model->frameb
+            && (air->model->obj->RootNode->Opcode & 0xff) == MODELNODE_OPCODE_HEADER)
+    {
+        /* started on the anim's last frame (a late joiner after the flight):
+         * modelSetAnimation2 still queues that frame's root step (unk24) as
+         * the next one, which the host took long ago - the first anim tick
+         * moved the parked plane one step (Runway: ~146 units) past the
+         * host's. Nothing is left to step into. */
+        union ModelRwData *rw = modelGetNodeRwData(air->model, air->model->obj->RootNode);
+
+        rw->Header.unk24.x = rw->Header.unk34.x;
+        rw->Header.unk24.z = rw->Header.unk34.z;
+    }
+}
 
 s32 objTick(struct PropRecord *prop)
 {
@@ -4859,6 +5400,11 @@ s32 objTick(struct PropRecord *prop)
 			if (projectile->ownerprop != NULL
 #if defined(VERSION_JP) || defined(VERSION_EU)
 				&& getPlayerPointerIndex(projectile->ownerprop) >= 0
+#else
+				/* Co-Op: a guard's rocket or grenade, or the gun it dropped,
+				 * has a non-player owner - no pass would ever own it and it
+				 * hung in the air. The first pass does, as JP/EU have it. */
+				&& !(portCoopActive() && getPlayerPointerIndex(projectile->ownerprop) < 0)
 #endif
 			)
 			
@@ -5135,7 +5681,7 @@ s32 objTick(struct PropRecord *prop)
 							else if ((var_v0_3 == 1) || (var_v0_3 == 4))
 							{
 								var_a0 = obj->runtime_bitflags;
-								objApplyDamage(playerProp2->obj, 100.0f, &obj->runtime_pos, ITEM_ROCKETROUND, (s32) (((u32) (var_a0 & RUNTIMEBITFLAG_OWNER)) >> RUNTIMEBITSHIFT_OWNER));
+								objApplyDamage(playerProp2->obj, 100.0f, &obj->runtime_pos, ITEM_ROCKETROUND, RUNTIMEBITS_OWNER_GET(var_a0));
 							}
 
 							((struct WeaponObjRecord *) obj)->timer = 0;
@@ -5239,7 +5785,6 @@ s32 objTick(struct PropRecord *prop)
 					{
 						if (airborneWeapon->weaponnum == ITEM_THROWKNIFE)
 						{
-#ifndef TARGET_N64
 							if (portProjectileBelowWorld(obj))
 							{
 								/* Fallen below the level's lowest floor: remove
@@ -5250,7 +5795,6 @@ s32 objTick(struct PropRecord *prop)
 								obj->runtime_bitflags |= RUNTIMEBITFLAG_REMOVE;
 							}
 							else
-#endif
 							{
 								objUpdateThrowKnifeSound(airborneWeapon);
 							}
@@ -5381,7 +5925,16 @@ s32 objTick(struct PropRecord *prop)
 						{
 							if (Rocket->unk94 > 0.0f)
 							{
-								temp_f12_5 = (Rocket->unk94 * g_GlobalTimerDelta) / sqrtf((Rocket->speed.f[0] * Rocket->speed.f[0]) + (Rocket->speed.f[2] * Rocket->speed.f[2]));
+								{ /* GE_TICKHZ: on N64 a landed grenade's brake scaled with the frame's
+								   * delta (about 3 fields) on every field of this loop, so pin that
+								   * console cadence live and use the recorded delta in demo replay to
+								   * keep demos in sync. */
+									f32 cad = portDemoCadenceActive(1)
+												? g_GlobalTimerDelta
+												: GRENADE_SLIDE_CADENCE;
+
+									temp_f12_5 = (Rocket->unk94 * cad) / sqrtf((Rocket->speed.f[0] * Rocket->speed.f[0]) + (Rocket->speed.f[2] * Rocket->speed.f[2]));
+								}
 								if (temp_f12_5 >= 1.0f)
 								{
 									Rocket->speed.f[0] = 0.0f;
@@ -5492,16 +6045,12 @@ s32 objTick(struct PropRecord *prop)
 				doorActivateWrapper(prop);
 			}
 
-#ifndef TARGET_N64
 			/* GE_TICKHZ: door7F054FB4 moves a door's whole linked ring, and at
 			 * raised tick rates the vanilla gate let every door of the ring
 			 * move it, so double doors opened too fast. Gate on the per-tick
 			 * serial instead: exactly one pass per ring per tick at any rate,
 			 * identical to vanilla at tickhz=60. */
 			if (door->lastcalc60i != g_PortTickSerial)
-#else
-			if ((door->lastcalc60i < g_GlobalTimer) || (g_ClockTimer == 0))
-#endif
 			{
 				door7F054FB4(door);
 			}
@@ -5519,6 +6068,26 @@ s32 objTick(struct PropRecord *prop)
 				m_RocketGravity = bottom_pad->unkD0;
 			}
 
+			if (portCoopSensorsOn())
+			{   /* Co-Op: the count grows on a tick the camera sees ANY live
+			     * player (portCctvSeenMask: solo's test per player) */
+				const s32 seen = portCctvSeenMask(prop, obj, bottom_pad);
+				s32 alarm = 0;
+
+				if (seen != 0)
+				{
+					bottom_pad->timer += g_ClockTimer;
+					if (bottom_pad->timer >= ((s32) (CCTV_ALARM_FRAMES * F_80030B14)))
+					{
+						alarmActivate();
+						bottom_pad->timer = 0;
+						alarm = 1;
+					}
+				}
+				portCctvDbg(prop, obj, bottom_pad, seen != 0, alarm);
+			}
+			else
+			{
 			playerProp = getCurrentPlayerProp();
 			xdiff = playerProp->pos.f[0] - obj->runtime_pos.f[0];
 			temp_f0_13 = bottom_pad->unkE8;
@@ -5593,10 +6162,13 @@ s32 objTick(struct PropRecord *prop)
 					{
 						alarmActivate();
 						bottom_pad->timer = 0;
+						portCctvDbg(prop, obj, bottom_pad, 1, 1);
 					}
 				}
 
 				bondviewUpdateGuardTankFlagsRelated(playerProp, 1);
+			}
+			portCctvDbg(prop, obj, bottom_pad, -1, 0);   /* the vanilla test: "counted" not tracked (-1) */
 			}
 
 			if (bottom_pad->unkC8 < m_RocketGravity)
@@ -5667,7 +6239,7 @@ s32 objTick(struct PropRecord *prop)
 		else if ((obj->type == PROPDEF_AUTOGUN) && (!(obj->flags & PROPFLAG_IS_DRONE_GUN)))
 		{
 			poAGun = (struct AutogunRecord *) prop->obj;
-			playerProp2 = getCurrentPlayerProp();
+			playerProp2 = portAutogunTarget(prop, obj, poAGun);   /* Co-Op: any player, by solo's test */
 			AutogunSeesPlayer = 0;
 			isTracking = 0;
 			hasLineOfSight = 0;
@@ -5884,19 +6456,17 @@ s32 objTick(struct PropRecord *prop)
 					}
 				}
 
-#ifndef TARGET_N64
 				{ /* GE_SNDDBG 1Hz autogun status */
 					static s32 snddbg = -1;
-					if (snddbg < 0) { extern char *getenv(const char *); snddbg = getenv("GE_SNDDBG") != NULL; }
+					portEnvSet("GE_SNDDBG", &snddbg);
 					if (snddbg && (g_GlobalTimer % 60) == 0 && g_ClockTimer > 0)
 					{
-						extern int printf(const char *, ...);
-						printf("ge: agstat gt=%d pos=(%.0f %.0f %.0f) dist=%.0f aimdist=%.0f sees=%d los=%d track=%d active=%d yaw=%.2f pitch=%.2f flags=%x flags2=%x\n",
+						printf("ge: agstat gt=%d pos=(%.0f %.0f %.0f) dist=%.0f aimdist=%.0f sees=%d los=%d track=%d active=%d yaw=%.2f pitch=%.2f flags=%x flags2=%x tp=%d pass=%d\n",
 						       g_GlobalTimer, obj->runtime_pos.f[0], obj->runtime_pos.f[1], obj->runtime_pos.f[2], distanceToPlayer, poAGun->aimdist,
-						       AutogunSeesPlayer, hasLineOfSight, isTracking, poAGun->is_active, poAGun->unk90, poAGun->unk9C, (u32) obj->flags, (u32) obj->flags2);
+						       AutogunSeesPlayer, hasLineOfSight, isTracking, poAGun->is_active, poAGun->unk90, poAGun->unk9C, (u32) obj->flags, (u32) obj->flags2,
+						       (int) getPlayerPointerIndex(playerProp2), (int) get_cur_playernum());
 					}
 				}
-#endif
 				if (isTracking != 0) //firing
 				{
 					poAGun->unkB0 += AUTOGUN_SPIN_ACCEL_PER_FRAME * g_GlobalTimerDelta;
@@ -5907,13 +6477,11 @@ s32 objTick(struct PropRecord *prop)
 				}
 				else if (poAGun->unkB0 > 0.0f)
 				{
-#ifndef TARGET_N64
 					if (portSmoothOn())
 					{
 						portDecayStep(&poAGun->unkB0, 0.99f, g_GlobalTimerDelta);
 					}
 					else
-#endif
 					for (var_v0_3 = 0; var_v0_3 < g_ClockTimer; var_v0_3++)
 					{
 						poAGun->unkB0 *= 0.99f; //barrel loses 45% of its spin per second when idle
@@ -5976,9 +6544,7 @@ s32 objTick(struct PropRecord *prop)
 				if (poTruck->Sound != NULL)
 				{
 					sndCreatePostEvent(poTruck->Sound, 8, truckShouldPlayEngineSound);
-#ifndef TARGET_N64
 					portSndApplyPan(poTruck->Sound, &poTruck->runtime_pos);
-#endif
 				}
 			}
 			else if ((poTruck->Sound != NULL) && (sndGetPlayingState(poTruck->Sound) != 0))
@@ -6063,10 +6629,8 @@ s32 objTick(struct PropRecord *prop)
 				RocketCurrent.f[0] = (poTruck->runtime_pos.f[0] + ((poTruck->speed * g_GlobalTimerDelta) * forwardDir.f[0])) - (forwardDir.f[2] * sp460);
 				RocketCurrent.f[1] = poTruck->runtime_pos.f[1];
 				RocketCurrent.f[2] = (poTruck->runtime_pos.f[2] + ((poTruck->speed * g_GlobalTimerDelta) * forwardDir.f[2])) + (forwardDir.f[0] * sp460);
-#ifndef TARGET_N64
 				portVehicleCarryStep(poTruck, ((f64) poTruck->speed * g_GlobalTimerDelta * forwardDir.f[0]) - ((f64) forwardDir.f[2] * sp460),
 				                     ((f64) poTruck->speed * g_GlobalTimerDelta * forwardDir.f[2]) + ((f64) forwardDir.f[0] * sp460), &RocketCurrent);
-#endif
 				if ((stanTestLineUnobstructed(&currentTile, prop->pos.f[0], prop->pos.f[2], RocketCurrent.f[0], RocketCurrent.f[2], 0x1F, 0.0f, 1.0f, 0.0f, 1.0f) != 0) && (stanTestVolume(&currentTile, RocketCurrent.f[0], RocketCurrent.f[2], 10.0f, 0x1F, 0.0f, 1.0f) < 0))
 				{
 					nextTile = prop->stan;
@@ -6079,12 +6643,10 @@ s32 objTick(struct PropRecord *prop)
 					chrobjCollisionRelated(obj);
 					setupUpdateObjectRoomPosition(obj);
 					var_s2_5 = sub_GAME_7F0448A8(prop);
-#ifndef TARGET_N64
 					if (var_s2_5 == 0)
 					{
 						var_s2_5 = portVehiclePlayerBrush(prop, &sp450, poTruck->roty, previousYaw);
 					}
-#endif
 					if (var_s2_5 != 0)
 					{
 						temp_v0_25 = (f32 *) model->obj->Switches[10]->Data;
@@ -6105,9 +6667,7 @@ s32 objTick(struct PropRecord *prop)
 
 					if (var_s2_5 != 0)
 					{
-#ifndef TARGET_N64
 						portVehicleCarryCommit(poTruck);
-#endif
 						sub_GAME_7F044B38(poTruck);
 						sub_GAME_7F0402B4(prop, &poTruck->nextcol);
 						detonate_proxmine_In_range(&poTruck->runtime_pos);
@@ -6124,9 +6684,7 @@ s32 objTick(struct PropRecord *prop)
 					}
 					else
 					{
-#ifndef TARGET_N64
 						if (portVehicleSpeedLossDue(poTruck))
-#endif
 						{
 							if (poTruck->speedtime60 < 0.0f)
 							{
@@ -6148,9 +6706,7 @@ s32 objTick(struct PropRecord *prop)
 				}
 				else
 				{
-#ifndef TARGET_N64
 					if (portVehicleSpeedLossDue(poTruck))
-#endif
 					{
 						if (poTruck->speedtime60 < 0.0f)
 						{
@@ -6174,7 +6730,6 @@ s32 objTick(struct PropRecord *prop)
 		else if (obj->type == PROPDEF_AIRCRAFT)
 		{
 			render_pad2F4 = (struct AircraftRecord *) obj;
-
 			ai((PropDefHeaderRecord *) render_pad2F4, 1);
 
 			temp_s0_6 = render_pad2F4->model;
@@ -6187,7 +6742,7 @@ s32 objTick(struct PropRecord *prop)
 #endif
 				temp_s0_6 = render_pad2F4->model;
 
-				if (temp_s0_6->anim == animation_table_ptrs2[1])
+				if (temp_s0_6->anim == (struct ModelAnimation *)(uintptr_t)(u32)animation_table_ptrs2[1])
 				{
 					modelSetAnimTranslationScale(temp_s0_6, 10.438f);
 					setsubroty(render_pad2F4->model, M_PI_F);
@@ -6208,11 +6763,7 @@ s32 objTick(struct PropRecord *prop)
 					setsubroty(render_pad2F4->model, 0.0f);
 				}
 
-#ifndef TARGET_N64
 				modelTickAnimF(render_pad2F4->model, portAnimTicks(), 1);   /* fractional, see frametiming.c */
-#else
-				modelTickAnim(render_pad2F4->model, g_ClockTimer, 1);
-#endif
 				subcalcpos(render_pad2F4->model);
 				getsuboffset(render_pad2F4->model, &render_pad2F4->runtime_pos);
 				prop->pos.f[0] = render_pad2F4->runtime_pos.f[0];
@@ -6272,15 +6823,22 @@ s32 objTick(struct PropRecord *prop)
 			{
 				if (((render_pad2F4->Sound == NULL) || (sndGetPlayingState(render_pad2F4->Sound) == 0)) && (lvlGetControlsLockedFlag() == 0))
 				{
-					sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, HELI_RUN_SFX, &render_pad2F4->Sound);
+					{	/* PORT: the sound this cart's own code plays here (cartconst.c ckRotorSoundServe):
+						 * Tournament Edition blanks the call - its Air Raid / Volcano propellers are silent */
+						extern s32 portCartRotorSfx(void);
+						const s32 sfx = portCartRotorSfx();
+
+						if (sfx >= 0)
+						{
+							sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, sfx, &render_pad2F4->Sound);
+						}
+					}
 				}
 
 				if (render_pad2F4->Sound != NULL)
 				{
 					sndCreatePostEvent(render_pad2F4->Sound, 8, truckShouldPlayEngineSound);
-#ifndef TARGET_N64
 					portSndApplyPan(render_pad2F4->Sound, &render_pad2F4->runtime_pos);
-#endif
 				}
 			}
 			else if ((render_pad2F4->Sound != NULL) && (sndGetPlayingState(render_pad2F4->Sound) != 0))
@@ -6294,6 +6852,18 @@ s32 objTick(struct PropRecord *prop)
 	{
 		pad268 = (struct TintedGlassRecord *) prop->obj;
 		pad268->calculatedopacity = glassCalculateOpacity(&obj->runtime_pos, pad268->TintDist, pad268->CullDist, pad268->unk90);
+		{	/* GE_WINDOORDBG=1 (diag): the same for tinted glass */
+			static s32 gd = -1;
+			portEnvSet("GE_WINDOORDBG", &gd);
+			if (gd && (g_GlobalTimer % 60) == 0)
+			{
+				printf("windoordbg: pl=%d tglass pos=%.0f,%.0f,%.0f portal=%d opa=%d disabled=%d pc=%d\n",
+				       get_cur_playernum(), obj->runtime_pos.f[0], obj->runtime_pos.f[1], obj->runtime_pos.f[2],
+				       pad268->portalnum, pad268->calculatedopacity,
+				       (pad268->portalnum >= 0) ? (g_BgPortals[pad268->portalnum].controlbytes1 & 1) : -1,
+				       playerCount);
+			}
+		}
 		if ((pad268->portalnum >= 0) && (playerCount == 1))
 		{
 			if (pad268->calculatedopacity == 0xFF)
@@ -6312,12 +6882,34 @@ s32 objTick(struct PropRecord *prop)
 	{
 		pad36C = (struct DoorRecord *) prop->obj;
 		var_s2_6 = 1;
-#ifdef TARGET_N64
-		pad36C->calculatedopacity = glassCalculateOpacity(&obj->runtime_pos, pad36C->TintDist, *((s32 *) (((u8 *) pad36C) + 0xC4)), 0.0f);
-#else
 		/* PORT: the 0xC4 raw word in N64 byte order (see doorGlassOpaqueDistWord) */
 		pad36C->calculatedopacity = glassCalculateOpacity(&obj->runtime_pos, pad36C->TintDist, doorGlassOpaqueDistWord(pad36C), 0.0f);
-#endif
+		{	/* GE_WINDOORDBG=1 (diag): once per second, every windowed door this
+			 * pass ticks - its portal, opacity, open fraction and the portal's
+			 * DISABLED bit as the pass found it */
+			static s32 gd = -1;
+			portEnvSet("GE_WINDOORDBG", &gd);
+			if (gd && (g_GlobalTimer % 60) == 0)
+			{
+				printf("windoordbg: pl=%d door pos=%.0f,%.0f,%.0f portal=%d opa=%d open=%.2f disabled=%d pc=%d\n",
+				       get_cur_playernum(), obj->runtime_pos.f[0], obj->runtime_pos.f[1], obj->runtime_pos.f[2],
+				       pad36C->portalNumber, pad36C->calculatedopacity, pad36C->openPosition,
+				       (pad36C->portalNumber >= 0) ? (g_BgPortals[pad36C->portalNumber].controlbytes1 & 1) : -1,
+				       playerCount);
+			}
+		}
+		if ((playerCount != 1) && portCoopActive())
+		{	/* Co-Op: the solo rule below is per camera (the glass goes opaque
+			 * with this player's distance), and MP skips it, leaving a closed
+			 * windowed door's portal shut by doorFinishClose - every pass
+			 * then saw the clear colour, or a farther room (Facility's
+			 * bottling room), through the glass. The walk of a pass runs
+			 * before its own props tick, so a per-pass rule would hand each
+			 * pass the other camera's result: keep the portal open, which is
+			 * what solo does whenever the glass can be seen through. */
+			doorActivatePortal(pad36C);
+		}
+		else
 		if (playerCount == 1)
 		{
 			if ((pad36C->calculatedopacity != 0xFF) || (pad36C->openPosition > 0.0f))
@@ -6774,7 +7366,7 @@ s32 objTick(struct PropRecord *prop)
 	if (obj->runtime_bitflags & RUNTIMEBITFLAG_00000100)
 	{
 		obj->runtime_bitflags &= ~RUNTIMEBITFLAG_00000100;
-		objApplyDamage(obj, (U32_TO_F32(randomGetNext()) * 4.0f) + 2.0f, &prop->pos, 0, (s32) (((u32) (obj->runtime_bitflags & RUNTIMEBITFLAG_OWNER)) >> RUNTIMEBITSHIFT_OWNER));
+		objApplyDamage(obj, (U32_TO_F32(randomGetNext()) * 4.0f) + 2.0f, &prop->pos, 0, RUNTIMEBITS_OWNER_GET(obj->runtime_bitflags));
 	}
 
 	if (isSimOwner)
@@ -6792,61 +7384,16 @@ s32 objTick(struct PropRecord *prop)
 			f32 beam_ydiff;
 			f32 beam_collisionTile;
 			u32 beam_pad[2];
-#ifndef TARGET_N64
-			static s32 s_AgLastFireGt = -1, s_AgStampGt = -1;
-			static f32 s_AgFireDelta = 2.0f;
 			s32 agFire;
-#endif
+			s32 agTarget = -1;   /* Co-Op: the turret's player (portAutogunPeek), -1 = the pass's */
+			s32 agPass = -1;     /* the pass's player while the damage is the target's */
 
 			sp13C = 0;
 			sp138 = 0;
 
-#ifndef TARGET_N64
-			{ /* GE_SNDDBG: one-shot position census so a harness can spawn
-			   * in front of an autogun (GE_SPAWNXYZ) */
-				static s32 snddbg = -1, census = 0;
-				static PropRecord *seen[64];
-				s32 ci, dup = 0;
-				if (snddbg < 0) { extern char *getenv(const char *); snddbg = getenv("GE_SNDDBG") != NULL; }
-				for (ci = 0; ci < census; ci++) { if (seen[ci] == prop) { dup = 1; break; } }
-				if (snddbg && census < 64 && !dup)
-				{
-					extern int printf(const char *, ...);
-					seen[census] = prop;
-					census++;
-					printf("ge: agpos %d pos=(%.0f %.0f %.0f) drone=%d\n", census, prop->pos.f[0], prop->pos.f[1], prop->pos.f[2], (obj->flags & PROPFLAG_IS_DRONE_GUN) != 0);
-				}
-			}
-#endif
-#ifndef TARGET_N64
-			/* Turret fire is written per tick, so it fired faster at higher
-			 * tick rates; gate it to every second field of g_GlobalTimer so it
-			 * fires at 30/s like the console, never on sub-ticks or while
-			 * paused. Damage uses the 2 fields each step covers so DPS is
-			 * unchanged, and GE_AGRATE=60 restores per-tick firing. */
-			{
-				static s32 agrate = -1;
-				if (agrate < 0) { extern char *getenv(const char *); const char *e = getenv("GE_AGRATE"); agrate = (e && *e) ? atoi(e) : 30; }
-				if (agrate == 60)
-				{
-					agFire = (g_ClockTimer > 0);
-					s_AgFireDelta = g_GlobalTimerDelta;
-				}
-				else
-				{
-					agFire = (g_ClockTimer > 0) && ((g_GlobalTimer >> 1) != ((g_GlobalTimer - g_ClockTimer) >> 1));
-					if (agFire && s_AgStampGt != g_GlobalTimer)
-					{
-						s_AgFireDelta = (s_AgLastFireGt >= 0 && (g_GlobalTimer - s_AgLastFireGt) <= 4) ? (f32) (g_GlobalTimer - s_AgLastFireGt) : 2.0f;
-						s_AgLastFireGt = g_GlobalTimer;
-						s_AgStampGt = g_GlobalTimer;
-					}
-				}
-			}
+			portAutogunCensus(prop, obj);
+			agFire = portAutogunFireGate();
 			if (agFire && (autogun->is_active != 0) && (!(obj->flags & PROPFLAG_IS_DRONE_GUN)))
-#else
-			if ((autogun->is_active != 0) && (!(obj->flags & PROPFLAG_IS_DRONE_GUN)))
-#endif
 			{
 				autogun->unkAC = autogun->unkAC + 1;
 				sp13C = (autogun->unkAC & 1) == 0;
@@ -6858,14 +7405,11 @@ s32 objTick(struct PropRecord *prop)
 
 				if (autogun->unkC0 < g_GlobalTimer)
 				{
-#ifndef TARGET_N64
 					{
 						static s32 snddbg = -1;
-						if (snddbg < 0) { extern char *getenv(const char *); snddbg = getenv("GE_SNDDBG") != NULL; }
+						portEnvSet("GE_SNDDBG", &snddbg);
 						if (snddbg)
 						{
-							extern int printf(const char *, ...);
-							extern s32 g_PortTickSerial;
 							printf("ge: agsnd ser=%d gt=%d ac=%d c4=%p/%d c8=%p/%d -> %s\n",
 							       g_PortTickSerial, g_GlobalTimer, autogun->unkAC,
 							       (void *) autogun->unkC4, autogun->unkC4 ? sndGetPlayingState(autogun->unkC4) : -1,
@@ -6873,7 +7417,6 @@ s32 objTick(struct PropRecord *prop)
 							       (autogun->unkC4 == NULL) ? "slot0" : (autogun->unkC8 == NULL) ? "slot1" : "DROPPED");
 						}
 					}
-#endif
 					if ((autogun->unkC4 != NULL) && (sndGetPlayingState(autogun->unkC4) != 0))
 					{
 						sndDeactivate(autogun->unkC4);
@@ -6905,6 +7448,11 @@ s32 objTick(struct PropRecord *prop)
 					sp108 = prop->stan;
 					sp104 = (autogun->unkAC & 3) == 0;
 					sp100 = getCurrentPlayerProp();
+					agTarget = portAutogunPeek(autogun);   /* Co-Op: the player it aimed at, not the pass's */
+					if (agTarget >= 0)
+					{
+						sp100 = g_playerPointers[agTarget]->prop;
+					}
 					var_a0_6 = 5;
 
 					if ((model->obj->Switches[7] != 0) && (!(autogun->unkAC & 7)))
@@ -6953,6 +7501,9 @@ s32 objTick(struct PropRecord *prop)
 						sp110.f[2] -= 26.0f * sp120.f[2];
 					}
 
+					/* the hit, its damage-show test and the damage are that player's
+					 * (handle_gas_damage's pattern); back to the pass below */
+					agPass = portAutogunAsTarget(agTarget);
 					if (g_GlobalTimer == ((s32) autogun->unkBC))
 					{
 						beam_xdiff = sp100->pos.f[0] - sp12C.f[0];
@@ -6965,11 +7516,7 @@ s32 objTick(struct PropRecord *prop)
 						if ((temp_f20_4 <= (((beam_xdiff * beam_xdiff) + (beam_ydiff * beam_ydiff)) + (beam_collisionTile * beam_collisionTile))) && (bondviewGetIfCurrentPlayerDamageShowTime() == 0))
 						{
 							temp_f0_35 = sqrtf(temp_f20_4);
-#ifndef TARGET_N64
 							var_f2_7 = (0.16f * s_AgFireDelta) * g_AutogunPendingDamageTick; /* fields this 30/s step covers */
-#else
-							var_f2_7 = (0.16f * OBJECT_INTERACTION_TIMER_DELTA) * g_AutogunPendingDamageTick;
-#endif
 							if (temp_f0_35 > 200.0f)
 							{
 								var_f2_7 *= 200.0f / temp_f0_35;
@@ -6979,6 +7526,16 @@ s32 objTick(struct PropRecord *prop)
 							if (autogun->unkD4 >= 1.0f)
 							{
 								bondviewCallRecordDamageKills((gunItemGetDestructionAmount(14) * 0.125f) * g_AutogunDamageScalar, autogun->unk90, -1, 1);
+								{   /* GE_SNDDBG: who each turret hit lands on */
+									static s32 snddbg = -1;
+									portEnvSet("GE_SNDDBG", &snddbg);
+									if (snddbg)
+									{
+										printf("ge: agdmg gt=%d pos=(%.0f %.0f %.0f) player=%d pass=%d health=%.3f\n", g_GlobalTimer,
+										       prop->pos.f[0], prop->pos.f[1], prop->pos.f[2], (int) get_cur_playernum(),
+										       (int) ((agPass >= 0) ? agPass : get_cur_playernum()), g_CurrentPlayer->bondhealth);
+									}
+								}
 								autogun->unkD4 = 0.0f;
 								if (bondviewGetIfCurrentPlayerDamageShowTime() != 0)
 								{
@@ -6987,6 +7544,7 @@ s32 objTick(struct PropRecord *prop)
 							}
 						}
 					}
+					portAutogunAsPass(&agPass);
 
 					if (sp11C != 0)
 					{
@@ -7062,11 +7620,9 @@ s32 objTick(struct PropRecord *prop)
 				}
 			}
 
-#ifndef TARGET_N64
 			/* 30/s cadence: hold the flash flags on the in-between ticks (an
 			 * inactive or drone gun still clears them every tick as vanilla) */
 			if (agFire || autogun->is_active == 0 || (obj->flags & PROPFLAG_IS_DRONE_GUN))
-#endif
 			{
 			if (model->obj->Switches[5] != NULL)
 			{
@@ -7168,6 +7724,21 @@ void save_ptr_monitor_ani_code_to_obj_ani_slot(MonitorRecord *mon, void *image)
 void monitorSetImageByNum(MonitorRecord *mon, s32 monAnimID)
 {
     s32 *image = &monAnim00Bond;
+    portMonAnimFixup();
+    if (sMonSrvOn)
+    {
+        /* this cart's scripts: its own case table (an id past its bound is
+         * its default, as the cart's `sltiu` sends it) */
+        u32 *served = ((u32) monAnimID < (u32) sMonSrvCount) ? sMonSrvRoot[monAnimID] : sMonSrvDefault;
+
+        if (romdataCdataVerbose() && sMonSrvLogged < 32)
+        {
+            sMonSrvLogged++;
+            portConLogf("ge: monanim: screen id %d plays the cart's script (served word %d)\n", monAnimID, (int) (served - sMonSrv));
+        }
+        save_ptr_monitor_ani_code_to_obj_ani_slot(mon, served);
+        return;
+    }
     switch (monAnimID)
     {
          default:
@@ -7348,6 +7919,11 @@ Gfx *process_monitor_animation_microcode(Model *model, ModelNode *node, MonitorR
         sImageTableEntry *tconfig;
         bool yielding = FALSE;
 
+        portMonAnimFixup(); /* the initial controllers point at monAnim00Bond directly */
+        if (sMonSrvOn)
+        {
+            portMonAnimRedirect(screen);   /* ... and a destroyed screen at monAnim33BlackSolid: this cart's copies */
+        }
         while (!yielding) 
         {
             struct tvcmd *m = (struct tvcmd *) &screen->cmdlist[screen->offset];
@@ -7590,10 +8166,19 @@ Gfx *process_monitor_animation_microcode(Model *model, ModelNode *node, MonitorR
         vertices[2] = rodata->DisplayListCollisions.Vertices[2];
         vertices[3] = rodata->DisplayListCollisions.Vertices[3];
 
-        if ((u32)screen->tconfig < 100) 
+        if ((u32)screen->tconfig < 100)
         {
+            /* a cart's script can name a monitor image past the table the
+             * port holds (Gasworks 50/51/59, Hill Base 57, the Compilation
+             * Pack 50-60: images its own table adds) - no texture, the
+             * screen's colour only, instead of reading past the array */
+            if ((u32) (uintptr_t) screen->tconfig >= (u32) portMonitorImageCount())
+            {
+                tconfig = NULL;
+            }
+            else
             tconfig = &monitorimages[(s32)screen->tconfig];
-        } 
+        }
         else 
         {
             tconfig = screen->tconfig;
@@ -7845,7 +8430,7 @@ void sub_GAME_7F04AC20(PropRecord *prop, ModelRenderData *mrData, s32 arg2)
 
                 if (nodedata != NULL)
                 {
-                    rwdataSlot = &obj->model->datas[nodedata->DisplayListCollisions.RwDataIndex];
+                    rwdataSlot = (void *) MODEL_RWDATA_SLOT(obj->model->datas, nodedata->DisplayListCollisions.RwDataIndex);
 
                     if (nodedata->DisplayListCollisions.Vertices != (Vertex *)*rwdataSlot)
                     {
@@ -7965,9 +8550,7 @@ Gfx *chrobjRenderProp(PropRecord *prop, Gfx *gdl, s32 arg2)
 
     if (spAC == 0)
     {
-#ifndef TARGET_N64
         if (g_PortFadeDbg) { portFadeNote(prop, 3, 0, spB0.rgba[3]); }
-#endif
         return gdl;
     }
 
@@ -7984,15 +8567,11 @@ Gfx *chrobjRenderProp(PropRecord *prop, Gfx *gdl, s32 arg2)
 
         if (objAlpha <= 0)
         {
-#ifndef TARGET_N64
             if (g_PortFadeDbg) { portFadeNote(prop, 4, 0, spAC == 1 ? spB0.rgba[3] : 0.0f); }
-#endif
             return gdl;
         }
     }
-#ifndef TARGET_N64
     if (g_PortFadeDbg) { portFadeNote(prop, objAlpha < 0xFF ? 5 : 6, objAlpha, spAC == 1 ? spB0.rgba[3] : 0.0f); }
-#endif
 
     if ((objAlpha < 0xFF) || (obj->flags2 & 0x10000))
     {
@@ -8045,13 +8624,11 @@ Gfx *chrobjRenderProp(PropRecord *prop, Gfx *gdl, s32 arg2)
             mrData.envcolour.word = 0;
         }
 
-#ifndef TARGET_N64
         { /* GE_GLASSDBG=1 (diag): one line per tinted-glass draw with the
            * object, its opacity (PRIM alpha), the tint/opaque distances and the
            * distance to Bond.
            * Rate-limited to one line per object per ~1s. */
             static s32 dbg = -1;
-            extern char *getenv(const char *);
             if (dbg < 0) dbg = getenv("GE_GLASSDBG") != NULL;
             if (dbg && (g_GlobalTimer % 60) == 0)
             {
@@ -8077,7 +8654,6 @@ Gfx *chrobjRenderProp(PropRecord *prop, Gfx *gdl, s32 arg2)
                         obj->runtime_pos.x, obj->runtime_pos.y, obj->runtime_pos.z, mrData.envcolour.word);
             }
         }
-#endif
     }
 
     temp_v0_4 = objGetShotsTaken(obj);
@@ -8234,7 +8810,7 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
         return;
     }
     
-    vtxslot = (Vertex **) (&model->datas[rodata->RwDataIndex]);
+    vtxslot = (Vertex **) MODEL_RWDATA_SLOT(model->datas, rodata->RwDataIndex);
     
 #ifdef VERSION_EU
     if (obj->obj < PROP_WINDOW)
@@ -8296,7 +8872,7 @@ void objDeform(ObjectRecord *obj, E_EXPLOSIONTYPE explosiontype)
         adjust_height = 1;
     }
     
-    newverts = vtxstore_allocate(rodata->numVertices, 0x0b0b, model->obj, objGetDestroyedLevel(obj));
+    newverts = vtxstore_allocate(rodata->numVertices, 0x0b0b, (uintptr_t) model->obj, objGetDestroyedLevel(obj));
     
     if (newverts != NULL)
     {
@@ -8814,8 +9390,7 @@ s32 objDrop(PropRecord *prop)
  */
 void objFall(ObjectRecord *obj, s32 playernum)
 {
-    obj->runtime_bitflags &= ~(RUNTIMEBITFLAG_OWNER);
-    obj->runtime_bitflags |= (playernum << RUNTIMEBITSHIFT_OWNER);
+    RUNTIMEBITS_OWNER_SET(obj->runtime_bitflags, playernum);
 
     if ((obj->flags2 & PROPFLAG2_NOFALL) == 0
             && (obj->flags & PROPFLAG_RENDERPOSTBG)
@@ -9082,11 +9657,7 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
      * words are already host pointers. */
     while (1)
     {
-#ifdef TARGET_N64
-        op = *((s8 *) gdl);
-#else
         op = (s8) (gdl->words.w0 >> 24);
-#endif
         if (op == (s8)G_ENDDL)
         {
             if (gdl2 == 0)
@@ -9106,11 +9677,6 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
 
         if (op == G_VTX)
         {
-#ifdef TARGET_N64
-            op = ((u8 *) gdl)[1] & 0xf;
-            padC = ((u32 *) gdl)[1] & 0x00ffffff;
-            vtxbase = (Vertex *) ((((s32) vertices) + padC) - (op << 4));
-#else
             /* v0 nibble in w0; w1 is usually a host vertex pointer, but some
              * models (e.g. glass) keep segment-relative vertex words. Segment
              * words resolve against the caller's vertex base like the N64 code;
@@ -9128,7 +9694,6 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
                     vtxbase = (Vertex *) ((((s32) vertices) + (vaddr & 0x00ffffff)) - (op << 4));
                 }
             }
-#endif
             gdl++;
 
             continue;
@@ -9139,15 +9704,9 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
             bboxMin = D_8003204C;
             bboxMax = D_80032058;
 
-#ifdef TARGET_N64
-            idx[0] = ((u8 *) gdl)[5] / 10;
-            idx[1] = ((u8 *) gdl)[6] / 10;
-            idx[2] = ((u8 *) gdl)[7] / 10;
-#else
             idx[0] = ((gdl->words.w1 >> 16) & 0xff) / 10;
             idx[1] = ((gdl->words.w1 >> 8) & 0xff) / 10;
             idx[2] = (gdl->words.w1 & 0xff) / 10;
-#endif
 
             for (i = 0; i < 3; i++)
             {
@@ -9191,69 +9750,7 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
                     dy = (f32) (((s32) hitbuf.hitpos.y) - ((s32) arg0->y));
                     dz = (f32) (((s32) hitbuf.hitpos.z) - ((s32) arg0->z));
                     tcmd = gdl;
-#ifdef TARGET_N64
-                    if (((*((u8 *) gdl)) != 253) && (cmdStart < gdl))
-                    {
-                        do
-                        {
-                            tcmd--;
-
-                            if ((*((u8 *) tcmd)) == 253)
-                            {
-                                break;
-                            }
-                        } while (cmdStart < tcmd);
-
-                    }
-
-                    if (tcmd == cmdStart)
-                    {
-                        texnum = -1;
-                    }
-                    else
-                    {
-                        padC = ((u32 *) tcmd)[1] - 8;
-                        texnum = *((u16 *) (padC | 0x80000000));
-                    }
-#else
-                    /* native opcode compare; w1 = host texture pointer, its
-                     * id halfword sits 8 bytes before the pixel data (no K0
-                     * mapping on PC) */
-                    if (((tcmd->words.w0 >> 24) != G_SETTIMG) && (cmdStart < gdl))
-                    {
-                        do
-                        {
-                            tcmd--;
-
-                            if ((tcmd->words.w0 >> 24) == G_SETTIMG)
-                            {
-                                break;
-                            }
-                        } while (cmdStart < tcmd);
-                    }
-
-                    if (tcmd == cmdStart || (tcmd->words.w0 >> 24) != G_SETTIMG)
-                    {
-                        texnum = -1;
-                    }
-                    else
-                    {
-                        /* Some textures overridden at draw time (e.g. glass)
-                         * keep a raw segment word instead of a host pointer.
-                         * Use the default material unless it is a real pointer
-                         * or an IMAGESEG tag (0xABCDxxxx). */
-                        u32 timg = tcmd->words.w1;
-
-                        if (timg >= 0x10000000u && (timg >> 16) != 0xABCDu)
-                        {
-                            texnum = *((u16 *) (uintptr_t) (timg - 8));
-                        }
-                        else
-                        {
-                            texnum = -1;
-                        }
-                    }
-#endif
+                    texnum = portDlTexnumBefore(cmdStart, tcmd);   /* tcmd == gdl here */
 
                     d = ((dx * dx) + (dy * dy)) + (dz * dz);
 
@@ -9285,32 +9782,6 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
                 bboxMin2 = D_80032070;
                 bboxMax2 = D_8003207C;
 
-#ifdef TARGET_N64
-                if (s2 == 0)
-                {
-                    idx2[0] = ((u32 *) gdl)[1] & 0xf;
-                    idx2[1] = ((u32) ((u8 *) gdl)[7]) >> 4;
-                    idx2[2] = ((u32 *) gdl)[0] & 0xf;
-                }
-                else if (s2 == 1)
-                {
-                    idx2[0] = ((u8 *) gdl)[6] & 0xf;
-                    idx2[1] = ((u32) ((u16 *) gdl)[3]) >> 12;
-                    idx2[2] = ((u32) ((u8 *) gdl)[3]) >> 4;
-                }
-                else if (s2 == 2)
-                {
-                    idx2[0] = ((u16 *) gdl)[2] & 0xf;
-                    idx2[1] = ((u32) ((u8 *) gdl)[5]) >> 4;
-                    idx2[2] = ((u8 *) gdl)[2] & 0xf;
-                }
-                else
-                {
-                    idx2[0] = ((u8 *) gdl)[4] & 0xf;
-                    idx2[1] = ((u32 *) gdl)[1] >> 28;
-                    idx2[2] = ((u32) ((u16 *) gdl)[1]) >> 12;
-                }
-#else
                 /* same nibbles via word math (BE byte/halfword positions
                  * mapped onto native w0/w1) */
                 if (s2 == 0)
@@ -9337,7 +9808,6 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
                     idx2[1] = gdl->words.w1 >> 28;
                     idx2[2] = (gdl->words.w0 >> 12) & 0xf;
                 }
-#endif
 
                 for (i = 0; i < 3; i++)
                 {
@@ -9382,62 +9852,7 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
                         dz = (f32) (((s32) hitbuf.hitpos.z) - ((s32) arg0->z));
                         tcmd = gdl;
 
-#ifdef TARGET_N64
-                        if (((*((u8 *) gdl)) != G_SETTIMG) && (cmdStart < gdl))
-                        {
-                            do
-                            {
-                                tcmd--;
-                                if ((*((u8 *) tcmd)) == G_SETTIMG)
-                                {
-                                    break;
-                                }
-                            } while (cmdStart < tcmd);
-
-                        }
-
-                        if (tcmd == cmdStart)
-                        {
-                            texnum = -1;
-                        }
-                        else
-                        {
-                            padC = ((u32 *) tcmd)[1] - 8;
-                            texnum = *((u16 *) (padC | 0x80000000));
-                        }
-#else
-                        /* see the G_TRI1 twin above */
-                        if (((tcmd->words.w0 >> 24) != G_SETTIMG) && (cmdStart < gdl))
-                        {
-                            do
-                            {
-                                tcmd--;
-                                if ((tcmd->words.w0 >> 24) == G_SETTIMG)
-                                {
-                                    break;
-                                }
-                            } while (cmdStart < tcmd);
-                        }
-
-                        if (tcmd == cmdStart || (tcmd->words.w0 >> 24) != G_SETTIMG)
-                        {
-                            texnum = -1;
-                        }
-                        else
-                        {
-                            /* see the G_TRI1 twin above */
-                            u32 timg = tcmd->words.w1;
-
-                            if (timg >= 0x10000000u && (timg >> 16) != 0xABCDu)
-                            {
-                                texnum = *((u16 *) (uintptr_t) (timg - 8));
-                            }
-                            else
-                            {
-                                texnum = -1;
-                            }
-                        }
-#endif
+                        texnum = portDlTexnumBefore(cmdStart, tcmd);   /* tcmd == gdl here */
 
                         d = ((dx * dx) + (dy * dy)) + (dz * dz);
 
@@ -9501,21 +9916,6 @@ bool propobjFindHit(Model *model, ModelNode *startNode, coord3d *rayPos, coord3d
 
                     if (rwdata->gdl != NULL)
                     {
-#ifdef TARGET_N64
-                        if (rwdata->gdl == rodata->Primary)
-                        {
-                            s3 = (Gfx *)((uintptr_t)rodata->BaseAddr + ((u32)rodata->Primary & 0xffffff));
-                        }
-                        else
-                        {
-                            s3 = rwdata->gdl;
-                        }
-
-                        if (rodata->Secondary != NULL)
-                        {
-                            s5 = (void *)((uintptr_t)rodata->BaseAddr + ((u32)rodata->Secondary & 0xffffff));
-                        }
-#else
                         /* PORT: Primary/Secondary already hold converted host GDL pointers,
                          * which the N64's base + low-24-bits rebuild would
                          * mangle (see the matching fix in front.c). */
@@ -9525,7 +9925,6 @@ bool propobjFindHit(Model *model, ModelNode *startNode, coord3d *rayPos, coord3d
                         {
                             s5 = rodata->Secondary;
                         }
-#endif
 
                         vertices = rwdata->Vertices;
                     }
@@ -9538,14 +9937,6 @@ bool propobjFindHit(Model *model, ModelNode *startNode, coord3d *rayPos, coord3d
 
                     if (rodata->Primary != NULL)
                     {
-#ifdef TARGET_N64
-                        s3 = (Gfx *)((uintptr_t)rodata->BaseAddr + ((u32)rodata->Primary & 0xffffff));
-
-                        if (rodata->Secondary != NULL)
-                        {
-                            s5 = (Gfx *)((uintptr_t)rodata->BaseAddr + ((u32)rodata->Secondary & 0xffffff));
-                        }
-#else
                         /* PORT: as above - the converted pointers ARE the DLs */
                         s3 = rodata->Primary;
 
@@ -9553,7 +9944,6 @@ bool propobjFindHit(Model *model, ModelNode *startNode, coord3d *rayPos, coord3d
                         {
                             s5 = rodata->Secondary;
                         }
-#endif
 
                         vertices = (void *)(uintptr_t)rodata->BaseAddr;
                     }
@@ -9731,8 +10121,7 @@ void maybe_detonate_object_and_its_children(PropRecord *prop, f32 damage, struct
 
     prop_obj = prop->obj;
 
-    prop_obj->runtime_bitflags &= ~(RUNTIMEBITFLAG_OWNER);
-    prop_obj->runtime_bitflags |= (owner << RUNTIMEBITSHIFT_OWNER);
+    RUNTIMEBITS_OWNER_SET(prop_obj->runtime_bitflags, owner);
 
     if ((s32)(prop_obj->runtime_bitflags << 0xc) >= 0)
     {
@@ -9748,9 +10137,6 @@ void maybe_detonate_object_and_its_children(PropRecord *prop, f32 damage, struct
         objApplyDamage(prop->obj, damage, pos, arg3, owner);
     }
 }
-
-
-
 
 
 bool check_if_destroyable_object_type(PropDefHeaderRecord *obj)//#MATCH
@@ -9858,7 +10244,6 @@ ObjectRecord blank_07_object = {
 
 
 // Formerly maybe_detonate_object
-#ifndef TARGET_N64
 /* GE_DMGDBG=1: one line per damage event, naming the check that ignored it.
  * The three ways a prop can shrug off a hit look the same in game:
  *   mortal=0        - objIsMortal said no (INVINCIBLE, a collectable
@@ -9872,20 +10257,15 @@ ObjectRecord blank_07_object = {
  * obj->maxdamage accumulates the damage taken. */
 void portDmgDbg(ObjectRecord *obj, f32 damage, ITEM_IDS itemnum, const char *stage)
 {
-    extern char *getenv(const char *);
-    extern int printf(const char *, ...);
     static s32 dbg = -1;
 
-    if (dbg < 0)
-    {
-        dbg = getenv("GE_DMGDBG") != NULL;
-    }
+    portEnvSet("GE_DMGDBG", &dbg);
     if (!dbg || obj == NULL)
     {
         return;
     }
     {
-        extern u32 g_PortFramesPumped; /* frame stamp: lets a screenshot run be
+        /* frame stamp: lets a screenshot run be
                                         * correlated to the exact damage event */
         printf("ge: dmg: f=%u ", g_PortFramesPumped);
     }
@@ -9896,7 +10276,6 @@ void portDmgDbg(ObjectRecord *obj, f32 damage, ITEM_IDS itemnum, const char *sta
            (u32) obj->flags, (u32) obj->flags2,
            objIsMortal(obj), objGetDestroyedLevel(obj));
 }
-#endif
 
 void objApplyDamage(ObjectRecord *obj, f32 damage, coord3d *pos, ITEM_IDS itemnum, s32 playernum)
 {
@@ -9906,6 +10285,7 @@ void objApplyDamage(ObjectRecord *obj, f32 damage, coord3d *pos, ITEM_IDS itemnu
     PropRecord *child;
     MultiAmmoCrateRecord *slotview;
     s32 startslot;
+
     s32 slot;
     AmmoCrateRecord *crate;
     PropRecord *nextchild;
@@ -9915,12 +10295,9 @@ void objApplyDamage(ObjectRecord *obj, f32 damage, coord3d *pos, ITEM_IDS itemnu
      * Set the OWNER field (bits 17-18) to the player index; clear-then-set, equivalent to obj->owner = playernum.
      * Used to record which player is responsible for the damage.
      */ 
-    obj->runtime_bitflags &= ~RUNTIMEBITFLAG_OWNER;
-    obj->runtime_bitflags |= playernum << RUNTIMEBITSHIFT_OWNER;
+    RUNTIMEBITS_OWNER_SET(obj->runtime_bitflags, playernum);
 
-#ifndef TARGET_N64
     portDmgDbg(obj, damage, itemnum, "enter");
-#endif
 
     if (obj->type == PROPDEF_GAS_RELEASING)
     {
@@ -10004,9 +10381,7 @@ void objApplyDamage(ObjectRecord *obj, f32 damage, coord3d *pos, ITEM_IDS itemnu
 
     if (!objIsMortal(obj))
     {
-#ifndef TARGET_N64
         portDmgDbg(obj, damage, itemnum, "IMMORTAL");
-#endif
         return;
     }
 
@@ -10042,6 +10417,7 @@ apply_damage:
     {
         if (obj->damage <= obj->maxdamage)
         {
+            const s32 port_wasglass = !(obj->state & PROPSTATE_DESTROYED);
             sub_GAME_7F04DCB4(obj);
         }
     }
@@ -10302,23 +10678,6 @@ void sub_GAME_7F04E9BC(PropRecord* prop, struct ShotData* shotdata)
     model = obj->model;
     bbox = chrobjGetBboxFromObjectRecord(obj);
 
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): the shooting-glass hunt - log every
-       * glass prop offered to a shot and which gate passes/blocks it, so
-       * one aimed shot in a real session names the failing stage. */
-        static int dump = -1;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && (obj->type == PROPDEF_GLASS || obj->type == PROPDEF_TINTED_GLASS))
-        {
-            fprintf(stderr, "glasstest: type=%d onscreen=%d rtb1000=%d shootthru=%d\n",
-                    obj->type, (prop->flags & PROPFLAG_ONSCREEN) != 0,
-                    (obj->runtime_bitflags & RUNTIMEBITFLAG_00001000) != 0,
-                    (obj->flags2 & PROPFLAG2_SHOOTTHROUGH) != 0);
-            fflush(stderr);
-        }
-    }
-#endif
-
     if ((prop->flags & PROPFLAG_ONSCREEN)
             && (obj->runtime_bitflags & RUNTIMEBITFLAG_00001000) == 0
             && (obj->flags2 & PROPFLAG2_SHOOTTHROUGH) == 0) {
@@ -10363,21 +10722,6 @@ void objHit(ShotData *shotdata, BulletHit *hit)
     {
         gunSetTracerTarget(&pos);
     }
-
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): companion to the glasstest probe - a
-       * line here means the glass DID take the hit and the fault is in
-       * the impact/decal/sfx response downstream. */
-        static int dump = -1;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && (obj->type == PROPDEF_GLASS || obj->type == PROPDEF_TINTED_GLASS))
-        {
-            fprintf(stderr, "glasshit: type=%d pen=%d weapon=%d room=%d\n",
-                    obj->type, hit->countsAsPenetration, shotdata->weapon, hit->room);
-            fflush(stderr);
-        }
-    }
-#endif
 
     bullet_spark_create(&pos, 1, 26.0f, rootprop->stan->room);
 
@@ -10431,13 +10775,9 @@ void objHit(ShotData *shotdata, BulletHit *hit)
             }
             else
             {
-#ifdef TARGET_N64
-                impact_sounds = g_HitTypeSounds[((u8 *)&g_Textures[texturenum])[0] & 0x0f];
-#else
                 /* PORT: byte-0 family - see chrprop.c bg-hit twin; the raw
                  * byte read grabs hitSound on LE, not hitTexture. */
                 impact_sounds = g_HitTypeSounds[g_Textures[texturenum].hitTexture];
-#endif
             }
 
             thing2_index = randomGetNext() % impact_sounds->thing2_len;
@@ -10692,9 +11032,6 @@ void append_text_picked_up(u8 *buffer, AMMOTYPE param2, u32 param3)
   strcat(buffer,str);
   return;
 }
-
-
-
 
 
 void append_text_ammo_amount_word(u8 *buffer, AMMOTYPE ammotype,u32 amount)
@@ -11168,7 +11505,7 @@ void generate_language_specific_text_for_weapon(u8 *finalstring, ITEM_IDS itemty
           }
     }
 
-    switch(itemtype)
+    switch(CART_ITEMSW(CKSW_PICKUP_TEXT, itemtype))
     {
         case ITEM_THROWKNIFE:
         case ITEM_GRENADE:
@@ -11323,9 +11660,6 @@ void display_text_for_weapon_in_lower_left_corner(ITEM_IDS weaponid)
 }
 
 
-
-
-
 // Perfect Dark propobj.c: s32 propPickupByPlayer(struct prop *prop, bool showhudmsg)
 TICKOP propPickupByPlayer(PropRecord *prop, bool showstring)
 {
@@ -11334,6 +11668,7 @@ TICKOP propPickupByPlayer(PropRecord *prop, bool showstring)
 
     op = TICKOP_NONE;
     obj = prop->obj;
+
 
     if (g_CurrentPlayer->bonddead || g_ClockTimer == 0)
     {
@@ -11395,7 +11730,9 @@ TICKOP propPickupByPlayer(PropRecord *prop, bool showstring)
             {
                 ammotype = i + 1;
 
-                if (ammotype == AMMO_9MM_2)
+                /* this cart's own branch at 7F050348: Tournament Edition makes
+                 * it unconditional, slot 2 is its rifles' ammo (cartconst.h) */
+                if (ammotype == AMMO_9MM_2 && CART_K(CK_AMMO2_FOLD_GIVE, 1) == 1)
                 {
                     ammotype = AMMO_9MM;
                 }
@@ -11805,7 +12142,7 @@ TICKOP objTickPlayer(struct PropRecord* prop)
 
             sp64 = i + 1;
 
-            if (i == 1) {
+            if (i == 1 && CART_K(CK_AMMO2_FOLD_FULL, 1) == 1) {   /* the cart's branch at 7F0509C0 (cartconst.h) */
                 sp64 = 1;
             }
 
@@ -11914,7 +12251,7 @@ TICKOP objTickPlayer(struct PropRecord* prop)
             }
         }
 
-        if (pickup != 0) 
+        if (pickup != 0)
         {
             return propPickupByPlayer(prop, TRUE);
         }
@@ -12141,6 +12478,10 @@ WeaponObjRecord* weaponCreate(bool musthaveprop, bool musthavemodel, ModelFileHe
     s32 sp40 = -1;
     s32 sp3c = -1;
 
+    if (g_NextWeaponSlot >= g_PortWeaponSlots)
+    {
+        g_NextWeaponSlot = 0;   /* PORT: never start past the live pool (chrai.h) */
+    }
     for (i = g_NextWeaponSlot; TRUE; )
     {
 
@@ -12173,7 +12514,7 @@ WeaponObjRecord* weaponCreate(bool musthaveprop, bool musthavemodel, ModelFileHe
             }
         }
 
-        i = (i + 1) % MAX_WEAPON_SLOTS;
+        i = (i + 1) % g_PortWeaponSlots;
 
         if (i == g_NextWeaponSlot)
         {
@@ -12183,7 +12524,7 @@ WeaponObjRecord* weaponCreate(bool musthaveprop, bool musthavemodel, ModelFileHe
 
     if (sp44 >= 0)
     {
-        g_NextWeaponSlot = (sp44 + 1) % MAX_WEAPON_SLOTS;
+        g_NextWeaponSlot = (sp44 + 1) % g_PortWeaponSlots;
         return &g_WeaponSlots[sp44];
     }
 
@@ -12201,7 +12542,7 @@ WeaponObjRecord* weaponCreate(bool musthaveprop, bool musthavemodel, ModelFileHe
             objFreePermanently((ObjectRecord *)&g_WeaponSlots[sp40], TRUE);
         }
 
-        g_NextWeaponSlot = (sp40 + 1) % MAX_WEAPON_SLOTS;
+        g_NextWeaponSlot = (sp40 + 1) % g_PortWeaponSlots;
         return (g_WeaponSlots + sp40);
     }
 
@@ -12222,7 +12563,7 @@ WeaponObjRecord* weaponCreate(bool musthaveprop, bool musthavemodel, ModelFileHe
             objFreePermanently((ObjectRecord *)&g_WeaponSlots[sp3c], TRUE);
         }
 
-        g_NextWeaponSlot = (sp3c + 1) % MAX_WEAPON_SLOTS;
+        g_NextWeaponSlot = (sp3c + 1) % g_PortWeaponSlots;
         return (g_WeaponSlots + sp3c);
     }
 
@@ -12256,6 +12597,10 @@ HatRecord *hatCreate(bool musthaveprop, bool musthavemodel, ModelFileHeader *mod
 	s32 var_s1 = -1;
 	s32 var_s3 = -1;
 
+	if (g_NextHatSlot >= g_PortHatSlots)
+	{
+		g_NextHatSlot = 0;   /* PORT: never start past the live pool (chrai.h) */
+	}
 	for (i = g_NextHatSlot; TRUE; )
 	{
 		if (g_HatSlots[i].prop == NULL)
@@ -12281,7 +12626,7 @@ HatRecord *hatCreate(bool musthaveprop, bool musthavemodel, ModelFileHeader *mod
 			}
 		}
 
-		i = (i + 1) % MAX_HAT_SLOTS;
+		i = (i + 1) % g_PortHatSlots;
 
 		if (i == g_NextHatSlot)
 		{
@@ -12291,7 +12636,7 @@ HatRecord *hatCreate(bool musthaveprop, bool musthavemodel, ModelFileHeader *mod
 
 	if (sp54 >= 0)
 	{
-		g_NextHatSlot = (sp54 + 1) % MAX_HAT_SLOTS;
+		g_NextHatSlot = (sp54 + 1) % g_PortHatSlots;
 		return (g_HatSlots + sp54);
 	}
 
@@ -12309,7 +12654,7 @@ HatRecord *hatCreate(bool musthaveprop, bool musthavemodel, ModelFileHeader *mod
 			objFreePermanently((ObjectRecord*)&g_HatSlots[var_s1], TRUE);
 		}
 
-		g_NextHatSlot = (var_s1 + 1) % MAX_HAT_SLOTS;
+		g_NextHatSlot = (var_s1 + 1) % g_PortHatSlots;
 		return (g_HatSlots + var_s1);
 	}
 
@@ -12330,7 +12675,7 @@ HatRecord *hatCreate(bool musthaveprop, bool musthavemodel, ModelFileHeader *mod
 			objFreePermanently((ObjectRecord*)&g_HatSlots[var_s3], TRUE);
 		}
 
-		g_NextHatSlot = (var_s3 + 1) % MAX_HAT_SLOTS;
+		g_NextHatSlot = (var_s3 + 1) % g_PortHatSlots;
 		return (g_HatSlots + var_s3);
 	}
 
@@ -12823,18 +13168,15 @@ PropRecord *something_with_generating_object(ChrRecord *self, s32 propid, ITEM_I
 
     if (!prop_header)
     {
-#ifndef TARGET_N64
         /* MP bring-up guard (see modelLoad): a bad propid here fed the
          * NULL-header AV on 4-player load. Log and bail - the chr simply
          * doesn't get the weapon, which every caller tolerates. */
-        if (propid < 0 || propid >= 340 || PitemZ_entries[propid].header == NULL)
+        if (propid < 0 || propid >= (PORT_PROP_RECORDS_CAP - 1) || PitemZ_entries[propid].header == NULL)
         {
-            extern int printf(const char *, ...);
             printf("something_with_generating_object: BAD propid=%d itemid=%d chr=%p\n",
                    propid, itemid, (void *) self);
             return NULL;
         }
-#endif
         prop_header = PitemZ_entries[propid].header;
         modelLoad(propid);
     }
@@ -12894,8 +13236,6 @@ PropRecord *something_with_generating_object(ChrRecord *self, s32 propid, ITEM_I
  */
 PropRecord *chrGiveWeapon(ChrRecord *self, s32 PropID, ITEM_IDS ItemID, s32 flags) //#MATCH
 {
-#ifndef TARGET_N64
-    extern s32 portTrueEnemyRocketsEnabled(void);
     if (portTrueEnemyRocketsEnabled() && cheatIsActive(CHEAT_ENEMY_ROCKETS))
     {
         switch ((s8) ItemID)
@@ -12930,7 +13270,6 @@ PropRecord *chrGiveWeapon(ChrRecord *self, s32 PropID, ITEM_IDS ItemID, s32 flag
                 break;
         }
     }
-#endif
     return something_with_generating_object(self, PropID, ItemID, flags, NULL, NULL);
 }
 
@@ -13028,8 +13367,6 @@ TICKOP weaponTickPlayer(struct PropRecord* arg0)
 }
 
 
-
-
 /*
 * Address: 0x7f052574
 */
@@ -13053,7 +13390,6 @@ void weaponSetGunfireVisible(PropRecord *prop, s32 firing)
         }
     }
 }
-
 
 
 /*
@@ -13081,8 +13417,6 @@ s32 weaponIsGunfireVisible(PropRecord *prop)
 
     return FALSE;
 }
-
-
 
 
 /*
@@ -13136,9 +13470,6 @@ HATTYPE get_hat_model(PropRecord *prop) //#MATCH
         }
     }
 }
-
-
-
 
 
 /**
@@ -13236,7 +13567,6 @@ void door7F0526EC(DoorRecord *door, Mtxf *rhs)
         matrix_column_3_scalar_multiply_2(-1.0f, rhs);
     }
 }
-
 
 
 /**
@@ -13567,6 +13897,7 @@ s32 sub_GAME_7F053894(coord3d *pos, f32 low, f32 high)
     shortest_distance = high;
     count = getPlayerCount();
 
+
     for (index = 0; index < count; index++)
     {
         prop  = g_playerPointers[index]->prop;
@@ -13584,257 +13915,6 @@ s32 sub_GAME_7F053894(coord3d *pos, f32 low, f32 high)
 }
 
 
-#ifndef TARGET_N64
-/* ---------------------------------------------------------------------------
- * STEREO PANNING of positional sfx (solo only).
- *
- * Vanilla never drives pan from an emitter's position. snd.c starts every
- * voice at soundState->pan == AL_PAN_CENTER plus the bank's static
- * samplePan, and no game code posts AL_SNDP_PAN_EVT, so positional audio is
- * distance ATTENUATION only (sub_GAME_7F053894 -> AL_SNDP_VOL_EVT above).
- * Everything below that was already stereo: port/src/audio_pc.c keeps
- * separate MAIN_L/MAIN_R buses, the envmixer ramps the two channels from
- * independent volume/rate/target triples, and libultrare/audio/env.c turns
- * a pan into an equal-power L/R pair. The only missing piece was a pan
- * value, which is what this block supplies.
- *
- * SOLO ONLY. With two to four viewports there is no single listener: a
- * sound to the left of player 1 is to the right of player 2, and one pair
- * of speakers cannot serve both, so a shared pan would be wrong for
- * everyone but whoever it was computed for. getPlayerCount() >= 2 drops the
- * listener (portSndSetListener below) and every voice stays at the vanilla
- * centre - identical output to before this feature existed.
- * ------------------------------------------------------------------------ */
-
-/* Pan offset at full lateral displacement, out of the 63 that AL_PAN_LEFT /
- * AL_PAN_RIGHT allow either side of AL_PAN_CENTER. Deliberately short of
- * hard panning: a voice that collapses into one speaker as it crosses the
- * screen edge reads as a fault rather than as placement, and GE's own music
- * never pans harder than this. */
-#define SND_PAN_SPREAD 48.0f
-
-/* Under this range the direction to an emitter is dominated by its own size
- * and by the camera sitting forward of Bond's chest, so it swings wildly
- * over a step or two for no audible reason; fade the pan back to centre
- * instead. 200 is the engine's own near-field constant - the distance
- * sub_GAME_7F0537B8 subtracts before its sqrt falloff. */
-#define SND_PAN_NEARFIELD 200.0f
-
-static coord3d s_SndListenerPos;
-static coord3d s_SndListenerRight;
-static s32     s_SndListenerValid = 0;
-
-/**
- * Snapshot the listener from the camera that is about to be rendered.
- * Called from bondview.c currentPlayerSetViewToWorldMtxf, the one place the
- * view->world matrix is installed, so the listener always follows what the
- * player is actually looking through - Bond, a cinematic camera, the
- * intro fly-through.
- *
- * The matrix MUST be copied, not held: bondview2.c builds it into
- * g_CurrentPlayer->field_68, which comes from dynAllocateMatrix() - a
- * per-frame display list pool. Keeping the pointer would have the next
- * tick's sound posts read whatever the renderer recycled that memory into.
- *
- * Row 0 is the camera's world-space RIGHT axis and row 3 its world position
- * (matrixmath.c matrix_4x4_set_basis_and_position). View space is +x right:
- * bondview.c transform3Dto2DCoords maps a view point to
- * screen_centre - x/z * k, and z is negative ahead of the camera, so a
- * positive x lands right of centre.
- */
-void portSndSetListener(Mtxf *viewToWorld)
-{
-    if (viewToWorld == NULL || getPlayerCount() >= 2)
-    {
-        s_SndListenerValid = 0;
-        return;
-    }
-
-    s_SndListenerRight.x = viewToWorld->m[0][0];
-    s_SndListenerRight.y = viewToWorld->m[0][1];
-    s_SndListenerRight.z = viewToWorld->m[0][2];
-
-    s_SndListenerPos.x = viewToWorld->m[3][0];
-    s_SndListenerPos.y = viewToWorld->m[3][1];
-    s_SndListenerPos.z = viewToWorld->m[3][2];
-
-    s_SndListenerValid = 1;
-}
-
-/**
- * The pan (AL_PAN_LEFT..AL_PAN_RIGHT, AL_PAN_CENTER when there is nothing
- * to say) for a world position, as heard from the snapshotted listener.
- *
- * The lateral term is the emitter's view-space x divided by its range, i.e.
- * the sine of its azimuth - so a sound directly overhead or directly ahead
- * pans to centre on its own, and one abeam pans fully, without a separate
- * elevation case.
- */
-static s32 portSndPanForXYZ(f32 x, f32 y, f32 z)
-{
-    f32 dx;
-    f32 dy;
-    f32 dz;
-    f32 distance;
-    f32 lateral;
-    s32 pan;
-
-    if (!s_SndListenerValid)
-    {
-        return AL_PAN_CENTER;
-    }
-
-    dx = x - s_SndListenerPos.x;
-    dy = y - s_SndListenerPos.y;
-    dz = z - s_SndListenerPos.z;
-
-    distance = sqrtf(dx * dx + dy * dy + dz * dz);
-    if (distance < 1.0f)
-    {
-        return AL_PAN_CENTER; /* on top of the listener: no direction to give */
-    }
-
-    lateral = (dx * s_SndListenerRight.x + dy * s_SndListenerRight.y + dz * s_SndListenerRight.z) / distance;
-
-    if (distance < SND_PAN_NEARFIELD)
-    {
-        lateral *= distance / SND_PAN_NEARFIELD;
-    }
-
-    pan = AL_PAN_CENTER + (s32)(lateral * SND_PAN_SPREAD);
-
-    if (pan < AL_PAN_LEFT)
-    {
-        pan = AL_PAN_LEFT;
-    }
-    else if (pan > AL_PAN_RIGHT)
-    {
-        pan = AL_PAN_RIGHT;
-    }
-    return pan;
-}
-
-s32 portSndPanForPos(coord3d *pos)
-{
-    if (pos == NULL)
-    {
-        return AL_PAN_CENTER;
-    }
-    return portSndPanForXYZ(pos->x, pos->y, pos->z);
-}
-
-/**
- * Say where one sound is, if that has changed since we last said it.
- * Shared by the owner-driven post and the per-field re-pan, so both agree
- * on what "unchanged" means.
- */
-static void portSndPanPost(ALSoundState *state, const f32 *pos)
-{
-    s32 pan = portSndPanForXYZ(pos[0], pos[1], pos[2]);
-
-    if ((s32) state->pan != pan)
-    {
-        sndCreatePostEvent(state, AL_SNDP_PAN_EVT, pan);
-    }
-}
-
-/**
- * Pan one sound to where it is in the world. Sits beside the distance
- * volume post at every positional call site, and posts exactly the way the
- * volume post does - unconditionally on the state the caller holds.
- *
- * Do NOT try to shortcut this by writing ->pan directly on `state` when it
- * is not yet SOUND_STATE_PLAYING. Every state the callers hand over is a
- * SEQUENCE HEAD, and a head is never the state that owns the voice: a
- * 1200-frame Dam capture found 1200 of 1200 posts landing on a state in
- * SOUND_STATE_INIT, so a "only post to a live voice" gate fires never and
- * a direct write lands on the wrong object. snd.c's event loop is what
- * bridges the two - AL_SNDP_PAN_EVT is deliberately absent from its
- * isEventForSingleSound mask, so a pan event walks the whole chain via
- * link.next and each member applies it, with alSynSetPan reached on
- * whichever one is actually playing. Same as AL_SNDP_VOL_EVT.
- *
- * The unchanged-pan early-out is what keeps the cost down: pan is quantised
- * to 127 steps and a continuous emitter (a door, a truck, the heli) posts
- * every frame, so without it this would be a second event stream beside the
- * volume one that snd.c's GE_TICKHZ deferral exists to bound. The head's
- * own ->pan is written by the handler, which is what makes it a valid
- * "what did we last say" record to compare against.
- */
-void portSndApplyPan(ALSoundState *state, coord3d *pos)
-{
-    if (state == NULL || pos == NULL)
-    {
-        return;
-    }
-
-    /* Record the emitter FIRST, and regardless of whether panning is
-     * switched on or the listener is up yet: this is the only time most
-     * sounds ever tell us where they are, and portSndPanTick below is what
-     * turns that one statement into "keeps following the player". Recording
-     * unconditionally also means flipping the option on mid-level takes
-     * effect on sounds that are already playing. */
-    state->portPanPos[0] = pos->x;
-    state->portPanPos[1] = pos->y;
-    state->portPanPos[2] = pos->z;
-    state->portPanTracked = 1;
-
-    if (!s_SndListenerValid || !portStereoPan())
-    {
-        return;
-    }
-
-    portSndPanPost(state, state->portPanPos);
-}
-
-/**
- * Re-pan every live tracked sound against the current listener. Called once
- * a FIELD from lv.c, beside sndFlushDeferredVolumes.
- *
- * This is what makes the panning survive a turn. Nearly every positional
- * sfx is a one-shot whose owner posts its position exactly once, at the
- * moment it starts (`chrobjSndCreatePostEventDefault(sndPlaySfx(...), &pos)`
- * is the shape); only the continuous emitters - doors, trucks, the heli,
- * the AI slots - refresh per frame. Without this pass a guard's death
- * scream is pinned to the ear it began in and stays there while the player
- * spins, which is precisely the "sound stops tracking when I turn" report.
- *
- * Walking snd.c's allocated list rather than a table of our own is what
- * keeps the lifetime honest: a finished sound is unlinked from that list by
- * sndUnlinkClearSound, and a recycled state has portPanTracked cleared by
- * sndSetupSound, so there is nothing here to invalidate or evict.
- *
- * Field-scoped by construction, so it cannot flood the event queue at a
- * raised GE_TICKHZ the way a per-tick pass would, and the unchanged-pan
- * check in portSndPanPost means a player standing still posts nothing.
- */
-void portSndPanTick(void)
-{
-    ALSoundState *state;
-    s32 guard;
-
-    if (!s_SndListenerValid || !portStereoPan())
-    {
-        return;
-    }
-
-    /* bounded like sndPlayerVoiceHandler's spin net: the list is built by
-     * pointer surgery in sndSetupSound, and a walk here must not be what
-     * turns a corrupted link into a hang */
-    state = sndGetAllocatedList();
-    for (guard = 0; state != NULL && guard < 512; guard++)
-    {
-        if (state->portPanTracked)
-        {
-            portSndPanPost(state, state->portPanPos);
-        }
-        state = (ALSoundState *) state->link.next;
-    }
-}
-#endif
-
-
-#ifndef TARGET_N64
 /* How far below the lowest room floor a projectile must fall before it is
  * binned, in ROOM-BOUNDS units (bgGetLevelFloorY's space). Room boxes are
  * tight, so a projectile can dip fractionally under the lowest one while
@@ -13865,18 +13945,15 @@ s32 portProjectileBelowWorld(ObjectRecord *obj)
 
     return (obj->runtime_pos.y * get_room_data_float1()) < (floorY - PROJECTILE_VOID_MARGIN);
 }
-#endif
 
 
 void chrobjSndCreatePostEvent(ALSoundState *state, coord3d *pos, f32 low, f32 high)
 {
     sndCreatePostEvent(state, 8, sub_GAME_7F053894(pos, low, high));
-#ifndef TARGET_N64
     /* the choke point nearly every positional sfx already goes through for
      * its distance volume - doors, chrs, guns, explosions, glass, mines,
      * autoguns - so panning them is one call here */
     portSndApplyPan(state, pos);
-#endif
 }
 
 
@@ -13923,9 +14000,7 @@ void sub_GAME_7F053A3C(DoorRecord* arg0)
             assert( po->audiostate!=NULL);
             #endif
             sndCreatePostEvent(arg0->openSoundState, 8, sp1C);
-#ifndef TARGET_N64
             portSndApplyPan(arg0->openSoundState, &arg0->prop->pos);
-#endif
         }
 
         if (close_playing != 0)
@@ -13934,9 +14009,7 @@ void sub_GAME_7F053A3C(DoorRecord* arg0)
             assert( po->audiostate2!=NULL);
             #endif
             sndCreatePostEvent(arg0->closeSoundState, 8, sp1C);
-#ifndef TARGET_N64
             portSndApplyPan(arg0->closeSoundState, &arg0->prop->pos);
-#endif
         }
     }
 }
@@ -13954,8 +14027,6 @@ void door7F053B10(DoorRecord *door) //#MATCH
         sndDeactivate(door->closeSoundState);
     }
 }
-
-
 
 
 void doorPlayOpenSound0(DoorRecord *door) {
@@ -14083,10 +14154,6 @@ void doorPlayOpenSound0(DoorRecord *door) {
 }
 
 
-
-
-
-
 void doorPlayOpenSound1(DoorRecord *door) {
     ALSoundState *soundState = NULL;
     ALSoundState *pendingState = NULL;
@@ -14197,9 +14264,6 @@ void doorPlayOpenSound1(DoorRecord *door) {
 }
 
 
-
-
-
 void doorPlayCloseSound0(DoorRecord *door) {
     ALSoundState *soundState = NULL;
 
@@ -14254,9 +14318,6 @@ void doorPlayCloseSound0(DoorRecord *door) {
 
     sub_GAME_7F053A3C(door);
 }
-
-
-
 
 
 void doorPlayCloseSound1(DoorRecord *door)
@@ -14533,7 +14594,6 @@ f32 chrobjFogVisRangeRelated(PropRecord *prop, f32 size)
 
     ret = 1.0f;
 
-#ifndef TARGET_N64
     /* midas.ini [display] distance_fading (off by default): this is a
      * SECOND, independent distance-fade curve from fogGetPropDistColor -
      * it fades chr/obj alpha toward 0 (not just a colour tint) as
@@ -14544,13 +14604,11 @@ f32 chrobjFogVisRangeRelated(PropRecord *prop, f32 size)
      * guards and props still visibly faded/vanished with the option
      * "disabled". */
     {
-        extern s32 portDistanceFadingEnabled(void);
         if (!portDistanceFadingEnabled())
         {
             return ret;
         }
     }
-#endif
 
     nfd = fogGetNearFogValuesP();
 
@@ -14584,17 +14642,14 @@ bool sub_GAME_7F054C58(coord3d *coord, f32 arg1)
     coord3d tmp;
     f32 sp20;
 
-#ifndef TARGET_N64
     /* With midas.ini distance_fading off, skip this hard distance cull too,
      * or objects stay fully opaque and then pop out at the cutoff. */
     {
-        extern s32 portDistanceFadingEnabled(void);
         if (!portDistanceFadingEnabled())
         {
             return result;
         }
     }
-#endif
 
     ptr = (coord3d*)fogGetNearFogValuesP();
 
@@ -14608,24 +14663,17 @@ bool sub_GAME_7F054C58(coord3d *coord, f32 arg1)
         tmp.z = coord->z - campos->z;
 
         sp20 = tmp.f[0] * mtx->m[0][0] + tmp.f[1] * mtx->m[0][1] + tmp.f[2] * mtx->m[0][2];
-#ifndef TARGET_N64
         {   /* Measure the cull with the same camera depth the distance fade
              * uses, so objects vanish exactly where the fade reaches 0. Rare's
              * row-0 measure is not depth, and GE_RARECULL=1 restores it. */
-            extern char *getenv(const char *);
             static s32 rare = -1;
 
-            if (rare < 0)
-            {
-                const char *e = getenv("GE_RARECULL");
-                rare = (e != NULL && e[0] != '0') ? 1 : 0;
-            }
+            portEnvNonZero("GE_RARECULL", &rare);
             if (!rare)
             {
                 sp20 = -(tmp.f[0] * mtx->m[0][2] + tmp.f[1] * mtx->m[1][2] + tmp.f[2] * mtx->m[2][2]);
             }
         }
-#endif
 
         if (sp20 > ptr->z)
         {
@@ -14646,7 +14694,6 @@ bool sub_GAME_7F054C58(coord3d *coord, f32 arg1)
 /**
  * Address: 7F054D6C
  */
-#ifndef TARGET_N64
 /* FADE DIAGNOSTIC (console cl_fadedbg 1): keeps each object's last
  * visibility verdict and logs every change with its depth and the check that
  * decided it, so walking up to a popping object names the cause:
@@ -14657,7 +14704,6 @@ bool sub_GAME_7F054C58(coord3d *coord, f32 arg1)
  *   fading   drawn with alpha < 255
  *   solid    drawn opaque */
 s32 g_PortFadeDbg;
-extern s32 portDistanceFadingEnabled(void);   /* video.c */
 
 void portFadeDbgSet(s32 on)
 {
@@ -14703,7 +14749,6 @@ static void portFadeNote(PropRecord *prop, s32 state, s32 alpha, f32 foga)
     keys[h] = prop;
     vals[h] = (u8) state;
 }
-#endif
 
 bool posIsOnScreen(PropRecord *prop, coord3d *pos, f32 arg2, bool arg3)
 {
@@ -14714,6 +14759,17 @@ bool posIsOnScreen(PropRecord *prop, coord3d *pos, f32 arg2, bool arg3)
     bbox2d bbox;
 
     result = FALSE;
+    {   /* PORT: GE_ORTHO map captures (harness_ortho.c): every object is on screen -
+         * the test below is the perspective camera's, and left most of Depot's
+         * crates out of the top-down view. Not doors: Dam's security gate, forced
+         * on screen, drew as a starburst over every tile near it */
+        extern s32 portOrthoActive(void);
+
+        if (portOrthoActive() && prop->type != PROP_TYPE_DOOR)
+        {
+            return TRUE;
+        }
+    }
     chraiGetPropRoomIds(prop, room_ids);
     rooms = room_ids;
     roomnum = *rooms;
@@ -14722,7 +14778,6 @@ bool posIsOnScreen(PropRecord *prop, coord3d *pos, f32 arg2, bool arg3)
     {
         if (getROOMID_isRendered(roomnum) != 0)
         {
-#ifndef TARGET_N64
             if (g_PortFadeDbg && prop->type == PROP_TYPE_OBJ)
             {
                 if (!fogPositionIsVisibleThroughFog(pos, arg2))
@@ -14734,7 +14789,6 @@ bool posIsOnScreen(PropRecord *prop, coord3d *pos, f32 arg2, bool arg3)
                     portFadeNote(prop, 2, 0, 0.0f);
                 }
             }
-#endif
             if (fogPositionIsVisibleThroughFog(pos, arg2) && (!arg3 || sub_GAME_7F054C58(pos, arg2)))
             {
                 if (getPropCombinedRoomsBBox2D(prop, &bbox) != 0)
@@ -14772,8 +14826,6 @@ bool posIsOnScreen(PropRecord *prop, coord3d *pos, f32 arg2, bool arg3)
 }
 
 
-
-#ifndef TARGET_N64
 /* GE_DOORDBG=1 (diag): one line per completed door motion (opening/closing
  * -> stationary), so door speed can be checked with numbers:
  *   fields  = sum of portAnimTicks() the door actually integrated
@@ -14808,7 +14860,6 @@ static struct PortDoorDbg s_portDoorDbg[PORT_DOORDBG_SLOTS];
 static s32 portDoorDbgOn(void)
 {
     static s32 on = -1;
-    extern char *getenv(const char *);
     if (on < 0)
     {
         const char *env = getenv("GE_DOORDBG");
@@ -14952,7 +15003,6 @@ static void portDoorDbgFinish(DoorRecord *door)
 
     d->door = NULL;
 }
-#endif
 
 /**
 * Loaded to 7F054EA8.
@@ -14963,9 +15013,7 @@ s32 updateDoorDisplacement(DoorRecord* door)
 
     if (door->openstate == DOORSTATE_OPENING)
     {
-#ifndef TARGET_N64
         portDoorDbgPass(door);
-#endif
         chrobjApplySpeed(&door->openPosition, door->maxFrac, &door->speed, door->accel, door->decel, door->maxSpeed);
 
         if (door->maxFrac <= door->openPosition)
@@ -14984,9 +15032,7 @@ s32 updateDoorDisplacement(DoorRecord* door)
     }
     else if (door->openstate == DOORSTATE_CLOSING)
     {
-#ifndef TARGET_N64
         portDoorDbgPass(door);
-#endif
         chrobjApplySpeed(&door->openPosition, 0.0f, &door->speed, door->accel, door->decel, door->maxSpeed);
 
         if (door->maxFrac <= door->openPosition)
@@ -15008,8 +15054,6 @@ s32 updateDoorDisplacement(DoorRecord* door)
 }
 
 
-
-#ifndef TARGET_N64
 #define PORT_DOOR_RING_MAX 4
 
 /* A fractional step lets a blocked door creep far closer to a truck or guard than
@@ -15017,7 +15061,6 @@ s32 updateDoorDisplacement(DoorRecord* door)
  * step from the same state to be clear, as the 60 tick would test it. */
 static s32 portDoorSubFieldClear(DoorRecord *door, f32 *speeds, s32 count)
 {
-    extern s32 g_portApplySpeedFieldPaced;
     f32 pos[PORT_DOOR_RING_MAX];
     f32 spd[PORT_DOOR_RING_MAX];
     DoorRecord *d;
@@ -15072,7 +15115,6 @@ static s32 portDoorSubFieldClear(DoorRecord *door, f32 *speeds, s32 count)
 
     return clear;
 }
-#endif
 
 /**
  * NTSC address 0x7F054FB4.
@@ -15089,10 +15131,8 @@ void door7F054FB4(DoorRecord *door)
     struct ModelRoData_DisplayList_CollisionRecord *temp_s0;
     struct ModelRwData_DisplayList_CollisionRecord *temp_v0_3;
 
-#ifndef TARGET_N64
     f32 portSpeeds[PORT_DOOR_RING_MAX];
     s32 portCount = 0;
-#endif
 
     var_s4 = 0;
     var_s5 = 1;
@@ -15101,13 +15141,11 @@ void door7F054FB4(DoorRecord *door)
     while (var_s1 != NULL)
     {
         var_s1->lastcalc60f = var_s1->openPosition;
-#ifndef TARGET_N64
         if (portCount < PORT_DOOR_RING_MAX)
         {
             portSpeeds[portCount] = var_s1->speed;
         }
         portCount++;
-#endif
         if (updateDoorDisplacement(var_s1) != 0)
         {
             var_s4 = 1;
@@ -15127,7 +15165,11 @@ void door7F054FB4(DoorRecord *door)
         while (var_s1 != NULL)
         {
             doorUpdateBbox(var_s1);
-            var_s5 = sub_GAME_7F0448A8(var_s1->prop);
+            {
+                {
+                    var_s5 = sub_GAME_7F0448A8(var_s1->prop);
+                }
+            }
 
             if (var_s5 == 0)
             {
@@ -15141,12 +15183,10 @@ void door7F054FB4(DoorRecord *door)
                 break;
             }
         }
-#ifndef TARGET_N64
         if (var_s5 != 0)
         {
             var_s5 = portDoorSubFieldClear(door, portSpeeds, portCount);
         }
-#endif
     }
 
     var_s1 = door;
@@ -15160,9 +15200,7 @@ void door7F054FB4(DoorRecord *door)
                 {
                     if (var_s1->maxFrac <= var_s1->openPosition)
                     {
-#ifndef TARGET_N64
                         portDoorDbgFinish(var_s1);
-#endif
                         var_s1->openstate = DOORSTATE_STATIONARY;
                         var_s1->speed = 0.0f;
                         var_s1->openedTime = (u32) g_GlobalTimer;
@@ -15172,9 +15210,7 @@ void door7F054FB4(DoorRecord *door)
                 }
                 else if ((var_s1->openstate == DOORSTATE_CLOSING) && (var_s1->openPosition <= 0.0f))
                 {
-#ifndef TARGET_N64
                     portDoorDbgFinish(var_s1);
-#endif
                     var_s1->openstate = DOORSTATE_STATIONARY;
                     var_s1->speed = 0.0f;
                     var_s1->openedTime = 0;
@@ -15629,14 +15665,12 @@ TICKOP propdoorInteract(PropRecord* doorprop)
     {
         sp28 = 0;
     }
-#ifndef TARGET_N64
     if (cheatIsActive(CHEAT_PORT_UNLOCK_DOORS))
     {   /* UNLOCK DOORS (the cheat menu's PORT tab): the
          * player opens every door - no key, an unshot padlock, the locked
          * side of a one-way door. Guards' own door use is not this path. */
         sp28 = 1;
     }
-#endif
 
     if (sp28 != 0)
     {
@@ -15802,8 +15836,45 @@ void handle_gas_damage(void)
 }
 
 
+/* CO-OP: the countdown's hide reasons that belong to one player - the watch
+ * (4), the damage flash (8), a control lock (16) - are that player's own
+ * (bondview2.c portCoopHudFlagsOn: a teammate's death flash hid the clock on
+ * every screen of the machine for the rest of the mission). The script's show
+ * / hide (1) and the plastique's (2) stay the mission's. */
+#define PORT_CLOCK_SEATBITS (4 | 8 | 16)
+static s32 s_ClockSeatFlag[MAX_PLAYER_COUNT];
+
+void portClockSeatReset(void)
+{
+    memset(s_ClockSeatFlag, 0, sizeof(s_ClockSeatFlag));
+}
+
+/** the countdown's hide reasons for player p (0 = shown) */
+s32 portClockHiddenSeat(s32 p)
+{
+    if (portCoopHudFlagsOn())
+    {
+        return clock_drawn_flag | s_ClockSeatFlag[p & MAX_PLAYER_MASK];
+    }
+    return clock_drawn_flag;
+}
+
 void countdownTimerSetVisible(int clocklockbits, bool unset)
 {
+    if (portCoopHudFlagsOn() && (clocklockbits & PORT_CLOCK_SEATBITS))
+    {
+        const s32 p = get_cur_playernum() & MAX_PLAYER_MASK;
+
+        if (unset)
+        {
+            s_ClockSeatFlag[p] &= ~(clocklockbits & PORT_CLOCK_SEATBITS);
+        }
+        else
+        {
+            s_ClockSeatFlag[p] |= clocklockbits & PORT_CLOCK_SEATBITS;
+        }
+        clocklockbits &= ~PORT_CLOCK_SEATBITS;
+    }
     if (unset)
     {
         clock_drawn_flag &= ~clocklockbits;
@@ -15980,7 +16051,7 @@ void sub_GAME_7F056690(void)
                 }
                 if (sub_GAME_7F04B590(s1->model->obj, t0) != 0)
                 {
-                    new_var = &s3->datas[s0->RwDataIndex];
+                    new_var = (void *) MODEL_RWDATA_SLOT(s3->datas, s0->RwDataIndex);
                     if ((s32)s0->Vertices != (s32)*new_var)
                     {
                         objFreePermanently(s1, 1);
@@ -16021,5 +16092,113 @@ void drop_inventory(void)
                 objDrop(prop);
             }
         }
+    }
+}
+
+/* GE_MONAUDIT=1 (lv.c, before each pass's shot): is every on-screen monitor
+ * screen's per-frame display list - process_monitor_animation_microcode leaves
+ * it in the node's rwdata, in the dynamic gfx buffer, and the shot's hit test
+ * walks it (bgTestHitOnObj) - still the list it built? A stale one is another
+ * pass's commands (docs/port/netplay-coop.md "Skipped, not rolled back").
+ * Prints "ge: monaudit: ok N stale M" every 600 passes. */
+static s32 portMonScreenOk(Model *model, ModelNode *node)
+{
+    union ModelRwData *rw;
+    Gfx *g;
+    s32 i;
+
+    if (node == NULL || (node->Opcode & 0xff) != MODELNODE_OPCODE_DLCOLLISION)
+    {
+        return -1;
+    }
+    rw = modelGetNodeRwData(model, node);
+    g = rw->DisplayListCollisions.gdl;
+    {
+        if (g == NULL || (u8 *) g < g_GfxBuffers[0] || (u8 *) g >= g_GfxBuffers[2])
+        {
+            return -1;   /* the model's own list: never rendered yet */
+        }
+    }
+    if ((u8) (g->words.w0 >> 24) != (u8) G_SETGEOMETRYMODE)
+    {
+        return 0;
+    }
+    for (i = 0; i < 64; i++, g++)
+    {
+        if ((u8) (g->words.w0 >> 24) == (u8) G_ENDDL)
+        {
+            return 0;
+        }
+        if ((u8) (g->words.w0 >> 24) == (u8) G_VTX && g->words.w1 == 0x04000000u)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void portMonitorGdlAudit(void)
+{
+    static s32 on = -1;
+    static s32 nok, nstale, nlog, last;
+    PropRecord *prop;
+
+    if (on < 0)
+    {
+        on = getenv("GE_MONAUDIT") != NULL;
+    }
+    if (!on)
+    {
+        return;
+    }
+    for (prop = chrpropGetActiveTail(); prop != NULL; prop = prop->prev)
+    {
+        ObjectRecord *obj;
+        s32 k, n;
+
+        if (prop->type != PROP_TYPE_OBJ || prop->obj == NULL || prop->obj->model == NULL
+            || (prop->flags & PROPFLAG_ONSCREEN) == 0)   /* the shot tests only these */
+        {
+            continue;
+        }
+        obj = prop->obj;
+        if (obj->type == PROPDEF_MONITOR)
+        {
+            n = 1;
+        }
+        else if (obj->type == PROPDEF_MULTI_MONITOR)
+        {
+            n = 4;
+        }
+        else
+        {
+            continue;
+        }
+        for (k = 0; k < n; k++)
+        {
+            const s32 r = portMonScreenOk(obj->model, obj->model->obj->Switches[k]);
+
+            if (r == 1)
+            {
+                nok++;
+            }
+            else if (r == 0)
+            {
+                nstale++;
+                if (nlog < 20)
+                {
+                    nlog++;
+                    Gfx *g0 = modelGetNodeRwData(obj->model, obj->model->obj->Switches[k])->DisplayListCollisions.gdl;
+                    fprintf(stderr, "ge: monaudit: STALE screen %d of obj %p (type %d) player %d onscreen %d gdl %p %08x %08x %08x %08x\n",
+                            (int) k, (void *) obj, (int) obj->type, (int) get_cur_playernum(),
+                            (prop->flags & PROPFLAG_ONSCREEN) != 0, (void *) g0, g0[0].words.w0, g0[0].words.w1, g0[1].words.w0, g0[1].words.w1);
+                }
+            }
+        }
+    }
+    if (++last >= 600)
+    {
+        last = 0;
+        fprintf(stderr, "ge: monaudit: ok %d stale %d\n", (int) nok, (int) nstale);
     }
 }

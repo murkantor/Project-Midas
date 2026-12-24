@@ -66,6 +66,12 @@ struct TextureCacheValue {
     uint8_t cms, cmt;
     bool linear_filter;
     bool mip_filter; /* GE: minifying through a mip chain (N64 G_TL_LOD draw) */
+    uint8_t alpha_class; /* GE solid-core XLU: what the uploaded image's alpha holds - 1 scanned, 2 has
+                          * texels below 255, 4 has texels strictly between 0 and 255, 8 = a MASK: solid
+                          * texels, and any in-between ones only as an edge ramp under 3 texels wide.
+                          * 0 = never scanned (not uploaded through ge_upload_tex): not a mask */
+    uint8_t alpha_mid;   /* ... percent of its in-between texels that are INTERIOR (all 4 neighbours in
+                          * between too): ~0 for an antialiased mask, high for glass / haze */
 
     std::list<struct TextureCacheMapIter>::iterator lru_location;
 };

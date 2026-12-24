@@ -17,6 +17,13 @@ struct headHat
 
 extern struct headHat headHat_array_8003E464[168];
 
+/* PC: room for a mod that ADDS records (Goldfinger: 126 characters, 416
+ * props, read from the cart by romdata_tables.c into the zeroed tail). The
+ * all-zero terminator record still ends each table - walk to it, never to
+ * the array size. */
+#define PORT_CHR_RECORDS_CAP  256
+#define PORT_PROP_RECORDS_CAP 512
+
 extern struct ItemModelFileRecord PitemZ_entries[];
 
 extern struct ModelSkeleton SKELETON(cctv);  /* macro declaration for skeleton_cctv */

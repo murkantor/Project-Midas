@@ -2,13 +2,14 @@
 #include <bondtypes.h>
 #include "chrai.h"
 #include "chrobjdata.h"
-#ifndef TARGET_N64
 #include "frametiming.h" /* tickhz=hw stage-load work counters */
-#endif
 #include "propobj.h"
 #include "loadobjectmodel.h"
 #include "stan.h"
 #include "model.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "objecthandler.h"
+#include "port_game.h"
 
 /**
  * Address 0x7F056850.
@@ -49,6 +50,13 @@ s32 getposstan(struct coord3d *pos, StandTile *stan, f32 radius, struct coord3d 
 */
 s32 sizepropdef(PropDefHeaderRecord *pdef)
 {
+#if IS_64_BIT
+    /* 64-bit: the setup is rebuilt in host layout (romfile_setup.c), whose
+     * record strides come from the same table */
+    {
+        return romfileSetupHostWords(pdef->type);
+    }
+#endif
     #if 1
     switch (pdef->type)
     {
@@ -262,9 +270,7 @@ ObjectRecord *setupGetPtrToCommandByIndex(s32 index) //#MATCH
         s32 i;
         for (i = 0; object->type != PROPDEF_END; i++)
         {
-#ifndef TARGET_N64
             g_PortHwWork[PORTHW_SETUPIDX_STEPS]++;
-#endif
             if (i == index)
             {
                 return object;
@@ -338,29 +344,25 @@ s32 setupGetCommandIndexByProp(struct PropRecord *prop)
 
 s32 modelLoad(s32 modelid)
 {
-#ifndef TARGET_N64
     /* Guard against a NULL PitemZ_entries[id].header, seen as an instant crash
      * loading 4-player MP via the hand-weapon equip path; a NULL here means an
      * out-of-range id or a stomped table. Log the culprit and soft-fail, since
      * callers tolerate a missing weapon model far better than a crash. */
     {
-        extern int printf(const char *, ...);
-        if (modelid < 0 || modelid >= 340 || PitemZ_entries[modelid].header == NULL)
+        if (modelid < 0 || modelid >= (PORT_PROP_RECORDS_CAP - 1) || PitemZ_entries[modelid].header == NULL)
         {
-            printf("modelLoad: BAD modelid=%d header=%p (table 0..339)\n",
+            printf("modelLoad: BAD modelid=%d header=%p (no such record)\n",
                    modelid,
-                   (modelid >= 0 && modelid < 340) ? (void *) PitemZ_entries[modelid].header : (void *) 0);
+                   (modelid >= 0 && modelid < (PORT_PROP_RECORDS_CAP - 1)) ? (void *) PitemZ_entries[modelid].header : (void *) 0);
             return FALSE;
         }
     }
-#endif
     if (PitemZ_entries[modelid].header->RootNode == NULL)
     {
         fileLoad(PitemZ_entries[modelid].header,PitemZ_entries[modelid].filename/*, "prop"*/);
         modelCalculateRwDataLen(PitemZ_entries[modelid].header);
         return TRUE;
     }
-#ifndef TARGET_N64
     /* PORT: compiled-in prop models link with RootNode already set, so the
      * vanilla branch above never assigns per-node RwDataIndexes and every part
      * of a multi-part model shares slot 0 (other parts then draw the last
@@ -368,14 +370,13 @@ s32 modelLoad(s32 modelid)
      * BEFORE the first instance allocates its rwdata, as the chr/gun/menu load
      * paths already do. */
     {
-        static u8 s_RwIndexed[340];
-        if (modelid >= 0 && modelid < 340 && !s_RwIndexed[modelid])
+        static u8 s_RwIndexed[PORT_PROP_RECORDS_CAP];
+        if (modelid >= 0 && modelid < (PORT_PROP_RECORDS_CAP - 1) && !s_RwIndexed[modelid])
         {
             s_RwIndexed[modelid] = 1;
             modelCalculateRwDataLen(PitemZ_entries[modelid].header);
         }
     }
-#endif
     return FALSE;
 }
 
@@ -544,11 +545,7 @@ ObjectRecord *setupFindObjForReuse(s32 wanttype, ObjectRecord **offscreenobjptr,
 /* PORT: (u8)word reads the type byte only on big-endian (type is struct offset
  * 3), so on little-endian the terminator and type checks never matched. Same
  * fault as cleanupObjects. */
-#ifdef TARGET_N64
-#define REUSE_TYPE(c) ((u8)(c)[0])
-#else
 #define REUSE_TYPE(c) (((PropDefHeaderRecord *)(c))->type)
-#endif
 
     if (cmd)
     {

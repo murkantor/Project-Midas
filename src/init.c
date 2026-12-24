@@ -13,6 +13,10 @@
 #include "thread_config.h"
 
 #include "usb.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "pi.h"
+#include "token.h"
+#include "vi.h"
 
 /**
  * EU .data, offset from start of data_seg : 0x22B0

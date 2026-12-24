@@ -49,12 +49,15 @@ void sysFatalError(const char *fmt, ...)
 
 void sysLogPrintf(int32_t level, const char *fmt, ...)
 {
+    extern void portCrashCaptureLine(const char *line); /* crash_report.c */
+    char tmp[1024];
     va_list ap;
     (void) level;
     va_start(ap, fmt);
-    vprintf(fmt, ap);
-    printf("\n");
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
+    printf("%s\n", tmp);
+    portCrashCaptureLine(tmp);
 }
 
 /* hns = hundreds of nanoseconds, per PD's contract */
@@ -91,7 +94,14 @@ void sysLogPowerIfChanged(void);
 
 const char *portBuildString(void)
 {
+#ifdef GE_BUILD_NAME
+    /* a named build (CMakeLists.txt GE_BUILD_NAME, "CLOSED NETPLAY"): its name
+     * and the day it was built - the log line and a crash report keep the
+     * full stamp and the commit */
+    return PORT_BUILD_DATE;
+#else
     return PORT_BUILD_STRING;
+#endif
 }
 
 /* WHICH BUILD THIS IS, for the window title, the legal screen's build line and
@@ -101,7 +111,9 @@ const char *portBuildString(void)
  * spare, so a long branch name can run wide there. */
 const char *portPlatformName(void)
 {
-#ifdef PORT_PLATFORM_NAME
+#if defined(GE_BUILD_NAME)
+    return GE_BUILD_NAME;   /* a named build, in place of its branch */
+#elif defined(PORT_PLATFORM_NAME)
     return PORT_PLATFORM_NAME;
 #else
     return (PORT_BUILD_BRANCH[0] != '\0') ? PORT_BUILD_BRANCH : "PC-Port";

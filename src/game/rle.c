@@ -13,16 +13,11 @@ void rle_expand_8bit(u8 *src, u8 *dst)
     u16 w, h;
     u8 value;
 
-#ifdef TARGET_N64
-    w = *(u16 *)&src[0];
-    h = *(u16 *)&src[2];
-#else
     /* PORT: the source blob is byte-exact big-endian (ramrom_data.c
      * .incbin); a native u16 load swaps the dimensions and the expander
      * runs 66MB past its buffer. Read the header bytes explicitly. */
     w = (u16)((src[0] << 8) | src[1]);
     h = (u16)((src[2] << 8) | src[3]);
-#endif
     remaining = w * h;
     in = &src[10];
 

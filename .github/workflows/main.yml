@@ -10,12 +10,15 @@ on:
   pull_request:
   workflow_dispatch:
 
-# SDL2 mingw devel package version used for the Windows cross-build; must match
-# the third_party/SDL2-<version>/i686-w64-mingw32 path CMakeLists.txt expects.
+# SDL3 version used for every build (3.2.x is the stable series); the mingw
+# devel package must match the third_party/SDL3-<version>/<triple> path
+# CMakeLists.txt expects (x86_64-w64-mingw32, i686-w64-mingw32 for GE_32BIT).
+# The game is 64-bit; build-windows-x86 is the one 32-bit job, kept so
+# testers can A/B (docs/port/sdl3-x64-migration.md section 1).
 env:
-  SDL2_VERSION: 2.30.11
-  SDL2_MINGW_SHA1: a44b17a6521b40e04d7beaae90b4b3ce19e62e7b
-  SDL2_SRC_SHA1: f3cdd91df44653518d4f3db5fdc775170016aa85
+  SDL3_VERSION: 3.4.18
+  SDL3_MINGW_SHA1: b3ff857db027b77c2e046902a136fa2c42da5283
+  SDL3_SRC_SHA1: 847b04b4db4c1f8e4c8f55df90728a62f701adeb
   BASEROM_US_SHA1: abe01e4aeb033b6c0836819f549c791b26cfde83
 
 jobs:
@@ -44,62 +47,69 @@ jobs:
       - name: Convert model binaries and combine images
         run: make convert_props convert_chrs convert_guns combine_images
 
-      - name: Install Linux (i686) build dependencies
+      - name: Install Linux (x86_64) build dependencies
         run: |
-          sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y cmake gcc-multilib g++-multilib \
-            libx11-dev:i386 libxext-dev:i386 libxrandr-dev:i386 libxcursor-dev:i386 \
-            libxfixes-dev:i386 libxi-dev:i386 libxss-dev:i386 libasound2-dev:i386 \
-            libudev-dev:i386 libgl-dev:i386
+          sudo apt-get install -y cmake \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libasound2-dev \
+            libudev-dev libgl-dev libdbus-1-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev
 
-      - name: Cache SDL2 (i686) build
-        id: cache-sdl2-linux
+      - name: Cache SDL3 (x86_64) build
+        id: cache-sdl3-linux
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/sdl2-linux-i686
-          key: sdl2-linux-i686-${{ env.SDL2_VERSION }}-v2
+          path: ~/sdl3-linux-x86_64
+          key: sdl3-linux-x86_64-${{ env.SDL3_VERSION }}-v2-wayland
 
-      - name: Build SDL2 from source (i686)
-        if: steps.cache-sdl2-linux.outputs.cache-hit != 'true'
+      - name: Build SDL3 from source (x86_64)
+        if: steps.cache-sdl3-linux.outputs.cache-hit != 'true'
         run: |
-          # Ubuntu's libsdl2-dev:i386 depends on libibus-1.0-dev/libpulse-dev,
-          # which depend on a currently-broken i386 libglib2.0-dev. Building
-          # SDL2 from source sidesteps that package entirely; those backends
-          # are dlopen'd at runtime and aren't needed to compile SDL2.
-          wget -O sdl2-src.tar.gz "https://github.com/libsdl-org/SDL/releases/download/release-${SDL2_VERSION}/SDL2-${SDL2_VERSION}.tar.gz"
-          echo "${SDL2_SRC_SHA1}  sdl2-src.tar.gz" | sha1sum -c -
-          mkdir -p sdl2-src
-          tar -xzf sdl2-src.tar.gz --strip-components=1 -C sdl2-src
-          cmake -S sdl2-src -B sdl2-build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 \
-            -DCMAKE_SHARED_LINKER_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32 \
-            -DCMAKE_INSTALL_PREFIX="$HOME/sdl2-linux-i686" -DCMAKE_INSTALL_LIBDIR=lib/i386-linux-gnu \
-            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF \
-            -DSDL_WAYLAND=OFF -DSDL_IBUS=OFF -DSDL_FCITX=OFF -DSDL_DBUS=OFF \
-            -DSDL_PULSEAUDIO=OFF -DSDL_JACK=OFF -DSDL_SNDIO=OFF -DSDL_LIBSAMPLERATE=OFF \
-            -DSDL_X11=ON -DSDL_OPENGL=ON -DSDL_ALSA=ON
-          cmake --build sdl2-build -j$(nproc)
-          cmake --install sdl2-build
+          # Ubuntu 24.04 has no libsdl3-dev at all, so build SDL3 from
+          # source; the ibus/pulse backends are dlopen'd at runtime and
+          # aren't needed to compile SDL3. SDL_DBUS=ON: thread priority on
+          # Linux goes through rtkit over D-Bus
+          # (docs/port/sdl3-x64-migration.md 3.4); the cache check below
+          # makes a silent D-Bus drop loud. SDL_WAYLAND=ON (+ libdecor for
+          # window borders on GNOME): Wayland, libdecor and xkbcommon are
+          # dlopen'd, so libSDL3.so.0 still NEEDS only libc + libm; the
+          # build_config check below makes a missing dev package loud.
+          wget -O sdl3-src.tar.gz "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-${SDL3_VERSION}.tar.gz"
+          echo "${SDL3_SRC_SHA1}  sdl3-src.tar.gz" | sha1sum -c -
+          mkdir -p sdl3-src
+          tar -xzf sdl3-src.tar.gz --strip-components=1 -C sdl3-src
+          cmake -S sdl3-src -B sdl3-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$HOME/sdl3-linux-x86_64" -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF \
+            -DSDL_WAYLAND=ON -DSDL_WAYLAND_SHARED=ON -DSDL_WAYLAND_LIBDECOR=ON -DSDL_WAYLAND_LIBDECOR_SHARED=ON \
+            -DSDL_IBUS=OFF -DSDL_FCITX=OFF -DSDL_DBUS=ON \
+            -DSDL_PULSEAUDIO=OFF -DSDL_PIPEWIRE=OFF -DSDL_JACK=OFF -DSDL_SNDIO=OFF \
+            -DSDL_X11=ON -DSDL_OPENGL=ON -DSDL_VULKAN=ON -DSDL_GPU=ON -DSDL_ALSA=ON
+          grep -q '^DBUS_FOUND:INTERNAL=1' sdl3-build/CMakeCache.txt || { echo "SDL3 configured without D-Bus (rtkit thread priority needs it)"; exit 1; }
+          grep -rqs '^#define SDL_VIDEO_DRIVER_WAYLAND 1' sdl3-build/include-config-*/build_config/SDL_build_config.h || { echo "SDL3 configured without Wayland (wayland/xkbcommon/egl dev packages missing?)"; exit 1; }
+          grep -rqs '^#define HAVE_LIBDECOR_H 1' sdl3-build/include-config-*/build_config/SDL_build_config.h || { echo "SDL3 configured without libdecor (libdecor-0-dev missing?)"; exit 1; }
+          cmake --build sdl3-build -j$(nproc)
+          cmake --install sdl3-build
 
-      - name: Configure and build for Linux (x86)
+      - name: Configure and build for Linux (x86_64)
         run: |
-          cmake -B build_pc -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON -DSDL2_LINUX_ROOT="$HOME/sdl2-linux-i686"
+          cmake -B build_pc -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON -DSDL3_LINUX_ROOT="$HOME/sdl3-linux-x86_64"
           cmake --build build_pc -j$(nproc)
 
       # upload-artifact drops file permissions, so the binary goes up inside a
-      # tar that keeps its exec bit (G334). It still needs an i386 libSDL2 on
-      # the machine that runs it: the RUNPATH points at the runner's own copy.
+      # tar that keeps its exec bit (G334), with the libSDL3.so.0 the build
+      # copied beside it (RUNPATH $ORIGIN finds it there).
       - name: Pack Linux executable
         run: |
           chmod +x build_pc/ProjectMidas
-          tar -cf ProjectMidas-linux-x86.tar -C build_pc ProjectMidas
+          tar -cf ProjectMidas-linux-x86_64.tar -C build_pc ProjectMidas libSDL3.so.0
 
       - name: Upload Linux executable
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ProjectMidas-linux-x86
-          path: ProjectMidas-linux-x86.tar
+          name: ProjectMidas-linux-x86_64
+          path: ProjectMidas-linux-x86_64.tar
           retention-days: 3
 
   build-windows:
@@ -127,34 +137,95 @@ jobs:
       - name: Convert model binaries and combine images
         run: make convert_props convert_chrs convert_guns combine_images
 
-      - name: Install Windows (i686) cross-build dependencies
+      - name: Install Windows (x86_64) cross-build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake gcc-mingw-w64-i686 g++-mingw-w64-i686 binutils-mingw-w64-i686
+          sudo apt-get install -y cmake ninja-build gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 
-      - name: Cache SDL2 mingw devel package
-        id: cache-sdl2-windows
+      - name: Cache SDL3 mingw devel package
+        id: cache-sdl3-windows
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: third_party/SDL2-${{ env.SDL2_VERSION }}
-          key: sdl2-windows-mingw-${{ env.SDL2_VERSION }}-v1
+          path: third_party/SDL3-${{ env.SDL3_VERSION }}
+          key: sdl3-windows-mingw-${{ env.SDL3_VERSION }}-v1
 
-      - name: Get SDL2 mingw devel package
-        if: steps.cache-sdl2-windows.outputs.cache-hit != 'true'
+      - name: Get SDL3 mingw devel package
+        if: steps.cache-sdl3-windows.outputs.cache-hit != 'true'
         run: |
-          wget -O sdl2-mingw.tar.gz "https://github.com/libsdl-org/SDL/releases/download/release-${SDL2_VERSION}/SDL2-devel-${SDL2_VERSION}-mingw.tar.gz"
-          echo "${SDL2_MINGW_SHA1}  sdl2-mingw.tar.gz" | sha1sum -c -
+          wget -O sdl3-mingw.tar.gz "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-devel-${SDL3_VERSION}-mingw.tar.gz"
+          echo "${SDL3_MINGW_SHA1}  sdl3-mingw.tar.gz" | sha1sum -c -
           mkdir -p third_party
-          tar -xzf sdl2-mingw.tar.gz -C third_party
+          tar -xzf sdl3-mingw.tar.gz -C third_party
 
-      - name: Configure and build for Windows (x86)
+      - name: Configure and build for Windows (x86_64)
         run: |
-          cmake -B build_win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-i686.cmake -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON
+          cmake -B build_win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x86_64.cmake -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON
           cmake --build build_win -j$(nproc)
 
       - name: Upload Windows executable
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
+          name: ProjectMidas-windows-x86_64
+          path: |
+            build_win/ProjectMidas.exe
+            build_win/SDL3.dll
+          retention-days: 3
+
+  # The one 32-bit build: GE_32BIT=ON via cmake/mingw-i686.cmake (the old
+  # -m32 flags, the i386 PE symbol prefix, the i686-w64-mingw32 SDL3).
+  build-windows-x86:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Get US File
+        env:
+          ROM_URL: ${{ secrets.ROM_URL }}
+        run: wget -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36" -O baserom.u.z64 "$ROM_URL"
+
+      - name: Verify US File checksum
+        run: echo "${BASEROM_US_SHA1}  baserom.u.z64" | sha1sum -c -
+
+      - name: Extract US Assets
+        run: ./scripts/extract_baserom.u.sh
+
+      - name: Convert model binaries and combine images
+        run: make convert_props convert_chrs convert_guns combine_images
+
+      - name: Install Windows (i686) cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc-mingw-w64-i686 g++-mingw-w64-i686 binutils-mingw-w64-i686
+
+      - name: Cache SDL3 mingw devel package
+        id: cache-sdl3-windows
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/SDL3-${{ env.SDL3_VERSION }}
+          key: sdl3-windows-mingw-${{ env.SDL3_VERSION }}-v1
+
+      - name: Get SDL3 mingw devel package
+        if: steps.cache-sdl3-windows.outputs.cache-hit != 'true'
+        run: |
+          wget -O sdl3-mingw.tar.gz "https://github.com/libsdl-org/SDL/releases/download/release-${SDL3_VERSION}/SDL3-devel-${SDL3_VERSION}-mingw.tar.gz"
+          echo "${SDL3_MINGW_SHA1}  sdl3-mingw.tar.gz" | sha1sum -c -
+          mkdir -p third_party
+          tar -xzf sdl3-mingw.tar.gz -C third_party
+
+      - name: Configure and build for Windows (x86, GE_32BIT)
+        run: |
+          cmake -B build_win32 -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-i686.cmake -DCMAKE_BUILD_TYPE=Debug -DGE_VIDEO=ON
+          cmake --build build_win32 -j$(nproc)
+
+      - name: Upload Windows x86 executable
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
           name: ProjectMidas-windows-x86
-          path: build_win/ProjectMidas.exe
+          path: |
+            build_win32/ProjectMidas.exe
+            build_win32/SDL3.dll
           retention-days: 3

@@ -1,4 +1,5 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <math.h>
 #include <bondtypes.h>
 #include <boss.h>
@@ -45,15 +46,19 @@
 #include "stan.h"
 #include "stanintersection.h"
 #include "textrelated.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bgfog.h"
+#include "dyn.h"
+#include "ob.h"
+#include "ramromreplay.h"
+#include <string.h>
+#include "port_game.h"
 
-#ifndef TARGET_N64
 /* PORT: PC includes and widescreen aim state that this half of the split
  * bondview.c needs. g_bondviewSceneWideFactor is DEFINED in bondview.c beside
  * the pin/unpin helpers (declared in bondview.h). */
 #include <stdio.h> /* stderr - port diagnostics */
 #include <stdlib.h> /* getenv - port diagnostics */
-extern f32 g_bondviewSceneWideFactor;
-extern s32 portAdzyMode(void); /* video.c: midas.ini [display] adzy - used twice in solo_char_load */
 extern s32 portReturnStartThisTick(void); /* video.c: START came from Return alone; weak 0 headless */
 
 /* AIM LOCK (midas.ini [display] aim_lock): the crosshair stays pinned to the
@@ -62,7 +67,7 @@ extern s32 portReturnStartThisTick(void); /* video.c: START came from Return alo
  * tank keeps its own turret handling. */
 extern s32 portAimLock(void); /* video.c: midas.ini [display] aim_lock; weak 0 headless */
 extern s32 portMpAimLock(void); /* video.c: [display] mp_aim_lock - multiplayer's own copy; weak 0 headless */
-extern s32 get_is_ramrom_flag(void); /* demo playback gate for aim lock / scope
+/* demo playback gate for aim lock / scope
                                       * steady / no head roll */
 static s32 portAimLockActive(void)
 {
@@ -76,6 +81,28 @@ static s32 portAimLockActive(void)
 
 /* PORT: intro-camera skip needs a FRESH press - see bondviewFrozenCameraTick. */
 #define PORT_INTRO_SKIP_BUTTONS (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON | CONT_R | CONT_L)
+/* Cutscene Actions ([input] cutscene_actions): shoot, use (B) and weapon
+ * swap act in the intro instead of skipping it - the 2.x second pad's
+ * behaviour on one pad or the keyboard. Bond enters the intro unarmed, so a
+ * swap comes first (Murk 2026-11-01). The style's own buttons, as
+ * bondviewProcessInput's 1.x path names them: 1.1 / 1.2 shoot Z, swap A;
+ * 1.3 / 1.4 shoot A, swap L / R. */
+static u16 portCutsceneActionButtons(void)
+{
+    const s32 ct = cur_player_get_control_type();
+
+    if (ct == CONTROLLER_CONFIG_KISSY || ct == CONTROLLER_CONFIG_GOODNIGHT)
+    {
+        return A_BUTTON | B_BUTTON | L_TRIG | R_TRIG;
+    }
+    return Z_TRIG | B_BUTTON | A_BUTTON;
+}
+
+static u16 portIntroSkipButtons(void)
+{
+    return portJoyPortCutsceneActions() ? (PORT_INTRO_SKIP_BUTTONS & ~portCutsceneActionButtons())
+                                        : PORT_INTRO_SKIP_BUTTONS;
+}
 static s32 s_PortIntroSkipArmed = 0;
 /* PORT: fields of AI passes that have seen the Bond swirl; see its exit. */
 static s32 s_PortSwirlAiFields = 0;
@@ -83,7 +110,6 @@ static s32 s_PortSwirlAiFields = 0;
 static u16 s_PortIntroSkipMask = 0;
 static s32 s_PortIntroSkipPort = 0;
 static u32 s_PortIntroStartCount = 0;
-#endif
 
 #ifdef VERSION_EU
 
@@ -301,7 +327,10 @@ s32 watch_time_0;
  * Address 80079A28
  * EU .bss 80068508
 */
-char stringbuffer_lowerleft[0x5][BONDVIEW_HUD_MSG_BOTTOM_BUFFER_LENGTH];
+/* PORT (8-player online): the solo ring is 5 lines; with 2+ players the row is
+ * the player number (hudmsgBottomShow), so 8 seats need 8 rows - seats 5-7
+ * wrote past the end into g_ForceBondMoveOffset (NaN positions, proto 67 soak) */
+char stringbuffer_lowerleft[(MAX_PLAYER_COUNT > 5) ? MAX_PLAYER_COUNT : 0x5][BONDVIEW_HUD_MSG_BOTTOM_BUFFER_LENGTH];
 char dword_CODE_bss_80079c21[0x04];
 
 #if defined(BUGFIX_R1)
@@ -358,6 +387,17 @@ f32 g_MpSwirlDistance;
 
 #define ALIGN64_V3(val) (((val) | 0x3f) ^ 0x3f)
 
+/* Bond's body and head for each costume are CODE constants here. A mod can
+ * patch them in the cart's own code (RickrollEye: the default and boiler
+ * heads 75/74 -> 78, because it turned those head slots into whole
+ * characters - kept as-is, Bond wore a whole character on his neck, tiny and
+ * floating). Each is read from its `li` in THIS cart's solo_char_load when it
+ * still is one (romdata.c romdataCodeLi), else the compiled value. The
+ * address/register pairs are the stock (U) function's. */
+/* bounded by THIS cart's record count, not stock's 80: MarioCharacters'
+ * Bonds are records 122-125 (chr.c portChrCodeLi) */
+#define CART_LI(vaddr, rt, value) portChrCodeLi(vaddr, rt, value, NULL)
+
 void solo_char_load(void)
 {
     f32                         yaw;
@@ -384,6 +424,7 @@ void solo_char_load(void)
     yaw = bondviewGetPlayerYawRadians();
     if (g_CurrentPlayer->prop->chr == NULL)
     {
+
         weaponbuf0 = getPlayerWeaponBufferForHand(GUNRIGHT);
         weaponbuf1 = getPlayerWeaponBufferForHand(GUNLEFT);
         cursor     = 0;
@@ -391,14 +432,19 @@ void solo_char_load(void)
         size1      = getSizeBufferWeaponInHand(GUNLEFT);
         weapon     = dummy_08_pp7_obj[0];
         item       = get_item_in_hand_or_watch_menu(GUNRIGHT);
-        body       = BODY_Formal_Wear;
-        head       = HEAD_Male_Brosnan_Default;
+        body       = CART_LI(0x7F079D94, 13, BODY_Formal_Wear);
+        head       = CART_LI(0x7F079D98, 14, HEAD_Male_Brosnan_Default);
         model      = NULL;
         bodyheader = NULL;
 
         bondviewDeregisterPlayerRoom(g_CurrentPlayer);
 
-        if (getPlayerCount() == 1)
+        /* Co-Op: the mission's Bond in its outfit (the cuff), unless the
+         * player's profile names a character; loaded by the MP path below.
+         * portSoloRegime, not getPlayerCount() == 1: a solo online Co-Op
+         * start has one seat and played the mission's Bond over its
+         * character (Murk 2026-11-08: "still Bond when set to Scientist M") */
+        if (portSoloRegime() || (portCoopActive() && portCoopPlayerChar(get_cur_playernum()) < 0))
         {
             helddst = fileGetBondForCurrentFolder();
             switch (g_CurrentPlayer->bondtype)
@@ -407,50 +453,50 @@ void solo_char_load(void)
                     break;
 
                 case CUFF_BOILER:
-                    body = BODY_Special_Operations_Uniform;
+                    body = CART_LI(0x7F079E00, 10, BODY_Special_Operations_Uniform);
                     break;
 
                 case CUFF_JUNGLE:
-                    body = BODY_Jungle_Fatigues;
+                    body = CART_LI(0x7F079E0C, 12, BODY_Jungle_Fatigues);
                     break;
 
                 case CUFF_SNOW:
-                    body = BODY_Parka;
+                    body = CART_LI(0x7F079E18, 25, BODY_Parka);
                     break;
 
                 case CUFF_BROSNAN:
-                    body = BODY_Brosnan_Tuxedo;
+                    body = CART_LI(0x7F079E24, 24, BODY_Brosnan_Tuxedo);
                     break;
 
                 case CUFF_CONNERY:
-                    body = BODY_Brosnan_Tuxedo;
+                    body = CART_LI(0x7F079E30, 13, BODY_Brosnan_Tuxedo);
                     break;
 
                 case CUFF_DALTON:
-                    body = BODY_Brosnan_Tuxedo;
+                    body = CART_LI(0x7F079E3C, 14, BODY_Brosnan_Tuxedo);
                     break;
 
                 case CUFF_MOORE:
-                    body = BODY_Brosnan_Tuxedo;
+                    body = CART_LI(0x7F079E48, 15, BODY_Brosnan_Tuxedo);
                     break;
 
                 case CUFF_FOLDER:
                     switch (helddst)
                     {
                         case BOND_BROSNAN:
-                            body = BODY_Brosnan_Tuxedo;
+                            body = CART_LI(0x7F079E58, 11, BODY_Brosnan_Tuxedo);
                             break;
 
                         case BOND_CONNERY:
-                            body = BODY_Brosnan_Tuxedo;
+                            body = CART_LI(0x7F079E64, 10, BODY_Brosnan_Tuxedo);
                             break;
 
                         case BOND_DALTON:
-                            body = BODY_Brosnan_Tuxedo;
+                            body = CART_LI(0x7F079E70, 12, BODY_Brosnan_Tuxedo);
                             break;
 
                         case BOND_MOORE:
-                            body = BODY_Brosnan_Tuxedo;
+                            body = CART_LI(0x7F079E7C, 25, BODY_Brosnan_Tuxedo);
                             break;
                     }
 
@@ -466,48 +512,52 @@ void solo_char_load(void)
                             break;
 
                         case CUFF_BOILER:
-                            head = HEAD_Male_Brosnan_Boiler;
+                            head = CART_LI(0x7F079EF4, 13, HEAD_Male_Brosnan_Boiler);
                             break;
 
                         case CUFF_JUNGLE:
-                            head = HEAD_Male_Brosnan_Jungle;
+                            head = CART_LI(0x7F079F00, 14, HEAD_Male_Brosnan_Jungle);
                             break;
 
                         case CUFF_BROSNAN:
-                            head = HEAD_Male_Brosnan_Tuxedo;
+                            head = CART_LI(0x7F079F0C, 15, HEAD_Male_Brosnan_Tuxedo);
                             break;
 
                         case CUFF_CONNERY:
-                            head = HEAD_Male_Brosnan_Tuxedo;
+                            head = CART_LI(0x7F079F18, 11, HEAD_Male_Brosnan_Tuxedo);
                             break;
 
                         case CUFF_DALTON:
-                            head = HEAD_Male_Brosnan_Tuxedo;
+                            head = CART_LI(0x7F079F24, 10, HEAD_Male_Brosnan_Tuxedo);
                             break;
 
                         case CUFF_MOORE:
-                            head = HEAD_Male_Brosnan_Tuxedo;
+                            head = CART_LI(0x7F079F30, 12, HEAD_Male_Brosnan_Tuxedo);
                             break;
 
                         case CUFF_FOLDER:
-                            head = HEAD_Male_Brosnan_Tuxedo;
+                            head = CART_LI(0x7F079F3C, 25, HEAD_Male_Brosnan_Tuxedo);
                             break;
                     }
 
                     break;
 
                 case BOND_CONNERY:
-                    head = HEAD_Male_Brosnan_Tuxedo;
+                    head = CART_LI(0x7F079EB4, 24, HEAD_Male_Brosnan_Tuxedo);
                     break;
 
                 case BOND_DALTON:
-                    head = HEAD_Male_Brosnan_Tuxedo;
+                    head = CART_LI(0x7F079EC0, 13, HEAD_Male_Brosnan_Tuxedo);
                     break;
 
                 case BOND_MOORE:
-                    head = HEAD_Male_Brosnan_Tuxedo;
+                    head = CART_LI(0x7F079ECC, 14, HEAD_Male_Brosnan_Tuxedo);
                     break;
             }
+        }
+        else if (portCoopActive())
+        {   /* the profile's character */
+            portCoopCharModel(portCoopPlayerChar(get_cur_playernum()), &body, &head);
         }
         else
         {
@@ -515,32 +565,50 @@ void solo_char_load(void)
             body = get_player_mp_char_body(get_cur_playernum());
         }
 
-#ifndef TARGET_N64
         /* midas.ini [display] adzy: Siberian Special Forces body at every solo
          * mission start (bondview_r.c forces CUFF_SNOW to match). MUST be set
          * here, before the header work below: makeonebody builds from the
          * already-loaded bodyheader, so changing `body` any later has no
-         * visible effect. */
+         * visible effect. portSoloRegime: a solo online Co-Op seat is not a
+         * solo mission - it plays its own character (profchar 2026-11-08) */
         {
-            if (portAdzyMode() && getPlayerCount() == 1)
+            if (portAdzyMode() && portSoloRegime())
             {
                 body = BODY_Siberian_Special_Forces;
             }
         }
-#endif
+
+        /* every player model - solo Bond (the cart's own li's above), the
+         * Co-Op profile character, an MP character row served from the cart -
+         * is checked against THIS cart's records before any header work
+         * (docs/port/mod-table-indexes.md). The cart chose them, so only what
+         * would fault is refused. */
+        {
+            body = portChrIdCheck(body, PORT_CHRID_BODY | PORT_CHRID_NAMED, -1, "player body");
+        }
+        if (head >= 0)
+        {
+            head = portChrIdCheck(head, PORT_CHRID_HEAD | PORT_CHRID_NAMED, body, "player head");
+        }
 
         if (g_CameraMode == CAMERAMODE_SWIRL)
         {
             item = starting_weapon[GUNRIGHT];
         }
 
-        if (getPlayerCount() == 1)
+        if (portSoloRegime())
         {
             remove_item_in_hand(GUNLEFT);
             remove_item_in_hand(GUNRIGHT);
             texInitPool(&pool, weaponbuf1, size1);
             bodyheader  = get_ptr_itemheader_in_hand(GUNRIGHT);
             *bodyheader = *c_item_entries[body].header;
+            {
+                /* a COPY of a served header (romdata.md 12e item 3): register it,
+                 * so a model that falls back to the compiled blob gets the
+                 * compiled header too (RickrollEye's CboilerbondZ crashed here) */
+                romdataCdataAliasPristine(bodyheader, c_item_entries[body].header);
+            }
             load_object_fill_header(bodyheader, (u8 *)c_item_entries[body].filename, weaponbuf0, size0, &pool);
             cursor = get_pc_buffer_remaining_value((u8 *)c_item_entries[body].filename);
 
@@ -550,13 +618,17 @@ void solo_char_load(void)
                 headheader  = (ModelFileHeader *)(weaponbuf0 + cursor);
                 cursor      = ALIGN64_V3(cursor + sizeof(ModelFileHeader) + 0x3f);
                 *headheader = *c_item_entries[head].header;
+                {
+                    /* a copy of a served header: register it (see the body above) */
+                    romdataCdataAliasPristine(headheader, c_item_entries[head].header);
+                }
 
                 if(1);
 
                 load_object_fill_header(headheader, (u8 *)c_item_entries[head].filename, weaponbuf0 + cursor, size0 - cursor, &pool);
                 cursor = ALIGN64_V3(get_pc_buffer_remaining_value((u8 *)c_item_entries[head].filename) + cursor + 0x3f);
                 model  = (Model *)(weaponbuf0 + cursor);
-                cursor = ALIGN64_V3(cursor + 0xfb);
+                cursor = ALIGN64_V3(cursor + sizeof(Model) + 0x3f); /* 0xc0 + 0x3f on N64 */
                 modelCalculateRwDataLen(bodyheader);
                 modelCalculateRwDataLen(headheader);
 
@@ -587,7 +659,7 @@ void solo_char_load(void)
                 headheader = NULL;
             }
             else
-#elif !defined(TARGET_N64)
+#else
             /* ADZY (PC only): VERSION_US always bolts a separate head on, which
              * suits every Bond body but gives the Siberian guard model (which
              * has its own head) a second, Brosnan head. Honour hasHead for adzy
@@ -609,7 +681,17 @@ void solo_char_load(void)
             }
         }
 
-        g_CurrentPlayer->bodyModel = makeonebody(body, head, bodyheader, headheader, 0, model);
+        if (portCoopActive())
+        {   /* who got which model - the profile override is otherwise only visible on screen */
+            fprintf(stderr, "ge: coop: player %d body %d head %d (profile character %d)\n",
+                    get_cur_playernum() + 1, body, head, portCoopPlayerChar(get_cur_playernum()));
+        }
+        {   /* sunglasses: the player's pick on the head row (front.c), 2+ player games only */
+            extern s32 portMpSunglasses(s32 player);
+            const s32 shades = (getPlayerCount() >= 2 && !portCoopActive()) ? portMpSunglasses(get_cur_playernum()) : 0;
+
+            g_CurrentPlayer->bodyModel = makeonebody(body, head, bodyheader, headheader, shades, model);
+        }
         modelSetScale(g_CurrentPlayer->bodyModel, g_CurrentPlayer->bodyModel->scale * 0.97f);
         init_GUARDdata_with_set_values(g_CurrentPlayer->prop, g_CurrentPlayer->bodyModel, &g_CurrentPlayer->prop->pos, yaw, g_CurrentPlayer->prop->stan, NULL);
         pp = &g_CurrentPlayer;
@@ -629,13 +711,17 @@ void solo_char_load(void)
          * the other two getPropForHeldItem guards. */
         if ((s32) prop >= 0)
         {
-            if (getPlayerCount() == 1)
+            if (portSoloRegime())
             {
                 helddst      = cursor;
                 helddst      = ((s32)weaponbuf0) + helddst;
-                cursor       = ALIGN64_V3(cursor + 0xc7);
+                cursor       = ALIGN64_V3(cursor + sizeof(WeaponObjRecord) + 0x3f); /* 0x88 + 0x3f on N64 */
                 pitemheader  = get_ptr_itemheader_in_hand(GUNLEFT);
                 *pitemheader = *PitemZ_entries[prop].header;
+                {
+                    /* a copy of a served header: register it (see the body above) */
+                    romdataCdataAliasPristine(pitemheader, PitemZ_entries[prop].header);
+                }
                 load_object_fill_header(pitemheader, (u8 *)PitemZ_entries[prop].filename, weaponbuf0 + cursor, size0 - cursor, &pool);
                 get_pc_buffer_remaining_value((u8 *)PitemZ_entries[prop].filename);
                 modelCalculateRwDataLen(pitemheader);
@@ -686,6 +772,37 @@ void bondviewRemovePlayerBody(void)
 
 u32 bondviewGetCameraMode(void) {
     return g_CameraMode;
+}
+
+/* CO-OP CUTSCENES: the player whose screen a cutscene plays on - player 1 for
+ * the mission intro, and for an exit cinematic the player the level's script
+ * was dealing with when it started it (Dam: the one who reached the bungee).
+ * The camera mode is global, one cutscene at a time. */
+s32 g_PortCoopCutOwner = 0;
+/* the player AI_BondSetLockedVelocity's walk is for (chrai.c); -1 = all */
+s32 g_PortForceMoveSeat = -1;
+
+s32 portCoopCutsceneActive(void)
+{
+    return portCoopActive() && (bossGetStageNum() != LEVELID_TITLE)
+        && ((g_CameraMode == CAMERAMODE_INTRO) || (g_CameraMode == CAMERAMODE_FADESWIRL)
+            || (g_CameraMode == CAMERAMODE_SWIRL) || (g_CameraMode == CAMERAMODE_POSEND));
+}
+
+/* CO-OP INTRO (Murk: "each player gets the same intro cinema, and the Bond
+ * swirl goes into each player's viewpoint"): the mission intro is every
+ * player's - all passes run, each draws the shared intro cameras, then the
+ * swirl around and into ITS player (bondviewCalcIntroSwirlCamera is relative
+ * to g_CurrentPlayer). Only an exit cinematic has one owner whose pass alone
+ * runs and is shown (player.c portPassPlayerCount, lv.c). */
+s32 portCoopIntroMode(s32 mode)
+{
+    return (mode == CAMERAMODE_INTRO) || (mode == CAMERAMODE_FADESWIRL) || (mode == CAMERAMODE_SWIRL);
+}
+
+s32 portCoopOwnerCutscene(void)
+{
+    return portCoopCutsceneActive() && !portCoopIntroMode(g_CameraMode);
 }
 
 
@@ -837,15 +954,25 @@ void bondviewSetCameraMode(s32 arg0)
 
     g_CameraMode = arg0;
     g_CameraAfterCinema = 0;
+    if (portCoopActive() && ((arg0 == CAMERAMODE_INTRO) || (arg0 == CAMERAMODE_POSEND)))
+    {
+        g_PortCoopCutOwner = get_cur_playernum();
+    }
+    {
+        if (portExitDbgOn())
+        {
+            fprintf(stderr, "ge: exitdbg: set camera mode %d by p%d (owner %d)\n", arg0, get_cur_playernum(), g_PortCoopCutOwner);
+        }
+    }
 
     if (g_CameraMode == CAMERAMODE_INTRO)
     {
-#ifndef TARGET_N64
+        {
+        }
         s_PortIntroSkipArmed = 0;   /* re-arm on release; see the skip site */
         s_PortIntroSkipMask = 0;
         s_PortIntroSkipPort = 0;
         s_PortIntroStartCount = osGetCount();
-#endif
         if ((ptr_random06cam_entry != NULL) && (get_recording_ramrom_flag() == 0) && (get_is_ramrom_flag() == 0))
         {
             camera_transition_timer = 0.0f;
@@ -937,7 +1064,7 @@ void bondviewSetCameraMode(s32 arg0)
             currentPlayerSetFadeFrac(60.0f, 0.0f);
         }
 
-        if (getPlayerCount() >= 2)
+        if (portRegimeCount() >= 2)
         {
             fogLoadLevelEnvironment(bossGetStageNum(), 0);
         }
@@ -1283,11 +1410,10 @@ void bondviewCalcIntroSwirlCamera(s32 index, f32 time, coord3d *pos, coord3d *lo
  * JP address 7F07BB8C.
  * EU address 7F07B604.
 */
-#ifndef TARGET_N64
 #define PORT_SKIPHINT_SHOW 300   /* 5 s at 60 vsyncs/s, fully shown */
 #define PORT_SKIPHINT_FADE 30    /* then 0.5 s to fade out */
 static s32 g_portSkipHintFields = 0;   /* > 0: the credits' skip hint is up */
-#endif
+static s32 s_PortIntroEcho = 0;        /* bondviewFrozenCameraTick: a Co-Op intro pass after the frame's first */
 
 void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, struct coord3d *pos2, struct coord3d *offset, StandTile **stan, struct coord3d *arg6)
 {
@@ -1300,12 +1426,9 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
     void *p;
     struct PadRecord *setupPad;
 
-#ifndef TARGET_N64
     { /* SKIP THE ENDING: START while the credits roll marks them finished,
        * so the stage's own AI runs its ending (fade, exit_level), and tells
        * front.c's interface_menu18_displaycast to skip the cast parade too. */
-        extern s32 g_portCreditsSkipParade;
-        extern s32 portInputAnyHeld(void);   /* input_pc.c: any pad / key / mouse button */
         static s32 anyheld = 0;
         const s32 held = portInputAnyHeld();
         const s32 fresh = (buttons & ~oldbuttons) != 0 || (held && !anyheld);
@@ -1343,7 +1466,15 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
             g_portSkipHintFields = 0;
         }
     }
-#endif
+    /* CO-OP INTRO: one timeline for everyone, advanced by the frame's first
+     * pass; a later pass ("echo") steps back first, so it replays the same
+     * step - its captions, its body fade, its swirl camera - and lands on the
+     * same time (portCoopIntroMode) */
+    s_PortIntroEcho = portCoopActive() && get_player_position_in_shuffled(get_cur_playernum()) != 0;
+    if (s_PortIntroEcho && ((g_CameraMode == CAMERAMODE_INTRO) || (g_CameraMode == CAMERAMODE_SWIRL)))
+    {
+        camera_transition_timer -= g_GlobalTimerDelta;
+    }
 
     if ((g_CameraMode == CAMERAMODE_INTRO) || (g_CameraMode == CAMERAMODE_FADESWIRL))
     {
@@ -1382,12 +1513,11 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
 
             camera_transition_timer += g_GlobalTimerDelta;
 
-#ifndef TARGET_N64
             /* PORT: require a FRESH press to skip the intro camera. Our loads
              * are so fast that a button still held from the briefing would read
              * as a new press and skip it instantly, so arming waits until the
              * skip buttons have been seen released once. */
-            if (!s_PortIntroSkipArmed && (buttons & PORT_INTRO_SKIP_BUTTONS) == 0)
+            if (!s_PortIntroSkipArmed && (buttons & portIntroSkipButtons()) == 0)
             {
                 s_PortIntroSkipArmed = 1;
             }
@@ -1396,24 +1526,16 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
                 /* on the built-in controller layout the face buttons are Port
                  * actions (use / reload / prev / next gadget), so a fresh press
                  * of any of them also skips, like vanilla A and B */
-                extern s32 portJoyPortSkipPressed(s32 pad);
                 s32 portskip = portJoyPortSkipPressed(get_cur_playernum());
                 if (s_PortIntroSkipArmed
                     && (lvlGetControlsLockedFlag() == 0)
-                    && ((buttons & ~oldbuttons & PORT_INTRO_SKIP_BUTTONS) || portskip))
+                    && ((buttons & ~oldbuttons & portIntroSkipButtons()) || portskip))
                 {
                     g_CameraAfterCinema = CAMERAMODE_INTRO;
-                    s_PortIntroSkipMask = buttons & ~oldbuttons & PORT_INTRO_SKIP_BUTTONS;
+                    s_PortIntroSkipMask = buttons & ~oldbuttons & portIntroSkipButtons();
                     s_PortIntroSkipPort = portskip;
                 }
             }
-#else
-            if ((lvlGetControlsLockedFlag() == 0)
-                && (buttons & ~oldbuttons & (CONT_A | B_BUTTON | Z_TRIG | START_BUTTON | CONT_R | CONT_L)))
-            {
-                g_CameraAfterCinema = CAMERAMODE_INTRO;
-            }
-#endif
         }
         else if (g_CurrentPlayer->colourfadetimemax60 < 0.0f)
         {
@@ -1505,16 +1627,15 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
         arg6->f[1] = g_CurrentPlayer->field_488.pos.f[1] + (g_MpSwirlDistance * 0.08f);
         arg6->f[2] = g_CurrentPlayer->field_488.pos.f[2];
 
-#ifndef TARGET_N64
         { /* GE_SWIRLDBG=1: one line per player per tick of the MP intro swirl.
            * The angle and distance are shared, so a screen that stutters
            * alone must have its own input moving: the player's position or
            * facing (JUMP marks a camera step that differs from the last one by
            * more than 4 units), or a tick that did not advance (clk 0). */
             static s32 dbg = -1;
-            static struct coord3d lastpos[4];
-            static f32 laststep[4];
-            static s32 have[4];
+            static struct coord3d lastpos[MAX_PLAYER_COUNT];
+            static f32 laststep[MAX_PLAYER_COUNT];
+            static s32 have[MAX_PLAYER_COUNT];
 
             if (dbg < 0)
             {
@@ -1523,7 +1644,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
             }
             if (dbg)
             {
-                const s32 pn = get_cur_playernum() & 3;
+                const s32 pn = get_cur_playernum() & MAX_PLAYER_MASK;
                 f32 step = 0.0f;
 
                 if (have[pn])
@@ -1544,7 +1665,6 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
                 have[pn] = 1;
             }
         }
-#endif
 
 #if defined(VERSION_EU)
         if (((get_player_position_in_shuffled(get_cur_playernum()) + 1) == getPlayerCount()) && (g_MpSwirlDistance < 5.0f))
@@ -1564,7 +1684,10 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
 
         while (g_IntroSwirl[intro_camera_index].unk18.fval <= camera_transition_timer)
         {
-            if (!(g_IntroSwirl[intro_camera_index + 3].unk04 & 1))
+            /* PORT: a point past the cart's last swirl record also ends the walk
+             * (a cart with no "last" bit ran into the next records; on N64 that
+             * read RAM, here the lookAt pad index faulted) */
+            if (!(g_IntroSwirl[intro_camera_index + 3].unk04 & 1) && intro_camera_index + 3 < g_PortIntroSwirlCount)
             {
                 camera_transition_timer -= g_IntroSwirl[intro_camera_index].unk18.fval;
                 intro_camera_index++;
@@ -1579,7 +1702,7 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
 
         sp30 += (g_IntroSwirl[intro_camera_index].unk18.fval - camera_transition_timer);
 
-        for (i = intro_camera_index + 1; !(g_IntroSwirl[i+2].unk04 & 1); i++)
+        for (i = intro_camera_index + 1; !(g_IntroSwirl[i+2].unk04 & 1) && i + 2 < g_PortIntroSwirlCount; i++)
         {
             sp30 += g_IntroSwirl[i].unk18.fval;
         }
@@ -1590,6 +1713,12 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
             currentPlayerStartChrFade(30.0f, 0.0f);
         }
 
+        if (portCoopActive() && (camera_fade_active != 0) && (g_CurrentPlayer->colourfadefracnew != 1.0f))
+        {   /* CO-OP: a skip by anyone fades every player's swirl out (the
+             * skip below starts only the presser's) */
+            currentPlayerSetFadeColour(0, 0, 0, g_CurrentPlayer->colourscreenfrac);
+            currentPlayerSetFadeFrac(60.0f, 1.0f);
+        }
         if (camera_fade_active != 0)
         {
             if (currentPlayerIsFadeComplete() != 0)
@@ -1600,16 +1729,11 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
 
         if ((sp30 > 60.0f) && (camera_fade_active == 0))
         {
-#ifndef TARGET_N64
             /* the Bond swirl has its own skip check (only Y skips it);
              * the Port face buttons count here too */
-            extern s32 portJoyPortSkipPressed(s32 pad);
             s32 portskip = portJoyPortSkipPressed(get_cur_playernum());
-#else
-            s32 portskip = 0;
-#endif
             if ((lvlGetControlsLockedFlag() == 0)
-                && ((buttons & ~oldbuttons & (A_BUTTON | B_BUTTON | Z_TRIG | START_BUTTON | L_TRIG | R_TRIG)) || portskip))
+                && ((buttons & ~oldbuttons & portIntroSkipButtons()) || portskip))
             {
                 camera_fade_active = 1;
                 currentPlayerSetFadeColour(0, 0, 0, g_CurrentPlayer->colourscreenfrac);
@@ -1625,7 +1749,6 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
             }
         }
 
-#ifndef TARGET_N64
         /* Silo's timer and Statue's guards wait for this mode, and chr AI runs every
          * 2 fields here (portAiGovDefer), so hold the exit until an AI pass saw it. */
         if (s_PortSwirlAiFields < 2)
@@ -1633,12 +1756,28 @@ void bondviewFrozenCameraTick(u16 buttons, u16 oldbuttons, struct coord3d *pos, 
             g_CameraAfterCinema = CAMERAMODE_NONE;
         }
 
-        s_PortSwirlAiFields += g_ClockTimer;
-#endif
+        if (!s_PortIntroEcho)
+        {
+            s_PortSwirlAiFields += g_ClockTimer;
+        }
 
         bondviewCalcIntroSwirlCamera(intro_camera_index, camera_transition_timer, pos, pos2);
+        {   /* GE_EXITDBG: each pass's swirl camera and what it looks at */
+            static u32 swirlcalls[MAX_PLAYER_COUNT];
+            const s32 sp = get_cur_playernum() & MAX_PLAYER_MASK;
 
-        if (g_IntroSwirl[intro_camera_index].unk1C >= 0)
+            if (portExitDbgOn() && (swirlcalls[sp]++ % 20) == 0)
+            {
+                fprintf(stderr, "ge: exitdbg: swirl p%d echo=%d idx=%d t=%.1f cam=(%.0f %.0f %.0f) at=(%.0f %.0f %.0f) player=(%.0f %.0f) dt=%.2f clk=%d gt=%d body=%.1f\n",
+                        sp, s_PortIntroEcho, intro_camera_index, camera_transition_timer,
+                        pos->f[0], pos->f[1], pos->f[2], pos2->f[0], pos2->f[1], pos2->f[2],
+                        g_CurrentPlayer->field_488.collision_position.f[0], g_CurrentPlayer->field_488.collision_position.f[2],
+                        g_GlobalTimerDelta, (int) g_ClockTimer, (int) g_GlobalTimer,
+                        (g_CurrentPlayer->bodyModel != NULL) ? ((Model *) g_CurrentPlayer->bodyModel)->animframe1 : -1.0f);
+            }
+        }
+
+        if (intro_camera_index < g_PortIntroSwirlCount && g_IntroSwirl[intro_camera_index].unk1C >= 0)
         {
             p = &g_CurrentSetup.pads[g_IntroSwirl[intro_camera_index].unk1C];
             setupPad = p;
@@ -1851,20 +1990,30 @@ void currentPlayerSetYAutoAimEnabled(bool enabled)
 }
 
 
+static s32 portInputSlotOfPlayer(s32 pn);   /* below, with portLocalSeat */
+
+/* No Auto-Aim on the mouse / gyro (video.c portMouseBlocksAutoAim) for player
+ * `pn`: its own devices offline; online the local seat's are slot 0's, and a
+ * remote seat's owner says it in its cmd (NETCMD_FLAG_NOAUTOAIM) - this
+ * machine's mouse never takes another seat's Auto-Aim away, nor does the
+ * host's pad 2 hand it back. The local seat's re-prediction replays its cmd's. */
+static s32 portSeatMouseBlocksAutoAim(s32 pn)
+{
+    s32 slot;
+    slot = portInputSlotOfPlayer(pn);
+    return (slot >= 0) ? portMouseBlocksAutoAim(slot) : 0;
+}
+
 /**
  * Address 0x7F07C580.
  */
 bool currentPlayerGetYAutoAimEnabled(void)
 {
-#ifndef TARGET_N64
-    extern s32 portMouseBlocksAutoAim(s32 player);   /* video.c: no Auto-Aim on the mouse unless Port Options says so */
-
-    if (portMouseBlocksAutoAim(get_cur_playernum()))
+    if (portSeatMouseBlocksAutoAim(get_cur_playernum()))
     {
         return FALSE;
     }
-#endif
-    if (getPlayerCount() == 1)
+    if (portSoloRegime())
     {
         return g_CurrentPlayer->autoyaimenabled;
     }
@@ -1928,15 +2077,11 @@ void currentPlayerSetXAutoAimEnabled(bool enabled)
  */
 bool currentPlayerGetXAutoAimEnabled(void)
 {
-#ifndef TARGET_N64
-    extern s32 portMouseBlocksAutoAim(s32 player);   /* video.c */
-
-    if (portMouseBlocksAutoAim(get_cur_playernum()))
+    if (portSeatMouseBlocksAutoAim(get_cur_playernum()))
     {
         return FALSE;
     }
-#endif
-    if (getPlayerCount() == 1)
+    if (portSoloRegime())
     {
         return g_CurrentPlayer->autoxaimenabled;
     }
@@ -2274,6 +2419,236 @@ struct PropRecord *get_ptr_for_players_tank(void)
     return 0;
 }
 
+/* PER-SEAT TANK (bondview.h struct portTankSeat): the tank globals are ONE
+ * player's state in Rare's code. With several seats ticking - local split
+ * Co-Op, and every online sim, which runs all seats - seat B's tick ran with
+ * seat A's "in the tank": a seat that never boarded drove the tank to its own
+ * position, and a seat walking away from the tank cleared the driver's tank
+ * prop (bondviewCalcUpdatePlayerCollision's "left the tank" arm) - Murk's
+ * "it bugs and pushes them out". set_cur_player now swaps them: the globals
+ * always hold the CURRENT player's tank, the others wait in s_portTankSeat.
+ * One player (solo) never swaps, so the solo game is untouched. */
+static struct portTankSeat s_portTankSeat[MAX_PLAYER_COUNT];
+
+static void portTankSeatStore(struct portTankSeat *s)
+{
+    s->intank = g_PlayerIsInTank;
+    s->world = g_WorldTankProp;
+    s->tank = g_PlayerTankProp;
+    s->yoff = g_PlayerTankYOffset;
+    s->turnspeed = g_TankTurnSpeed;
+    s->hull = g_TankOrientationAngle;
+    s->unusedangle = tank_turret_unused_angle;
+    s->vert = g_TankTurretVerticalAngle;
+    s->vertrel = g_TankTurretVerticalAngleRelated;
+    s->turretrad = g_TankTurretOrientationAngleRad;
+    s->turretdeg = g_TankTurretOrientationAngleDeg;
+    s->turretspeed = tank_turret_turn_speed;
+    s->canenter = g_BondCanEnterTank;
+    s->turretangle = g_TankTurretAngle;
+    s->turretturn = g_TankTurretTurn;
+    s->explode = g_ExplodeTankOnDeathFlag;
+    s->penalty = g_TankDamagePenaltyTicks;
+    s->modeloff = g_TankModelPositionOffset;
+    s->enginevol = g_TankEngineSfxVolume;
+    s->runstate = g_EnterTankAudioState;
+    s->sit = g_TankEnteringSitHeight;
+    s->sitremain = g_TankEnteringSitHeightRemain;
+    s->enterh = g_TankEnterBondHorizAngleDeg;
+    s->enterv = g_TankEnterBondVertAngleDeg;
+    s->entercoord = g_EnterTankCoord;
+}
+
+static void portTankSeatLoad(const struct portTankSeat *s)
+{
+    g_PlayerIsInTank = s->intank;
+    g_WorldTankProp = s->world;
+    g_PlayerTankProp = s->tank;
+    g_PlayerTankYOffset = s->yoff;
+    g_TankTurnSpeed = s->turnspeed;
+    g_TankOrientationAngle = s->hull;
+    tank_turret_unused_angle = s->unusedangle;
+    g_TankTurretVerticalAngle = s->vert;
+    g_TankTurretVerticalAngleRelated = s->vertrel;
+    g_TankTurretOrientationAngleRad = s->turretrad;
+    g_TankTurretOrientationAngleDeg = s->turretdeg;
+    tank_turret_turn_speed = s->turretspeed;
+    g_BondCanEnterTank = s->canenter;
+    g_TankTurretAngle = s->turretangle;
+    g_TankTurretTurn = s->turretturn;
+    g_ExplodeTankOnDeathFlag = s->explode;
+    g_TankDamagePenaltyTicks = s->penalty;
+    g_TankModelPositionOffset = s->modeloff;
+    g_TankEngineSfxVolume = s->enginevol;
+    g_EnterTankAudioState = s->runstate;
+    g_TankEnteringSitHeight = s->sit;
+    g_TankEnteringSitHeightRemain = s->sitremain;
+    g_TankEnterBondHorizAngleDeg = s->enterh;
+    g_TankEnterBondVertAngleDeg = s->enterv;
+    g_EnterTankCoord = s->entercoord;
+}
+
+/* player.c set_cur_player: the globals leave with `from` and arrive with `to` */
+/* GE_TANKSEAT=0: the old shared globals (no swap, no one-driver gate), for an A/B */
+static s32 portTankSeatOn(void)
+{
+    static s32 on = -1;
+
+    return portEnvNot0("GE_TANKSEAT", &on);
+}
+
+void portTankSeatSwap(s32 from, s32 to)
+{
+    if (from == to || !portTankSeatOn())
+    {
+        return;
+    }
+    if (from >= 0 && from < MAX_PLAYER_COUNT)
+    {
+        portTankSeatStore(&s_portTankSeat[from]);
+    }
+    if (to >= 0 && to < MAX_PLAYER_COUNT)
+    {
+        portTankSeatLoad(&s_portTankSeat[to]);
+    }
+}
+
+/* bondview_r.c stage load (after the globals' own reset): no seat in a tank */
+void portTankSeatsReset(void)
+{
+    s32 i;
+
+    for (i = 0; i < MAX_PLAYER_COUNT; i++)
+    {
+        portTankSeatStore(&s_portTankSeat[i]);   /* the reset values */
+    }
+}
+
+/* any seat's tank state: the globals for the current player, else its slot */
+void portTankSeatRead(s32 seat, struct portTankSeat *out)
+{
+    if (seat == get_cur_playernum())
+    {
+        portTankSeatStore(out);
+    }
+    else if (seat >= 0 && seat < MAX_PLAYER_COUNT)
+    {
+        *out = s_portTankSeat[seat];
+    }
+    else
+    {
+        memset(out, 0, sizeof(*out));
+    }
+}
+
+void portTankSeatWrite(s32 seat, const struct portTankSeat *in)
+{
+    if (seat == get_cur_playernum())
+    {
+        portTankSeatLoad(in);
+    }
+    else if (seat >= 0 && seat < MAX_PLAYER_COUNT)
+    {
+        s_portTankSeat[seat] = *in;
+    }
+}
+
+/* the seat driving `tank` (in it: boarding or running), -1 = nobody */
+s32 portTankDriverSeat(const struct PropRecord *tank)
+{
+    struct portTankSeat s;
+    s32 i;
+
+    if (tank == NULL || !portTankSeatOn())
+    {
+        return -1;
+    }
+    for (i = 0; i < MAX_PLAYER_COUNT; i++)
+    {
+        if (g_playerPointers[i] == NULL)
+        {
+            continue;
+        }
+        portTankSeatRead(i, &s);
+        if (s.intank == 1 && s.tank == tank)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The tank's engine sounds are ONE pair of voices for the machine
+ * (g_TankSfxState, unswapped) and not positional: the seat they belong to
+ * is the one this machine plays online (a client hears its own tank, not
+ * a teammate's), offline the driving seat (none: player 1, for the fade). */
+static s32 portTankSfxSeat(void)
+{
+    s32 i;
+    struct portTankSeat s;
+
+    if (getPlayerCount() <= 1)
+    {
+        return 1;
+    }
+    for (i = 0; i < MAX_PLAYER_COUNT; i++)
+    {
+        if (g_playerPointers[i] != NULL)
+        {
+            portTankSeatRead(i, &s);
+            if (s.intank == 1)
+            {
+                return get_cur_playernum() == i;
+            }
+        }
+    }
+    return get_cur_playernum() == 0;
+}
+
+/* Take `seat` out of its tank the way the B exit does (bondviewProcessInput):
+ * the shells go back into the tank, the tank stops firing, the seat stands.
+ * For what Rare never had to: a Co-Op driver who dies, respawns or leaves
+ * frees the tank for the others. No-op when the seat is not in a tank. */
+void portTankEject(s32 seat)
+{
+    const s32 old = get_cur_playernum();
+    struct TankRecord *tank;
+    s32 i;
+
+    if (seat < 0 || seat >= MAX_PLAYER_COUNT || g_playerPointers[seat] == NULL)
+    {
+        return;
+    }
+    set_cur_player(seat);
+    if (g_PlayerIsInTank == 1)
+    {
+        if (g_PlayerTankProp != NULL && g_PlayerTankProp->obj != NULL)
+        {
+            tank = (struct TankRecord *)g_PlayerTankProp->obj;
+            tank->unkD8 = get_ammo_count_for_weapon(ITEM_TANKSHELLS);
+            add_ammo_to_weapon(ITEM_TANKSHELLS, 0);
+            bondinvRemoveItemByID(ITEM_TANKSHELLS);
+            if (getCurrentPlayerWeaponId(GUNRIGHT) == ITEM_TANKSHELLS)
+            {
+                tank->unkD8 += get_ammo_in_hands_magazine(GUNRIGHT);
+                autoadvance_on_deplete_all_ammo();
+            }
+            tank->is_firing_tank = 0;
+        }
+        g_PlayerIsInTank = 0;
+        g_CurrentPlayer->speedsideways = 0;
+        g_CurrentPlayer->speedforwards = 0;
+        g_CurrentPlayer->speedtheta = 0;
+        for (i = 0; i < 3; i++)
+        {
+            g_CurrentPlayer->bondshotspeed.f[i] = 0;
+        }
+        g_CurrentPlayer->crouchpos = CROUCH_STAND;
+        fprintf(stderr, "ge: tank: seat%d ejected from the tank\n", seat);
+    }
+    set_cur_player(old);
+}
+
 
 
 
@@ -2349,27 +2724,6 @@ s32 bondviewTryMoveToStan(struct coord3d *arg0, StandTile **stan)
     {
         sp90 = g_CurrentPlayer->field_488.current_tile_ptr;
 
-#ifndef TARGET_N64
-        if (sp90 == NULL)
-        { /* debug (GE_DUMP_BOND): who lost Bond's tile - distinguish
-           * "prop->stan died" from "current_tile_ptr cleared with prop->stan
-           * intact" */
-            extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-            static s32 once;
-            if (once < 4)
-            {
-                f32 v[6];
-                once++;
-                v[0] = (f32) (u32) g_CurrentPlayer;
-                v[1] = (f32) (u32) g_CurrentPlayer->prop;
-                v[2] = (f32) (u32) (g_CurrentPlayer->prop ? g_CurrentPlayer->prop->stan : (void *) 0xdead);
-                v[3] = (f32) g_CurrentPlayer->cameramode;
-                v[4] = g_CurrentPlayer->field_488.collision_position.f[0];
-                v[5] = g_CurrentPlayer->field_488.collision_position.f[2];
-                ge_dbg_vec("nulltile plr/prop/propstan/cam/x/z", v, 6);
-            }
-        }
-#endif
 
         if (obj_collision_flag)
         {
@@ -2764,17 +3118,13 @@ struct dummy_struct {
  * US address 7F07D960.
  * JP address 7F07DA34 (maybe).
  */
-#ifndef TARGET_N64
 /* MP out-of-bounds telemetry: last known-good footing per player */
-StandTile *portLastGoodTile[4];
-coord3d portLastGoodPos[4];
-#endif
+StandTile *portLastGoodTile[MAX_PLAYER_COUNT];
+coord3d portLastGoodPos[MAX_PLAYER_COUNT];
 
-#ifndef TARGET_N64
 /* GE_BLOCKDBG=1: when Bond's plain move is rejected, print what rejected it
  * (a prop, or a stan edge = level geometry), rate-limited per player, along
  * with how far he moved so a true wedge stands apart from wall-sliding. */
-#ifndef TARGET_N64
 static s32 g_portBlockReported;
 static void portBlockDbgOutcome(s32 allow_scoot, s32 frac)
 {
@@ -2786,25 +3136,13 @@ static void portBlockDbgOutcome(s32 allow_scoot, s32 frac)
             g_CurrentPlayer->field_488.collision_position.f[2]);
     fflush(stderr);
 }
-#endif
 
 static void portBlockDbgReport(struct coord3d *want, struct coord3d *edge0, struct coord3d *edge1)
 {
-    extern struct StandTile *stanSavedColl_tile;
-    extern PropRecord *g_portBlockProp;
-    extern s32 g_portBlockSrc;
-    extern s32 g_portBlockTick;
-    extern f32 g_portBlockTop;
-    extern f32 g_portBlockTop, g_portBlockBot, g_portBlockLo, g_portBlockHi;
-    extern s32 g_portBlockGate;
-    extern f32 g_portBlockFloor;
-    extern void *g_portBlockTileUsed;
-    extern f32 g_portBlockTX, g_portBlockTZ;
-    extern s32 g_portBlockRooms[24]; extern s32 g_portBlockRoomCount;
     extern struct ItemModelFileRecord PitemZ_entries[];
     static s32 armed = -1;
-    static u32 lastreport[4];
-    static struct coord3d lastpos[4];
+    static u32 lastreport[MAX_PLAYER_COUNT];
+    static struct coord3d lastpos[MAX_PLAYER_COUNT];
     struct coord3d *bp;
     PropRecord *blocker;
     s32 pn;
@@ -2819,7 +3157,7 @@ static void portBlockDbgReport(struct coord3d *want, struct coord3d *edge0, stru
         return;
     }
 
-    pn = get_cur_playernum() & 3;
+    pn = get_cur_playernum() & MAX_PLAYER_MASK;
     if ((u32) g_GlobalTimer - lastreport[pn] < 20u)
     {
         return;
@@ -2859,7 +3197,7 @@ static void portBlockDbgReport(struct coord3d *want, struct coord3d *edge0, stru
             {
                 propdef = obj->type;
                 model = obj->obj;
-                if (model >= 0 && model < 340 && PitemZ_entries[model].filename != NULL)
+                if (model >= 0 && model < (PORT_PROP_RECORDS_CAP - 1) && PitemZ_entries[model].filename != NULL)
                 {
                     name = PitemZ_entries[model].filename;
                 }
@@ -2960,10 +3298,8 @@ static void portBlockDbgReport(struct coord3d *want, struct coord3d *edge0, stru
 
     fflush(stderr);
 }
-#endif
 
 
-#ifndef TARGET_N64
 /* PORT FIX - wedge escape.
  *
  * Landing is vertical and never tests props in XZ, so Bond can touch down
@@ -2999,7 +3335,7 @@ static void portUnwedgeWhy(const char *reason)
 {
     static s32 last;
 
-    if (getenv("GE_BLOCKDBG") == NULL)
+    if (!PORT_ENV_SET("GE_BLOCKDBG"))
     {
         return;
     }
@@ -3022,17 +3358,13 @@ static f32 s_portBlockCauseTop;
 
 static s32 portUnwedgePlayer(struct coord3d *edge0, struct coord3d *edge1)
 {
-    extern s32 get_is_ramrom_flag(void);
-    extern PropRecord *g_portBlockProp;
-    extern s32 g_portBlockTick;
-    extern f32 g_portBlockTop;
     /* Start at a size that actually clears an obstacle; tiny 1-2 unit steps
      * only moved him to another blocked spot and he got caught repeatedly. */
     static const f32 tries[7] = { 6.0f, 10.0f, 14.0f, 20.0f, 27.0f, 34.0f, PORT_UNWEDGE_MAX_PUSH };
     static s32 off = -1;
-    static s32 stuckfields[4];          /* fields accumulated while qualifying AND stationary */
-    static struct coord3d stuckanchor[4]; /* where the hold started */
-    static u32 lastpush60[4];           /* g_GlobalTimer of the last successful push + 1; 0 = never */
+    static s32 stuckfields[MAX_PLAYER_COUNT];          /* fields accumulated while qualifying AND stationary */
+    static struct coord3d stuckanchor[MAX_PLAYER_COUNT]; /* where the hold started */
+    static u32 lastpush60[MAX_PLAYER_COUNT];           /* g_GlobalTimer of the last successful push + 1; 0 = never */
     s32 pn;
     struct coord3d cur;
     struct coord3d trial;
@@ -3059,7 +3391,7 @@ static s32 portUnwedgePlayer(struct coord3d *edge0, struct coord3d *edge1)
         return 0;
     }
 
-    pn = get_cur_playernum() & 3;
+    pn = get_cur_playernum() & MAX_PLAYER_MASK;
     cur = g_CurrentPlayer->field_488.collision_position;
 
     /* STILLNESS first, independent of every gate below: at uncapped tick
@@ -3205,10 +3537,10 @@ static s32 portUnwedgePlayer(struct coord3d *edge0, struct coord3d *edge1)
             stuckfields[pn] = 0;
             lastpush60[pn] = (u32) g_GlobalTimer + 1u;
 
-            if (getenv("GE_BLOCKDBG") != NULL)
+            if (PORT_ENV_SET("GE_BLOCKDBG"))
             {
                 fprintf(stderr, "ge: unwedge p%d t=%d (%.0f %.0f) -> (%.0f %.0f) push=%.0f arm=%s prop=%d top=%.1f floor=%.1f held=%d cause=%s\n",
-                        get_cur_playernum() & 3, (s32) g_GlobalTimer,
+                        get_cur_playernum() & MAX_PLAYER_MASK, (s32) g_GlobalTimer,
                         cur.f[0], cur.f[2], trial.f[0], trial.f[2], tries[i],
                         curlegal ? "b(legal,low-blocker)" : "a(illegal-here)",
                         (g_portBlockTick == (s32) g_GlobalTimer && g_portBlockProp != NULL),
@@ -3262,7 +3594,6 @@ static s32 portSubFieldPropMove(struct coord3d *next_pos)
 
     return 1;
 }
-#endif
 
 
 
@@ -3289,7 +3620,6 @@ void bondviewCalcUpdatePlayerCollision(struct coord3d *offset, s32 allow_scoot)
     s32 phi_a0_3; // sp3c
     s32 temp_v0_7; // no stack
 
-
     g_CurrentPlayer->bondprevpos.f[0] = g_CurrentPlayer->field_488.collision_position.f[0];
     g_CurrentPlayer->bondprevpos.f[1] = g_CurrentPlayer->field_488.collision_position.f[1];
     g_CurrentPlayer->bondprevpos.f[2] = g_CurrentPlayer->field_488.collision_position.f[2];
@@ -3298,9 +3628,7 @@ void bondviewCalcUpdatePlayerCollision(struct coord3d *offset, s32 allow_scoot)
     next_pos.f[2] = g_CurrentPlayer->field_488.collision_position.f[2] + offset->f[2];
 
     g_BondCanEnterTank = 0;
-#ifndef TARGET_N64
     s_portLastBlocked = 0; s_portLastFrac = 9; s_portLastUnw = 0;
-#endif
 
     g_CurrentPlayer->autocrouchpos = CROUCH_STAND;
 
@@ -3375,7 +3703,6 @@ void bondviewCalcUpdatePlayerCollision(struct coord3d *offset, s32 allow_scoot)
     // This `if` block looks like Perfect Dark bbike0f0d3c60
     if (bondviewTrySimpleMovePlayerCollision(&next_pos, &collision1_pt0, &collision1_pt1) == 0)
     {
-#ifndef TARGET_N64
         /* GE_BLOCKDBG=1: name whatever just refused Bond's move. Must run
          * HERE, before the fraction/edge/hop fallbacks below - those call
          * back into the stan tests and overwrite stanSavedColl_*. */
@@ -3384,10 +3711,6 @@ void bondviewCalcUpdatePlayerCollision(struct coord3d *offset, s32 allow_scoot)
         { /* both prop record paths (line hit, volume hit) NULL the tile
            * record; the edge walker sets it - so "prop refused it" is
            * exactly: a prop stamped THIS tick and no tile record. */
-            extern PropRecord *g_portBlockProp;
-            extern s32 g_portBlockTick;
-            extern f32 g_portBlockTop;
-            extern struct StandTile *stanSavedColl_tile;
 
             s_portBlockCauseProp = (g_portBlockTick == (s32) g_GlobalTimer && g_portBlockProp != NULL
                                     && stanSavedColl_tile == NULL) ? g_portBlockProp : NULL;
@@ -3398,7 +3721,6 @@ void bondviewCalcUpdatePlayerCollision(struct coord3d *offset, s32 allow_scoot)
             temp_v0_7 = 1;
             goto port_subfield_moved;
         }
-#endif
         // return values are:
         //   1 if able to update stan and collision position
         //   zero if still unable to move by failing on the same collision edge
@@ -3426,7 +3748,6 @@ void bondviewCalcUpdatePlayerCollision(struct coord3d *offset, s32 allow_scoot)
                 bondviewTryEndHopPlayerCollision(&next_pos, &collision1_pt0, &collision1_pt1);
             }
         }
-#ifndef TARGET_N64
 port_subfield_moved:
         /* GE_BLOCKDBG: did any escape path move him? allow_scoot gates the
          * edge-scoot and end-hop that vanilla uses to slide out of a
@@ -3456,30 +3777,25 @@ port_subfield_moved:
                 fflush(stderr);
             }
         }
-#endif
     }
 
     /**
      * This block seems to be some error checking code, this will only occur when Bond
      * goes out of bounds.
     */
-#ifndef TARGET_N64
     { /* MP debug: remember each player's last GOOD footing so the OOB
        * report can name the tile whose exit link went bad. */
-        extern StandTile *portLastGoodTile[4];
-        extern coord3d portLastGoodPos[4];
         StandTile *ct = g_CurrentPlayer->field_488.current_tile_ptr;
         if (ct != NULL && ct->id != 0 &&
             stanTestPointWithinTileBoundsMaybe(ct,
                 g_CurrentPlayer->field_488.collision_position.f[0],
                 g_CurrentPlayer->field_488.collision_position.f[2]) != 0)
         {
-            s32 pn = get_cur_playernum() & 3;
+            s32 pn = get_cur_playernum() & MAX_PLAYER_MASK;
             portLastGoodTile[pn] = ct;
             portLastGoodPos[pn] = g_CurrentPlayer->field_488.collision_position;
         }
     }
-#endif
 
     if (stanTestPointWithinTileBoundsMaybe(
             g_CurrentPlayer->field_488.current_tile_ptr,
@@ -3490,14 +3806,11 @@ port_subfield_moved:
 
         stan = g_CurrentPlayer->field_488.current_tile_ptr;
 
-#ifndef TARGET_N64
         { /* MP debug: log a player OUT OF BOUNDS (position off their tile),
            * the cause of red-void reports, with enough context to find the
            * escape hole. Rate-limited per player. */
-            extern StandTile *portLastGoodTile[4];
-            extern coord3d portLastGoodPos[4];
-            static u32 oobcount[4];
-            s32 pn = get_cur_playernum() & 3;
+            static u32 oobcount[MAX_PLAYER_COUNT];
+            s32 pn = get_cur_playernum() & MAX_PLAYER_MASK;
             if ((oobcount[pn]++ % 60u) == 0u)
             {
                 StandTile *lg = portLastGoodTile[pn];
@@ -3517,7 +3830,6 @@ port_subfield_moved:
                 fflush(stderr);
             }
         }
-#endif
 
         for (tile_count=0; tile_count<5; tile_count++)
         {
@@ -3533,7 +3845,6 @@ port_subfield_moved:
                 }
             }
 
-#ifndef TARGET_N64
             /* x86 traps on integer %0 where MIPS gave garbage, so a tile with
              * no linked neighbours crashed here; break leaves stan unchanged,
              * as the N64 effectively did. */
@@ -3541,7 +3852,6 @@ port_subfield_moved:
             {
                 break;
             }
-#endif
             temp_a3 = randomGetNext() % (u32)phi_a0_3;
 
             for (i=0, phi_a0_3 = 0; i<(STAN_PTCOUNT((s16) stan->tail.half)); i++)
@@ -3581,25 +3891,18 @@ port_subfield_moved:
         objectivestatusCheckRoomEntered(g_CurrentPlayer->field_488.current_tile_ptr->room);
     }
 
-#ifndef TARGET_N64
     { /* GE_CLIPDBG=1: re-test Bond's FINAL position each tick against the
        * wall edges and report any keep-out penetration deeper than 1 unit, with
        * the path that produced it (stanSavedColl_* restored after). */
         static s32 clipdbg = -1;
 
-        if (clipdbg < 0)
-        {
-            clipdbg = (getenv("GE_CLIPDBG") != NULL);
-        }
+        portEnvSet("GE_CLIPDBG", &clipdbg);
         /* fully crouched = the crawl-under rule (bondviewTryMoveToStan
          * ignores the standing edge result), so vents read as walls here -
          * skip that state rather than flood the log */
         if (clipdbg && g_CurrentPlayer->field_488.current_tile_ptr != NULL && g_PlayerIsInTank == 0
             && g_CurrentPlayer->ducking_height_offset != FULL_CROUCH_OFFSET)
         {
-            extern struct StandTile *stanSavedColl_tile;
-            extern s32 stanSavedColl_pointI;
-            extern f32 getShortest2dDispToInfTileEdgeUnscaled(StandTile *tile, int index, f32 x, f32 z);
             struct StandTile *savedtile = stanSavedColl_tile;
             s32 savedpt = stanSavedColl_pointI;
             PropRecord *savedprop = stanSavedColl_posData;
@@ -3620,7 +3923,7 @@ port_subfield_moved:
                 if (d < r - 1.0f)
                 {
                     fprintf(stderr, "ge: clip p%d t=%d ct=%d depth=%.2f dist=%.2f r=%.0f tile=%06x pt=%d pos=(%.2f %.2f) prev=(%.2f %.2f) blocked=%d frac=%d unw=%d autocrouch=%d duck=%.1f\n",
-                            get_cur_playernum() & 3, (s32) g_GlobalTimer, g_ClockTimer, r - d, d, r,
+                            get_cur_playernum() & MAX_PLAYER_MASK, (s32) g_GlobalTimer, g_ClockTimer, r - d, d, r,
                             (u32) stanSavedColl_tile->id, stanSavedColl_pointI, px, pz,
                             g_CurrentPlayer->bondprevpos.f[0], g_CurrentPlayer->bondprevpos.f[2],
                             s_portLastBlocked, s_portLastFrac, s_portLastUnw,
@@ -3634,7 +3937,6 @@ port_subfield_moved:
             stanSavedColl_posData = savedprop;
         }
     }
-#endif
 }
 
 
@@ -3755,14 +4057,12 @@ bool bondViewIsPauseTransitioning(void) {
 }
 
 
-#ifndef TARGET_N64
 /* The watch's open and close rate. Port Options' Fast Pause uses 1.7, the cap that
  * trigger_solo_watch_menu grows watch_transition_time to on each open. */
 #define WATCH_RATE_LEVEL_LOAD 0.9090909f   /* bondview_r.c, at every level load */
 #define WATCH_RATE_CAP        1.7f
 static s32 bondviewFastPause(void)
 {
-    extern s32 portFastPause(void);   /* video.c */
 
     return portFastPause();
 }
@@ -3770,9 +4070,6 @@ static f32 bondviewWatchRate(void)
 {
     return bondviewFastPause() ? WATCH_RATE_CAP : watch_transition_time;
 }
-#else
-#define bondviewWatchRate() watch_transition_time
-#endif
 
 /**
  * Transition camera pitch from playing to watch menu (-40.0f degrees).
@@ -3913,9 +4210,7 @@ void bondviewTriggerWatchZoom(f32 zoominfovy)
 }
 
 
-#ifndef TARGET_N64
 static f32 portWatchZoomSpanScale(void); /* defined below bondviewZoomToWatchOnOpen */
-#endif
 
 /**
  * Trigger watch zoom with default angle.
@@ -3924,9 +4219,6 @@ static f32 portWatchZoomSpanScale(void); /* defined below bondviewZoomToWatchOnO
  */
 void bondviewTriggerWatchZoomDefault(void)
 {
-#ifdef TARGET_N64
-    bondviewTriggerWatchZoom(GE_DEFAULT_FOV);
-#else
     /* PORT: the 0.5 deg/frame rate above was tuned for a 60-degree gameplay
      * FOV; with midas.ini fov=120 the zoom back out to gameplay took twice the
      * frames. Scale the rate by the span so the trip takes the vanilla time
@@ -3940,11 +4232,9 @@ void bondviewTriggerWatchZoomDefault(void)
         }
         trigger_watch_zoom(GE_DEFAULT_FOV, ((d * 15.0f) / 30.0f) * portWatchZoomSpanScale());
     }
-#endif
 }
 
 
-#ifndef TARGET_N64
 /* WATCH ZOOM vs FOV: the vanilla open/exit zooms take 45 frames for the
  * 60-to-watch-FOV span (the 53.9 / 54.1 constants), so a high midas.ini fov made
  * the trip, and the whole pause opening, crawl. Returns vanilla_span /
@@ -3963,7 +4253,6 @@ static f32 portWatchZoomSpanScale(void)
     }
     return vanillaspan / span;
 }
-#endif
 
 /**
  * Address 0x7F07E52C.
@@ -3977,9 +4266,7 @@ void bondviewZoomToWatchOnOpen(void)
 #else
     f = ((5.9f - g_CurrentPlayer->zoominfovy) * 45.0f) / -54.1f;
 #endif
-#ifndef TARGET_N64
     f *= portWatchZoomSpanScale(); /* 45 frames from the gameplay FOV, whatever it is */
-#endif
 
     if (f < 0.0f)
     {
@@ -4008,9 +4295,7 @@ void bondviewZoomFromWatchOnExit(void)
 #else
     f = ((GE_DEFAULT_FOV - g_CurrentPlayer->zoominfovy) * 45.0f) / -54.1f;
 #endif
-#ifndef TARGET_N64
     f *= portWatchZoomSpanScale(); /* 45 frames back to the gameplay FOV, whatever it is */
-#endif
 
     if (f < 0.0f)
     {
@@ -4048,7 +4333,6 @@ void bondviewUpdateWatchZoomIn(void)
 #if defined(BUGFIX_R1)
             g_CurrentPlayer->zoomintime = g_CurrentPlayer->zoomintime + (jpD_800484D0 * watch_transition_time);
 #else
-#ifndef TARGET_N64
             /* The aim/sniper zoom only stepped on 60Hz field ticks; advance it by
              * the true delta so it is smooth at higher tick rates. */
             if ((g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0) && portSmoothOn())
@@ -4060,7 +4344,6 @@ void bondviewUpdateWatchZoomIn(void)
                 g_CurrentPlayer->zoomintime = g_CurrentPlayer->zoomintime + (speedgraphframes * bondviewWatchRate());
             }
             else
-#endif
             g_CurrentPlayer->zoomintime = g_CurrentPlayer->zoomintime + (speedgraphframes * watch_transition_time);
 #endif
         }
@@ -4129,10 +4412,12 @@ void sub_GAME_7F07E7CC(void) {
         return_null();
     }
 #endif
-    animInit((Model *)((u8 *)g_CurrentPlayer + 0x230), itemheader, (u32 *)((u8 *)g_CurrentPlayer + 0x2ec));
-    modelSetScale((Model *)((u8 *)g_CurrentPlayer + 0x230), c_item_entries[41].scale * 0.10000001f);
-    modelSetAnimation((Model *)((u8 *)g_CurrentPlayer + 0x230), (ModelAnimation *)&ptr_animation_table->data[PTR_ANIM_bond_watch], 0, 0.0f, 0.5f * bondviewWatchRate(), 0.0f);
-    *(s32 *)((u8 *)g_CurrentPlayer + 0x220) = 0;
+    /* the same fields by name: the watch Model at 0x230, its rwdata at 0x2ec
+     * (wider with 8-byte pointers), step_in_view_watch_animation at 0x220 */
+    animInit(PLAYER_WATCH_MODEL(g_CurrentPlayer), itemheader, g_CurrentPlayer->watchrwdata);
+    modelSetScale(PLAYER_WATCH_MODEL(g_CurrentPlayer), c_item_entries[41].scale * 0.10000001f);
+    modelSetAnimation(PLAYER_WATCH_MODEL(g_CurrentPlayer), (ModelAnimation *)&ptr_animation_table->data[PTR_ANIM_bond_watch], 0, 0.0f, 0.5f * bondviewWatchRate(), 0.0f);
+    g_CurrentPlayer->step_in_view_watch_animation = 0;
 }
 
 
@@ -4210,7 +4495,7 @@ void bondviewStepWatchAnimation(void)
             }
         }
 
-        modelSetAnimFrame2((void*)&g_CurrentPlayer->something_with_watch_object_instance, g_CurrentPlayer->pause_animation_counter, 0.0f);
+        modelSetAnimFrame2(PLAYER_WATCH_MODEL(g_CurrentPlayer), g_CurrentPlayer->pause_animation_counter, 0.0f);
     }
 }
 
@@ -4313,7 +4598,6 @@ void bondviewPlayerStopAudioForPause(void)
  * JP address 7F07F260.
  * EU address 7F07ECF4.
 */
-#ifndef TARGET_N64
 /* PAUSE BOX: the pause presentation in one place.
  *
  *  raw    - linear 0..1 time. Ramps up while the watch animates in (states
@@ -4338,7 +4622,6 @@ static f32 g_portPauseBoxEased;
 static f32 g_portMenuFieldAcc;
 static s32 g_portMenuField = 1;
 #define PORT_PAUSEBOX_K 7.2126f
-#ifndef TARGET_N64
 /* WATCH MOUSE: the watch face's page tabs and volume bars are 3D geometry
  * drawn through the second-hand node matrix and the watch perspective, so
  * bondviewRenderWatch stashes that chain here each frame for options.c to
@@ -4374,11 +4657,38 @@ void portWatchProjectFace(f32 mx, f32 mz, f32 *nx, f32 *ny)
     *nx = (ndcx + 1.0f) * 0.5f * (f32) SCREEN_WIDTH;
     *ny = vu + (1.0f - ndcy) * 0.5f * vh;
 }
-#endif
 
 f32 portPauseBoxProgress(void)
 {
     return g_portPauseBoxEased;
+}
+
+/* The scene wide factor is set in each player's tick (above) but read in the
+ * render passes, which run after every tick: once Co-Op parts have different
+ * shapes (a wide-top 3P, a part sliding to a half), each pass read the LAST
+ * ticked player's, so the sight was placed with another part's factor (Murk:
+ * "the aimer jitter issue when we move the quadrant from a single to a double
+ * wide"). lv.c restores the pass's own at the start of each pass. */
+f32 g_portSceneWideByPlayer[MAX_PLAYER_COUNT] = { 1.0f, 1.0f, 1.0f, 1.0f,
+#if MAX_PLAYER_COUNT > 4
+                                                  1.0f, 1.0f, 1.0f, 1.0f
+#endif
+};
+
+void portSceneWideRestore(void)
+{
+    if (get_cur_playernum() >= 0 && get_cur_playernum() < MAX_PLAYER_COUNT)
+    {
+        g_bondviewSceneWideFactor = g_portSceneWideByPlayer[get_cur_playernum()];
+    }
+}
+
+/** The pause / Classic pillars' opening ease, 0..1 -> 0..1 (player.c's split
+ * layout slides on it too; Murk: "animate the transitions the exact same way
+ * we do the pause pillars"). */
+f32 portPillarEase(f32 p)
+{
+    return 1.0f - powf(1.0f - p, PORT_PAUSEBOX_K);
 }
 
 /* CLASSIC PILLARS: Classic Mode brings the pause box's side pillars up in
@@ -4393,9 +4703,7 @@ f32 portClassicPillarsProgress(void)
 }
 static void portClassicPillarsTick(void)
 {
-    extern float powf(float, float);
-    extern s32 portClassicPillars(void);   /* video.c; weak 0 headless */
-    const s32 up = portClassicPillars() && getPlayerCount() == 1;
+    const s32 up = portClassicPillars() && portRegimeCount() == 1;
     static s32 was_up = 0;
     f32 p = g_portClassicPillarsRaw;
 
@@ -4426,7 +4734,6 @@ s32 portWatchMenuUp(void)
 }
 static void portPauseBoxTick(void)
 {
-    extern float powf(float, float);
     s32 st = g_CurrentPlayer->watch_animation_state;
     f32 p = g_portPauseBoxRaw;
     f32 dt = g_GlobalTimerDelta;
@@ -4435,7 +4742,6 @@ static void portPauseBoxTick(void)
 #ifdef GE_VIDEO
     if (st == WATCH_ANIMATION_0x0)
     {
-        extern void portWatchMouseReset(void);
         portWatchMouseReset();
     }
 #endif
@@ -4459,7 +4765,7 @@ static void portPauseBoxTick(void)
     {
         dt *= WATCH_RATE_CAP / WATCH_RATE_LEVEL_LOAD;
     }
-    if (getPlayerCount() != 1)       { p = 0.0f; }
+    if (portRegimeCount() != 1)       { p = 0.0f; }
     else if (st >= 1 && st <= 4)     { p += dt / 95.0f; }   /* press -> menu loaded */
     else if (st == 5 || st >= 9)     { p += 0.1f; }         /* open: settle to 1 (g_GlobalTimerDelta is 0 while the menu is up) */
     else if (st == 6)                { /* hold through the zoom-out from the face */ }
@@ -4495,7 +4801,6 @@ static void portPauseBoxTick(void)
         if (dbg && (st != 0 || p > 0.0f) && (n++ % (dbg >= 2 ? 1 : 30)) == 0) { extern int printf(const char *, ...); printf("pausebox: state=%d raw=%.3f eased=%.3f dt=%.3f viewy=%d viewtop=%d field=%d\n", st, p, g_portPauseBoxEased, dt, (int) g_CurrentPlayer->viewy, (int) g_CurrentPlayer->viewtop, g_portMenuField); }
     }
 }
-#endif
 
 void bondviewWatchAnimationTick(void)
 {
@@ -5657,13 +5962,11 @@ void bondviewUpdatePlayerY(s32 use_stanHeight, f32 stanHeight_offset)
 
         g_CurrentPlayer->field_6C = g_CurrentPlayer->field_70 / (1.0f - TANK_UNKD0_SCALE);
 
-#ifndef TARGET_N64
         if (portSmoothOn())
         {
             portLagStep(&g_CurrentPlayer->field_6C, TANK_UNKD0_SCALE, g_CurrentPlayer->stanHeight, g_GlobalTimerDelta);
         }
         else
-#endif
         for (i=0; i<g_ClockTimer; i++)
         {
             g_CurrentPlayer->field_6C = (g_CurrentPlayer->field_6C * TANK_UNKD0_SCALE) + g_CurrentPlayer->stanHeight;
@@ -5726,7 +6029,6 @@ void bondviewUpdatePlayerY(s32 use_stanHeight, f32 stanHeight_offset)
         {
             g_CurrentPlayer->field_6C = g_CurrentPlayer->field_70 / (1.0f - TANK_UNKD0_SCALE);
 
-#ifndef TARGET_N64
             if (portSmoothOn())
             {
                 /* STAIRS: the eye height follows the floor through this lag,
@@ -5735,7 +6037,6 @@ void bondviewUpdatePlayerY(s32 use_stanHeight, f32 stanHeight_offset)
                 portLagStep(&g_CurrentPlayer->field_6C, TANK_UNKD0_SCALE, g_CurrentPlayer->stanHeight, g_GlobalTimerDelta);
             }
             else
-#endif
             for (i=0; i<g_ClockTimer; i++)
             {
                 g_CurrentPlayer->field_6C = (g_CurrentPlayer->field_6C * TANK_UNKD0_SCALE) + g_CurrentPlayer->stanHeight;
@@ -5814,7 +6115,6 @@ void bondviewUpdatePlayerY(s32 use_stanHeight, f32 stanHeight_offset)
         }
     }
 
-#ifndef TARGET_N64
     if (portSmoothOn())
     {
         /* landing bounce: same filter, advanced by the true delta. The
@@ -5848,7 +6148,6 @@ void bondviewUpdatePlayerY(s32 use_stanHeight, f32 stanHeight_offset)
         }
     }
     else
-#endif
     for (i=0; i<g_ClockTimer; i++)
     {
         if (g_CurrentPlayer->field_8C > 0)
@@ -5962,7 +6261,6 @@ void bondviewUpdatePlayerCollisionPositionFields(void)
 #else
 #define S7F081478_FACTOR_1 0.9f
 #endif
-#ifndef TARGET_N64
     if (portSmoothOn())
     {
         portLagStep(&g_CurrentPlayer->field_3B8.f[0], S7F081478_FACTOR_1, g_CurrentPlayer->field_488.pos.f[0], g_GlobalTimerDelta);
@@ -5970,7 +6268,6 @@ void bondviewUpdatePlayerCollisionPositionFields(void)
         portLagStep(&g_CurrentPlayer->field_3B8.f[2], S7F081478_FACTOR_1, g_CurrentPlayer->field_488.pos.f[2], g_GlobalTimerDelta);
     }
     else
-#endif
     for (i=0; i<g_ClockTimer; i++)
     {
         g_CurrentPlayer->field_3B8.f[0] = (S7F081478_FACTOR_1 * g_CurrentPlayer->field_3B8.f[0]) + g_CurrentPlayer->field_488.pos.f[0];
@@ -6038,18 +6335,25 @@ void bondviewApplyVertaTheta(void)
 }
 
 
-#ifndef TARGET_N64
-/* MOUSE aim-mode crosshair offset (player 1): accumulated per tick while
- * precision-aiming, cleared on aim exit. See the KISSY handling at the foot
- * of bondviewProcessInput. */
-static f32 g_bondviewMouseSwivelX;
-static f32 g_bondviewMouseSwivelY;
-static s32 g_bondviewAimSeeded; /* the mouse offset was seeded from the gun's sway at this aim entry */
-static s32 g_bondviewSwayFromMouse; /* player 1's last look input was the mouse, so the gun's sway is the mouse's */
-static s32 g_bondviewAimMouseMoved; /* the mouse has moved the crosshair this
+/* MOUSE aim-mode crosshair offset, per player (index get_cur_playernum():
+ * player 1's mouse, a player 2-4's own mouse or pad gyro): accumulated per
+ * tick while precision-aiming, cleared on aim exit. See the KISSY handling at
+ * the foot of bondviewProcessInput. */
+#define BV_SWIVEL_PLAYERS MAX_PLAYER_COUNT
+static f32 g_bondviewMouseSwivelX[BV_SWIVEL_PLAYERS];
+static f32 g_bondviewMouseSwivelY[BV_SWIVEL_PLAYERS];
+static s32 g_bondviewAimSeeded[BV_SWIVEL_PLAYERS]; /* the mouse offset was seeded from the gun's sway at this aim entry */
+static s32 g_bondviewSwayFromMouse[BV_SWIVEL_PLAYERS]; /* the player's last look input was the mouse, so the gun's sway is the mouse's */
+static s32 g_bondviewAimMouseMoved[BV_SWIVEL_PLAYERS]; /* the mouse has moved the crosshair this
                                      * aim session (pad aim stays vanilla) */
+/* GYRO aim-mode offset, per player, kept apart from the mouse's: the stick
+ * places the crosshair (vanilla glide, vanilla edge turn) and the gyro nudges
+ * it around that point, added after the CrosshairSpeed filter (gunfire.c
+ * g_portAimGyroOn) and clamped so stick + gyro stays within reach, so it never
+ * banks offset the stick then has to undo. Cleared on aim exit. */
+static f32 g_bondviewGyroSwivelX[BV_SWIVEL_PLAYERS];
+static f32 g_bondviewGyroSwivelY[BV_SWIVEL_PLAYERS];
 
-#ifndef TARGET_N64
 /* DIRECT MOUSE, modelled on the 1964 GEPD mouse injector: the mouse delta
  * moves the camera ANGLE directly each tick with no smoothing, instead of
  * feeding the analog turn rate (which felt floaty). These carry this tick's
@@ -6117,7 +6421,6 @@ static s32 portPadLookDirect(void)
 {
     static s32 direct = -1;
     if (direct < 0) {
-        extern char *getenv(const char *);
         const char *e = getenv("GE_PADLOOK");
         direct = (e != NULL && e[0] == 'd') ? 1 : 0;
     }
@@ -6125,6 +6428,52 @@ static s32 portPadLookDirect(void)
 }
 f32 g_portMousePitchDeg;
 s32 g_portMouseDirect;
+/* the gyro's share of g_portMouseYawDeg / PitchDeg this tick (portGyroAddDeg),
+ * gated and flipped with them, so the aim-mode crosshair can tell it apart */
+static f32 g_portGyroYawDeg;
+static f32 g_portGyroPitchDeg;
+
+#ifdef GE_VIDEO
+/* GYRO AIMING (input_pc.c; docs/port/sdl3-x64-migration.md 3.1): the pad of
+ * the player whose tick this is adds its degrees this tick to the direct
+ * mouse terms, in the mouse's sign, so everything downstream (look, the
+ * aim-mode crosshair, inputrec) treats it as mouse look. padN_gyro=aim
+ * counts only while aiming. The caller's permission gate and UPRIGHT flip
+ * run after this, as for the mouse. */
+static s32 portInputSlotOfPlayer(s32 pn);   /* below, with portLocalSeat */
+
+static void portGyroAddDeg(void)
+{
+    f32 gx = 0.0f, gy = 0.0f;
+    s32 aimOnly = 0;
+    f32 tx = 0.0f, ty = 0.0f;
+    const s32 slot = portInputSlotOfPlayer(get_cur_playernum());   /* online: the local seat's devices are slot 0's */
+    const s32 fed = slot >= 0 && portInputGyroLookDeltaDeg(slot, &gx, &gy, &aimOnly)
+                 && (!aimOnly || g_CurrentPlayer->insightaimmode);
+
+    if (slot >= 0)
+    {
+        portInputGyroAimFed(slot, fed);
+    }
+    g_portGyroYawDeg = 0.0f;
+    g_portGyroPitchDeg = 0.0f;
+    if (slot >= 0 && portInputTouchLookDeltaDeg(slot, &tx, &ty))
+    {   /* the touchpad is a small trackpad: always on, like the mouse */
+        g_portMouseDirect = 1;
+        g_portMouseYawDeg += tx;
+        g_portMousePitchDeg += ty;
+    }
+    if (!fed)
+    {
+        return;
+    }
+    g_portMouseDirect = 1;
+    g_portMouseYawDeg += gx;
+    g_portMousePitchDeg += gy;
+    g_portGyroYawDeg = gx;
+    g_portGyroPitchDeg = gy;
+}
+#endif
 /* 1 while bondviewFrozenMoveBond is ticking (cutscene/end-level camera:
  * the stick is forced to 0,0 there), 0 while MoveBond runs. Mouse look
  * follows the stick - see the gate in bondviewProcessInput. */
@@ -6141,7 +6490,6 @@ static s32 portMouseLookPermitted(void)
 {
     static int gate = -1;   /* GE_MOUSEGATE=0: the older, narrower predicate only (A/B diag) */
     if (gate < 0) {
-        extern char *getenv(const char *);
         const char *e = getenv("GE_MOUSEGATE");
         gate = (e == NULL || e[0] != '0');
     }
@@ -6150,14 +6498,12 @@ static s32 portMouseLookPermitted(void)
     { /* No mouse, Port binds or pointer capture during demo playback: the
        * demo replays a recorded pad, and live mouse input would steer and
        * desync it. Recording is untouched. */
-        extern s32 get_is_ramrom_flag(void);
         if (get_is_ramrom_flag() != 0) return 0;
     }
     { /* CONSOLE OPEN: other inputs are blanked at their sources, but the
        * mouse delta must be drained here too so Bond doesn't turn while typing;
        * this also stops the Port binds and releases the pointer under smart
        * lock. */
-        extern s32 portConIsOpen(void); /* port_console.c - always linked */
         if (portConIsOpen() != 0) return 0;
     }
     if (!gate) return 1;
@@ -6166,7 +6512,7 @@ static s32 portMouseLookPermitted(void)
     if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0) return 0; /* solo pause = the watch */
     if (g_CurrentPlayer->bonddead != FALSE) return 0;         /* red screen */
     if (!disablePlayerActionsWhenPausedOrInMpMenu()) return 0; /* MP: stop-play / own menu open */
-    if (getPlayerCount() != 1 && (g_stopPlayFlag != 0 || g_gameOverFlag != 0)) return 0;
+    if (!portSoloRegime() && (g_stopPlayFlag != 0 || g_gameOverFlag != 0)) return 0;
     return 1;
 }
 
@@ -6177,6 +6523,52 @@ s32 portBondControlsLive(void)
     return portMouseLookPermitted();
 }
 
+/* CUTSCENE ACTIONS ([input] cutscene_actions, General Control Options): 1 while
+ * a cinema camera is up and the option is on - the intro shots (INTRO), the
+ * fade and the swirl into play (FADESWIRL, SWIRL) and the level script's
+ * cinemas, mid-level and at the end (POSEND; Murk 2026-11-01: it worked on
+ * some cinemas, not others). Shoot, use and swap then reach
+ * bondviewProcessInput (bondviewFrozenMoveBond) and the Port use / weapon
+ * binds are let through (joy_port.c). The 2.x control styles always did this
+ * from their second pad, which no skip reads. Never in demos, with the
+ * console open, dead or in the watch. */
+/* CUTSCENE ACTIONS, doors (propobj.c): while live on a cinema camera, a use
+ * press weighs doors from the camera - its position and where it looks - with
+ * no distance limit, so the door in the middle of the shot opens. Not
+ * vanilla: by the original rules Bond himself must stand at the door, facing
+ * it (Murk 2026-11-01 chose the camera). */
+s32 portCutsceneDoorFromCamera(void)
+{
+    return portCutsceneActionsLive() && g_CurrentPlayer->cameramode == 1;
+}
+
+/* GE_CUTSCENEFIRE=1 (dev harness): the option forced on and shoot held
+ * through every frozen camera; gunfire.c logs the gun's state (GE_CUTSCENEFIRE) */
+s32 portCutsceneFireHarness(void)
+{   /* 1 = hold shoot, 2 = tap use (the door test, propobj.c) */
+    static s32 on = -1;
+
+    if (on < 0)
+    {
+        const char *e = getenv("GE_CUTSCENEFIRE");
+
+        on = (e != NULL && (e[0] == '1' || e[0] == '2')) ? e[0] - '0' : 0;
+    }
+    return on;
+}
+
+s32 portCutsceneActionsLive(void)
+{
+    return (portJoyPortCutsceneActions() || portCutsceneFireHarness())
+        && g_portBondFrozenTick != 0
+        && (g_CameraMode == CAMERAMODE_INTRO || g_CameraMode == CAMERAMODE_FADESWIRL
+            || g_CameraMode == CAMERAMODE_SWIRL || g_CameraMode == CAMERAMODE_POSEND)
+        && get_is_ramrom_flag() == 0
+        && portConIsOpen() == 0
+        && g_CurrentPlayer->bonddead == FALSE
+        && g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0;
+}
+
 /* The same question asked about PLAYER 1, for callers outside a player's tick
  * (the input poll): keyboard and mouse always belong to player 1, whereas
  * g_CurrentPlayer is whoever ticked last, which made KBM look stutter while
@@ -6184,9 +6576,35 @@ s32 portBondControlsLive(void)
  * can yield. */
 s32 portP1ControlsLive(void)
 {
-    extern s32 portPlayerControlsLive(s32 p);
-
     return portPlayerControlsLive(0);
+}
+
+/** Player p's health, 0 (dead) to 1, or -1 when there is no such player
+ * (input_pc.c: the controller light's Health mode). */
+f32 portPlayerHealthFrac(s32 p)
+{
+    f32 h;
+
+    if (p < 0 || p >= MAX_PLAYER_COUNT || p >= getPlayerCount() || g_playerPointers[p] == NULL)
+    {
+        return -1.0f;
+    }
+    h = g_playerPointers[p]->bondhealth;
+    return (h < 0.0f) ? 0.0f : (h > 1.0f) ? 1.0f : h;
+}
+
+/** Player p's body armour, 0 (none) to 1, or -1 when there is no such player
+ * (input_padfx.c: the Health light shows armour while any is left). */
+f32 portPlayerArmourFrac(s32 p)
+{
+    f32 a;
+
+    if (p < 0 || p >= MAX_PLAYER_COUNT || p >= getPlayerCount() || g_playerPointers[p] == NULL)
+    {
+        return -1.0f;
+    }
+    a = g_playerPointers[p]->bondarmour;
+    return (a < 0.0f) ? 0.0f : (a > 1.0f) ? 1.0f : a;
 }
 
 /** The same for any player (input_pc.c: a port-mode pad's N64-only rows are
@@ -6198,12 +6616,71 @@ s32 portPlayerControlsLive(s32 p)
     s32 savedNum = player_num;
     s32 r;
 
-    if (p < 0 || p >= 4 || p >= getPlayerCount() || g_playerPointers[p] == NULL)
+    if (p < 0 || p >= MAX_PLAYER_COUNT || p >= getPlayerCount() || g_playerPointers[p] == NULL)
     {
         return 0;
     }
     set_cur_player(p);
     r = portMouseLookPermitted();
+    portTankSeatSwap(p, savedNum);   /* the tank globals follow player_num */
+    g_CurrentPlayer = savedPlayer;
+    g_playerPerm = savedPerm;
+    player_num = savedNum;
+    return r;
+}
+
+/** PAD EXTRAS (input_pc.c, DualSense adaptive triggers): how player p's
+ * right-hand gun feels on the trigger (gunfire.c portWeaponFeel), 0 while
+ * that player is not in live play or no stage runs. Swapped and restored. */
+s32 portPlayerWeaponFeel(s32 p)
+{
+    struct player *savedPlayer = g_CurrentPlayer;
+    struct player_data *savedPerm = g_playerPerm;
+    s32 savedNum = player_num;
+    s32 r = 0;
+
+    if (!portStageRunning() || p < 0 || p >= MAX_PLAYER_COUNT || p >= getPlayerCount() || g_playerPointers[p] == NULL)
+    {
+        return 0;
+    }
+    set_cur_player(p);
+    if (portMouseLookPermitted())
+    {
+        r = portWeaponFeel(getCurrentPlayerWeaponId(GUNRIGHT));
+    }
+    portTankSeatSwap(p, savedNum);   /* the tank globals follow player_num */
+    g_CurrentPlayer = savedPlayer;
+    g_playerPerm = savedPerm;
+    player_num = savedNum;
+    return r;
+}
+
+/** SMART MOUSE LOCK through a death (Murk 2026-12-09: "when a player dies it
+ * unlocks the mouse and goes into Press Start. Can we leave the mouse locked"):
+ * 1 while this machine's player is dead or on the death camera and nothing else
+ * has taken the screen - no pause, no MP menu, no watch, no console, match not
+ * over, not a demo. The view still does not move (portMouseLookPermitted is
+ * untouched); only the pointer stays captured until the respawn. */
+static s32 portP1DeadHoldsPointer(void)
+{
+    struct player *savedPlayer = g_CurrentPlayer;
+    struct player_data *savedPerm = g_playerPerm;
+    s32 savedNum = player_num;
+    s32 p = 0;
+    s32 r;
+
+    if (p < 0 || p >= MAX_PLAYER_COUNT || p >= getPlayerCount() || g_playerPointers[p] == NULL)
+    {
+        return 0;
+    }
+    set_cur_player(p);
+    r = (g_CurrentPlayer->bonddead != FALSE || g_CurrentPlayer->cameramode == CAMERAMODE_DEATH_CAM_SP
+         || g_CurrentPlayer->cameramode == CAMERAMODE_DEATH_CAM_MP)
+        && get_is_ramrom_flag() == 0 && portConIsOpen() == 0 && checkGamePaused() == 0
+        && g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
+        && disablePlayerActionsWhenPausedOrInMpMenu()
+        && (portSoloRegime() || (g_stopPlayFlag == 0 && g_gameOverFlag == 0));
+    portTankSeatSwap(p, savedNum);   /* the tank globals follow player_num */
     g_CurrentPlayer = savedPlayer;
     g_playerPerm = savedPerm;
     player_num = savedNum;
@@ -6230,7 +6707,6 @@ s32 portGameplayHasPointer(void)
 
 
 /* joy_port.c twin stick (2.x second pad from the pad's own right stick) */
-extern s32 portJoyTwinStickCapable(s32 pad);
 /* this tick: the twin-stick hook fed the second pad AND that pad is the
  * MOVE stick (2.2 / 2.4, N64 mode only - lookOnPad1) - the aim-mode
  * crouch / lean override below */
@@ -6240,7 +6716,7 @@ static s32 sPortTwinFed; /* this tick: the twin-stick hook fed the second pad at
  * The digital-move block switches canLookAhead off, and Look Ahead's arm keys
  * off that same flag - so it arms on this as it does on a full stick push. */
 static s32 sPortDigitalWalk;
-static f32 sPortLookAheadHold[4]; /* per player: 60 Hz fields walked with no pitch input (Look Ahead's one-second wait) */
+static f32 sPortLookAheadHold[MAX_PLAYER_COUNT]; /* per player: 60 Hz fields walked with no pitch input (Look Ahead's one-second wait) */
 /* crosshair travel per degree of mouse movement in aim mode - see the
  * accumulation site for the derivation from the injector's own rate */
 #define AIM_CROSSHAIR_PER_DEG 0.0173f
@@ -6314,7 +6790,6 @@ static f32 portAimIsoY(void)
 
     if (on < 0)
     {
-        extern char *getenv(const char *);
         const char *e = getenv("GE_AIMISO");
         on = (e == NULL || e[0] != '0') ? 1 : 0;
     }
@@ -6345,14 +6820,13 @@ f32 portAimReachX(void)
     }
     return 1.0f;
 }
-#endif
 
 /* AIM edge-turn: the combined crosshair swivel position (stick + mouse,
  * clamped, stored by the KISSY block each aim tick), fed next tick through the
  * stick's own edge curve so a crosshair held at the box edge spins the camera
  * like a held stick. */
-static f32 g_bondviewAimSwivelPosX;
-static f32 g_bondviewAimSwivelPosY;
+static f32 g_bondviewAimSwivelPosX[BV_SWIVEL_PLAYERS];   /* per player, like the swivel */
+static f32 g_bondviewAimSwivelPosY[BV_SWIVEL_PLAYERS];
 
 /* MOUSE gun-sway low-pass (player 1): a one-pole filter on the clamped
  * hip-fire swivel feed, because tick-to-tick mouse jitter around the clamp made
@@ -6363,7 +6837,973 @@ static f32 g_bondviewGunSwayLpY;
 /* Per-60Hz-tick filter gain; tau ~= 1/gain ticks (0.3 -> ~55ms).
  * Raise toward 1 for snappier sway, lower for floatier. */
 #define GUN_SWAY_LP_GAIN 0.3f
+
+/**
+ * The seat that owns this machine's mouse and diagnostic overlays: player 1,
+ * or in a netgame the LOCAL seat (Port-Netplay: a client sits at seat 1-3
+ * while its physical pad + mouse are still the machine's only ones). Every
+ * "player 1 only" mouse gate below goes through this so a client's mouse
+ * drives ITS pawn, not its local replica of the host's.
+ */
+#define portMouseTickAllowed() 1
+
+static s32 portLocalSeat(void)
+{
+    return 0;
+}
+
+/* The input slot (input_pc.c's per-player devices: mouse, keyboard, gyro) that
+ * drives player `pn`: the player's own offline; online, this machine's devices
+ * are slot 0's and drive only its own seat - a remote seat has none (its
+ * look comes from its owner's cmd, net.c). -1 = no devices. */
+static s32 portInputSlotOfPlayer(s32 pn)
+{
+    return pn;
+}
+
+/* The Move keys / D-pad as Rare's steps for seat `pn` (devices in `slot`):
+ * online the seat's cmd decides - a remote replica moves on its owner's
+ * keys, never this machine's, and the local seat's re-prediction replays
+ * the keys it had then (net.c netDigitalMoveOverride) */
+static s32 portSeatDigitalMove(s32 pn, s32 slot, s32 *dx, s32 *dy)
+{
+    extern s32 portInputDigitalMove(s32 slot, s32 *dx, s32 *dy);
+    return portInputDigitalMove(slot, dx, dy);
+}
+
+/* The pad class (N64-class: the vanilla stick path) of seat `pn`, whose
+ * devices are in `slot`: online the seat's cmd decides - a remote replica has
+ * no device, and its owner's pad class is in the cmd (net.c
+ * netSeatPadN64Override, proto 45) */
+static s32 portSeatPadIsN64(s32 pn, s32 slot)
+{
+    extern s32 portInputPadIsN64(s32 slot);
+    return portInputPadIsN64(slot);
+}
+
+/* G081 (the keyboard's Move keys beside an N64-class pad in player 1's slot,
+ * a raphnet) for seat `pn`, devices in `slot`: offline player 1; online the
+ * local seat (slot 0) or a seat ticked on a cmd whose owner's pad is N64-class.
+ * It was `pl == 0 && portInputPadIsN64(0)` with THIS machine's keys: online
+ * that is seat 0, not the local seat - a dedicated host (no N64 pad) never
+ * walked the owner's keys, while the owner in seat 0 predicted the walk, so
+ * every snapshot pulled it back (raphnet -> keyboard: jitter in place) */
+static s32 portSeatKbdBesideN64(s32 pn, s32 slot)
+{
+    extern s32 portInputPadIsN64(s32 slot);
+    return slot == 0 && portInputPadIsN64(0);
+}
+
+/* ...and those Move keys: the seat's cmd (its digmove, net.c
+ * netCaptureLocalCmd) when its tick runs one, else slot 0's keyboard */
+static void portSeatKbdMoveBesideN64(s32 pn, s32 slot, s32 *dx, s32 *dy)
+{
+    extern void portVideoKbdDigitalMove(s32 *dx, s32 *dy);
+    *dx = 0;
+    *dy = 0;
+    if (slot == 0)
+    {
+        portVideoKbdDigitalMove(dx, dy);
+    }
+}
+
+/** bondviewProcessInput: the Port watch_objectives bind and Escape / pause
+ *  (its comments say what each press does and when it is refused). */
+static void portInputPauseToObjectives(void)
+{
+    { /* PAUSE TO OBJECTIVES: the Port watch_objectives bind is a START press
+       * that lands on the Mission Status page, only from a closed watch in play
+       * (the latch is consumed either way so it never fires later). */
+        /* frozen camera (intro / cutscene / end-level): leave the press for
+         * bondviewFrozenCameraTick's cutscene skip, which runs after us; on
+         * unskippable cameras portJoyPortTake's staleness timeout drops it */
+        s32 objpressed = (g_portBondFrozenTick == 0)
+            ? portJoyPortWatchObjectivesPressed(get_cur_playernum()) : 0;
+
+        if (objpressed && get_is_ramrom_flag() != 0)
+        {   /* demo playback: a latch arriving after the ramrom replay sweep
+             * must still skip the demo, never open the watch over it (same gate
+             * as Escape below) */
+            portRamromEscapeExit("real input press (watch_objectives bind)");
+            objpressed = 0;
+        }
+        if (objpressed && portMultiRegime())
+        { /* MP has no solo watch, so give this bind (Xbox layout: Back) the
+           * nearest MP meaning: toggle this player's pause menu, as START does. */
+            portJoyInjectPressed((s8) get_cur_playernum(), START_BUTTON);
+        }
+        if (objpressed && portSoloRegime())
+        {
+            if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
+                && g_CurrentPlayer->bonddead == FALSE
+                && g_bondviewForceDisarm <= 0
+                && lvlGetControlsLockedFlag() == 0)
+            {
+                /* the objectives live on the Briefing page (Mission Status is
+                 * the page the watch opens on anyway) */
+                portWatchRequestPage(WATCH_INDEX_MISSION_BRIEFING);
+                trigger_solo_watch_menu(0);
+            }
+            else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5)
+            {
+                /* pressed again with the watch up: close it, like START does */
+                if (!portWatchModalBack())
+                {   /* a drop-down or an armed key capture eats the back press
+                     * first, so it shuts the box rather than the whole watch */
+                    set_open_close_solo_watch_menu_to1();
+                }
+            }
+            else if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0
+                     && g_CurrentPlayer->bonddead == FALSE
+                     && g_bondviewForceDisarm <= 0)
+            {   /* MID-ANIMATION: a second press cancels the pause, as START
+                 * does on the N64 (the vanilla START test below fires for every
+                 * state but 5) */
+                trigger_solo_watch_menu(0);
+            }
+        }
+    }
+
+    { /* Escape opens and closes the watch. The keyboard is pad 0, so only
+       * player 0 may consume the latch; keep the short-circuit order, or in
+       * split screen whichever player runs first would eat it. A player 2-4
+       * keyboard of its own (input_pc.c MULTIPLE KEYBOARDS) has its own
+       * latch: its Escape is that player's START / B, never player 1's. */
+        /* the `pause` Port bind is this player's Escape (GitHub #108: bind
+         * Return there and it pauses, while start=Return stays confirm) */
+        /* online this machine's keyboard and binds belong to its own seat
+         * whatever its number (options.c portPlayerSettingsSlot: 0 = this
+         * machine's player 1, -1 = a remote seat, which has none here - its
+         * pass must not take this machine's Escape) */
+        const s32 kslot = portPlayerSettingsSlot(get_cur_playernum());
+        const s32 pausebind = (kslot >= 0) ? portJoyPortPauseTake(kslot) : 0;   /* this machine's latch slot, not the seat's */
+
+        if (kslot < 0)
+        {
+        }
+        else if (kslot > 0 && portMultiRegime()
+            && (pausebind || portEscPressedSlot(get_cur_playernum())))
+        {
+            portJoyInjectPressed((s8) get_cur_playernum(),
+                (g_CurrentPlayer->mpmenuon && !g_gameOverFlag) ? B_BUTTON : START_BUTTON);
+        }
+        else if (kslot == 0 && (pausebind || portEscPressed()))
+        {
+            if (get_is_ramrom_flag() != 0)
+            {   /* demo playback: Escape is a PC key the replay's "any real
+                 * press" exit can't see, and the watch must never open over a
+                 * recording, so Escape skips the demo like any other key. */
+                portRamromEscapeExit("real input press (Escape key)");
+            }
+            else if (portMultiRegime())
+            {   /* With the MP menu up, send B to close it, because START there
+                 * confirms and could end the match for everyone. Game over
+                 * keeps START so player 1 can still end the match. */
+                portJoyInjectPressed((s8) get_cur_playernum(),
+                    (g_CurrentPlayer->mpmenuon && !g_gameOverFlag) ? B_BUTTON : START_BUTTON);
+            }
+            else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
+                     && g_CurrentPlayer->bonddead == FALSE
+                     && g_bondviewForceDisarm <= 0
+                     && lvlGetControlsLockedFlag() == 0
+                     && g_portBondFrozenTick == 0) /* live play only: never from the intro /
+                                                    * cutscene / end-level cameras, where vanilla
+                                                    * zeroes START (bondviewFrozenMoveBond) */
+            {
+                trigger_solo_watch_menu(0);
+            }
+            else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5)
+            {
+                if (!portWatchModalBack())
+                {   /* a drop-down or an armed key capture eats the back press
+                     * first, so it shuts the box rather than the whole watch */
+                    set_open_close_solo_watch_menu_to1();
+                }
+            }
+            else if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0
+                     && g_CurrentPlayer->bonddead == FALSE
+                     && g_bondviewForceDisarm <= 0)
+            {   /* MID-ANIMATION: Escape again cancels the pause, as START does
+                 * on the N64 (see the watch_objectives branch above) */
+                trigger_solo_watch_menu(0);
+            }
+        }
+
+        { /* CLASSIC MODE KEY ([controls] classic_toggle, default Tab - video.c):
+           * flip it in play, as the watch's Classic Mode row does. The keyboard
+           * is player 1, so only player 0 consumes; never over a recording. */
+            /* the keyboard's edge (player 1's), or this player's own pad bind */
+            const s32 kb = get_cur_playernum() == 0 && portVideoClassicTogglePressed();
+            const s32 pad = portJoyPortClassicTogglePressed(get_cur_playernum());
+
+            /* not with the watch up - the press is still taken above, so it
+             * cannot fire as the watch closes */
+            if ((kb || pad) && get_is_ramrom_flag() == 0
+                && g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0)
+            {
+                portClassicToggle();
+            }
+        }
+    }
+}
+
+/** bondviewProcessInput: clear the per-call twin-stick flags and sample this
+ *  tick's mouse and gyro look (permission and UPRIGHT flip
+ *  applied), or zero them on a tick with no mouse of its own. */
+static void portInputSampleLook(struct MoveData *md)
+{
+    /* The twin-stick flags are file statics only the 2.x branch sets, but the
+     * aim-lock block after the style dispatch reads them for every style and
+     * player, so clear them per call or a 1.x tick inherits stale flags. */
+    sPortTwinFed = 0;
+    sPortTwinMoveSecond = 0;
+    sPortDigitalWalk = 0;
+    /* MOUSE LOOK: sample the captured mouse's scaled delta once per tick, on
+     * the tick of the player whose slot has a mouse: player 1 always (the
+     * merged mouse), players 2-4 with a mouse of their own (input_pc.c
+     * MULTIPLE KEYBOARDS AND MICE); it feeds the analog look terms and, in
+     * aim mode, the crosshair. */
+    md->freeLookDx = 0.0f;
+    md->freeLookDy = 0.0f;
+#ifdef GE_VIDEO
+    if (portMouseTickAllowed())
+    {
+        const s32 mslot = portInputSlotOfPlayer(get_cur_playernum());   /* online: the local seat reads slot 0 */
+
+    if (mslot >= 0 && portInputSlotHasMouse(mslot))
+    {
+        portInputMouseLookDelta(mslot, &md->freeLookDx, &md->freeLookDy);
+        g_portMouseDirect = portInputMouseDirectMode();
+        g_portMouseYawDeg = 0.0f;
+        g_portMousePitchDeg = 0.0f;
+        if (g_portMouseDirect)
+        {
+            portInputMouseLookDeltaDeg(mslot, &g_portMouseYawDeg, &g_portMousePitchDeg);
+        }
+        portGyroAddDeg();   /* this player's pad gyro, on top of the mouse */
+        if (mslot == 0)
+        { /* GE_INPUTREC / GE_INPUTPLAY (port/src/inputrec.c): this tick's sample, player 1 only */
+            portInputRecMouse(&md->freeLookDx, &md->freeLookDy, &g_portMouseDirect,
+                              &g_portMouseYawDeg, &g_portMousePitchDeg);
+            if (g_CurrentPlayer->prop != NULL)
+            {
+                portInputRecCheck(g_CurrentPlayer->vv_theta, g_CurrentPlayer->prop->pos.x,
+                                  g_CurrentPlayer->prop->pos.y, g_CurrentPlayer->prop->pos.z);
+            }
+        }
+        /* Drain the mouse accumulator every tick but discard the result while
+         * controls are locked (e.g. cutscenes), so look deltas neither leak in
+         * nor bank up and snap the camera when control returns. */
+        /* GE_CUTDBG=1 debug: print what state the cutscene mouse gate
+         * actually sees. */
+        {
+            static int cutdbg = -1;
+            portEnvSet("GE_CUTDBG", &cutdbg);
+            if (cutdbg && (md->freeLookDx != 0.0f || md->freeLookDy != 0.0f)) {
+                printf("ge: cutdbg cammode=%d gcam=%d lock=%d paused=%d frozen=%d watch=%d ok=%d dead=%d inv=%d aim=%d dy=%.2f dx=%.2f sverta=%.3f verta=%.3f theta=%.3f\n",
+                       (int) g_CurrentPlayer->cameramode, (int) g_CameraMode, (int) lvlGetControlsLockedFlag(),
+                       (int) checkGamePaused(), (int) g_portBondFrozenTick,
+                       (int) g_CurrentPlayer->watch_animation_state, (int) portMouseLookPermitted(),
+                       (int) g_CurrentPlayer->bonddead, (int) md->invertPitch, (int) g_CurrentPlayer->insightaimmode,
+                       md->freeLookDy, md->freeLookDx, g_CurrentPlayer->speedverta,
+                       g_CurrentPlayer->vv_verta, g_CurrentPlayer->vv_theta);
+            }
+        }
+        /* Permission (see portMouseLookPermitted): drain the delta every tick
+         * but discard it unless the stick could move Bond, so motion never
+         * banks up; this single predicate replaces per-consumer checks that
+         * kept missing cases. */
+        if (!portMouseLookPermitted())
+        {
+            /* Controls-lock alone misses cutscene cameras that run unlocked:
+             * normal first-person play is cameramode == 0 (the intro swirl is
+             * 1), so mouse look is legal only in mode 0 with controls unlocked. */
+            md->freeLookDx = 0.0f;
+            md->freeLookDy = 0.0f;
+            g_portMouseYawDeg = 0.0f;
+            g_portMousePitchDeg = 0.0f;
+            g_portGyroYawDeg = 0.0f;
+            g_portGyroPitchDeg = 0.0f;
+        }
+        /* PORT: the mouse-pitch sign downstream was tuned for the default
+         * REVERSE setting, so negate on UPRIGHT (mouse forward looks up,
+         * standard FPS) rather than on REVERSE; the stick path is untouched. */
+        if (!md->invertPitch)
+        {
+            md->freeLookDy = -md->freeLookDy;
+            g_portMousePitchDeg = -g_portMousePitchDeg;
+            g_portGyroPitchDeg = -g_portGyroPitchDeg;
+        }
+    }
+    else
+    {
+        /* MP: the direct-mouse deltas are written on a mouse player's tick but
+         * read by every player's consumers, so zero them on the pad players'
+         * ticks or P1's mouse turns players 2-4. Then this player's own pad
+         * gyro, under the same permission gate and UPRIGHT flip as player 1's.
+         * g_portMouseDirect too: a gyro sets it, so a pad-only player must
+         * not inherit another player's. */
+        g_portMouseYawDeg = 0.0f;
+        g_portMousePitchDeg = 0.0f;
+        g_portMouseDirect = 0;
+        portGyroAddDeg();
+        if (!portMouseLookPermitted())
+        {
+            g_portMouseYawDeg = 0.0f;
+            g_portMousePitchDeg = 0.0f;
+            g_portGyroYawDeg = 0.0f;
+            g_portGyroPitchDeg = 0.0f;
+        }
+        if (!md->invertPitch)
+        {
+            g_portMousePitchDeg = -g_portMousePitchDeg;
+            g_portGyroPitchDeg = -g_portGyroPitchDeg;
+        }
+    }
+    }
 #endif
+}
+
+/** bondviewProcessInput, after the control style has run: for non-N64 devices
+ *  the port drives movement and look itself (move stick, look stick in degrees,
+ *  tank and on-foot). */
+static void portInputDriveMoveLook(struct MoveData *md)
+{
+    /* For non-N64 devices the port drives movement and look itself: the move
+     * stick walks and strafes, the look stick adds turn and pitch in degrees,
+     * and the control style's own turn and step output is zeroed so nothing
+     * counts twice. The mouse keeps its own path and is never touched here. */
+    {
+        const s32 pl = get_cur_playernum();
+        /* the devices (pad type, keyboard look / move keys) of this seat:
+         * offline its own slot; online the local seat's are slot 0's and a
+         * remote replica has none - its owner's arrive in the cmd. pl stays
+         * the seat for the pads (netplay fills pad N for seat N) */
+        const s32 islot = portInputSlotOfPlayer(pl);
+
+        g_portPadLookYawDeg = 0.0f;
+        g_portPadLookPitchDeg = 0.0f;
+        g_portPadTankSteer = 0.0f;
+        port_aim_look_on = FALSE;
+        if (!portSeatPadIsN64(pl, islot) && portBondControlsLive() && g_PlayerIsInTank == 1)
+        {   /* Tank: the move stick steers and drives the hull, the look stick
+             * or mouse turns the turret and pitches the gun. Steer through the
+             * tank filter's own input, never canNaturalTurn, because its
+             * speedtheta drives the hull and the mouse would then steer it. */
+            s8 lx = 0;
+            s8 ly = 0;
+            f32 t = (f32) md->controlStickXSafe / 70.0f;
+            s32 kx = 0;
+            s32 ky = 0;
+
+            {   /* READ THE LOOK FIRST: both branches below want it, and in aim
+                 * mode it is what the crosshair follows instead of the Move
+                 * input. Keyboard Look keys stand in for a right stick. */
+
+                if (portVideoLookDigitalFor(islot, &kx, &ky)) /* player 1's keyboard, or this player's own */
+                {
+                    lx = (s8) kx;
+                    ly = (s8) ky;
+                }
+                else
+                {
+                    (void) portJoyTwinStickRead(pl, &lx, &ly, 1, 0);
+                }
+            }
+
+            if (t > 1.0f) { t = 1.0f; }
+            if (t < -1.0f) { t = -1.0f; }
+            /* signed square and the fov ratio: the SAME shape the on-foot
+             * turn uses, so the hull answers a stick like the body does */
+            t = (t >= 0.0f) ? (t * t) : -(t * t);
+            g_portPadTankSteer = t * (viGetFovY() / GE_DEFAULT_FOV);
+
+            md->analogWalk = md->controlStickYSafe;   /* drive */
+            md->canLookAhead = 1;   /* ...and the gate that lets it drive:
+                                          * 1.2 / 1.4 never set it, so the tank sat
+                                          * still on those styles */
+            md->analogStrafe = 0;   /* NOT the turret, NOT a sidestep */
+            md->analogPitch = 0;    /* NOT the gun's pitch either: 1.2 / 1.4
+                                          * would otherwise pitch the view from this
+                                          * same Y (W drove AND looked up) */
+            /* ...and the hull turns from the MOVE stick only: 2.2 / 2.4 would
+             * write the Look stick's X here and steer the hull with it. Port-
+             * driven players are folded to 1.x so this is a safety net, and for
+             * other styles it changes nothing. */
+            md->analogTurn = md->controlStickXSafe;
+            md->digitalStepLeft = 0;
+            md->digitalStepRight = 0;
+            md->digitalStepForward = 0;
+            md->digitalStepBack = 0;
+            /* THE MOVE INPUT NEVER TURNS THE TURRET, aiming or not: in 1.1 the
+             * Move keys are bound to the C buttons, which set the turret's
+             * tankTurnLeft/RightSpeed, so clear them for both branches. */
+            md->tankTurnLeftSpeed = 0;
+            md->tankTurnRightSpeed = 0;
+            if (g_CurrentPlayer->insightaimmode)
+            {   /* AIMING IN A TANK: the crosshair follows the LOOK input, and
+                 * the Move input's crosshair position and edge-turn values are
+                 * dropped so pressing a direction doesn't snap the aim. With
+                 * the tank weapon in hand there is no crosshair (aiming moves
+                 * the turret), so the aim position stays at zero. */
+                port_aim_look_x = portTankTurretWeaponHeld() ? 0 : lx;
+                port_aim_look_y = portTankTurretWeaponHeld() ? 0 : ly;
+                port_aim_look_on = TRUE;
+                portAimEdgeTurnFromLook(md, (s8) port_aim_look_x, (s8) port_aim_look_y);
+                /* in a tank the edge turn moves the TURRET, as the vanilla
+                 * tank+aim block does (aimTurn* -> tankTurn*), not the hull.
+                 * With the tank weapon the aim position is 0, so both are 0. */
+                md->tankTurnLeftSpeed = md->aimTurnLeftSpeed;
+                md->tankTurnRightSpeed = md->aimTurnRightSpeed;
+                md->aimTurnLeftSpeed = 0;
+                md->aimTurnRightSpeed = 0;
+            }
+            else
+            {   /* Outside aim mode, also clear the C-button pitch (speedVerta*)
+                 * and turret turn, which the Move keys still drive in 1.1, so
+                 * the Move input only steers and drives the hull; the turret
+                 * and gun pitch belong to the Look input. */
+                md->speedVertaUp = 0;
+                md->speedVertaDown = 0;
+            }
+
+            /* The Look stick turns the turret and pitches the gun under the
+             * same rule as the mouse: with the tank weapon aiming still moves
+             * the turret; with any other gun aim mode belongs to the crosshair. */
+            if ((!g_CurrentPlayer->insightaimmode || portTankTurretWeaponHeld())
+                && (lx != 0 || ly != 0))
+            {
+                const f32 dead = 8.0f;
+                f32 fx = (f32) lx;
+                f32 fy = (f32) ly;
+
+                fx = (fx > dead) ? (fx - dead) : ((fx < -dead) ? (fx + dead) : 0.0f);
+                fy = (fy > dead) ? (fy - dead) : ((fy < -dead) ? (fy + dead) : 0.0f);
+                fx = (fx * ((fx < 0.0f) ? -fx : fx)) / ((85.0f - dead) * (85.0f - dead));
+                fy = (fy * ((fy < 0.0f) ? -fy : fy)) / ((85.0f - dead) * (85.0f - dead));
+                g_portPadLookYawDeg = fx * PORT_PADLOOK_YAW_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
+                g_portPadLookPitchDeg = fy * PORT_PADLOOK_PITCH_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
+                /* PITCH SIGN: vv_verta counts downward, and the Look stick
+                 * reports the opposite sign to the mouse, so it negates exactly
+                 * where the mouse doesn't. Beware: invertPitch == 1 means the
+                 * setting is UPRIGHT (it is `..._inverted() == 0`). */
+                if (md->invertPitch)
+                {
+                    g_portPadLookPitchDeg = -g_portPadLookPitchDeg;
+                }
+            }
+        }
+        else if (!portSeatPadIsN64(pl, islot) && portBondControlsLive()
+            && g_CurrentPlayer->insightaimmode)
+        {   /* AIM MODE keeps its own handling (crosshair, edge-turn, duck), and
+             * the MOVE input leans while aiming, as C-left/C-right do on a
+             * console, so no separate lean bind is needed and pads without C
+             * buttons can lean. Uses the twin-stick +-30 of 85 threshold and
+             * ORs in, so the vanilla C-button lean still works. */
+
+            if (md->controlStickXSafe < -30)
+            {
+                md->rLeanLeft = 1;
+            }
+            else if (md->controlStickXSafe > 30)
+            {
+                md->rLeanRight = 1;
+            }
+            /* ...and pulling it BACK crouches, as the 2.x Move stick does on a
+             * console, for pads and keyboards alike. ORs in with the C-down
+             * line, with the same -30 threshold and DISABLE_CROUCH gate as the
+             * vanilla 2.x line. */
+            if (md->controlStickYSafe < -30
+                && bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_DISABLE_CROUCH) == 0)
+            {
+                md->crouchDown = 1;
+            }
+
+            /* THE MOVE INPUT MUST NOT AIM: in aim mode the crosshair sits at the
+             * stick's position, so a full-deflection movement key threw it to
+             * the screen edge. For port-driven devices the Move input only
+             * leans and crouches, the LOOK input places the crosshair, and the
+             * edge-turn values are re-derived later from where it actually is. */
+            {
+                s8 ax = 0;
+                s8 ay = 0;
+                s32 kx = 0;
+                s32 ky = 0;
+
+                if (portVideoLookDigitalFor(islot, &kx, &ky)) /* player 1's keyboard, or this player's own */
+                {
+                    ax = (s8) kx;
+                    ay = (s8) ky;
+                }
+                else
+                {
+                    (void) portJoyTwinStickRead(pl, &ax, &ay, 1, 0);
+                }
+                /* RECORDED, not applied here: the invert-pitch step further down
+                 * re-derives controlStickYRaw from the raw pad stick and would
+                 * overwrite it, so it is applied after that swap instead. */
+                port_aim_look_x = ax;
+                port_aim_look_y = ay;
+                port_aim_look_on = TRUE;
+                if (portAimLockActive())
+                {   /* AIM LOCK turns the view through the natural-look terms,
+                     * which still held the Move stick, so feed them the Look
+                     * input instead (same gate and dead band as on-foot look);
+                     * the Move input keeps only its lean, and there is no edge
+                     * band because the crosshair doesn't move under the lock. */
+                    s32 gx = ax;
+                    s32 gy = ay;
+                    s32 mx;
+                    s32 my;
+
+                    if (gx > 85) gx = 85; else if (gx < -85) gx = -85;
+                    if (gy > 85) gy = 85; else if (gy < -85) gy = -85;
+                    mx = (gx < 0) ? -gx : gx;
+                    my = (gy < 0) ? -gy : gy;
+                    if (mx + my > 130)
+                    {
+                        gx = gx * 130 / (mx + my);
+                        gy = gy * 130 / (mx + my);
+                    }
+                    md->analogTurn = (gx < -5) ? gx + 5 : ((gx > 5) ? gx - 5 : 0);
+                    md->analogPitch = (gy < -5) ? gy + 5 : ((gy > 5) ? gy - 5 : 0);
+                    portAimEdgeTurnFromLook(md, 0, 0);
+                }
+                else
+                {
+                    portAimEdgeTurnFromLook(md, ax, ay);
+                }
+            }
+        }
+        else if (!portSeatPadIsN64(pl, islot) && portBondControlsLive() && g_PlayerIsInTank != 1)
+        {
+            s8 lx = 0;
+            s8 ly = 0;
+
+            /* MOVE: the pad-1 stick is already the Move stick (a pad's
+             * move_* rows and the keyboard's analog_* binds both land in it),
+             * so this only has to stop the style reading it as TURN. */
+            md->analogStrafe = md->controlStickXSafe;
+            md->analogWalk = md->controlStickYSafe;
+            {   /* ANALOG STRAFE-RUN (Tweak, [display] analog_strafe_run): a
+                 * stick's round range stops a diagonal at ~0.86 of full on
+                 * both axes, while the D-pad / keys give full forward AND full
+                 * sideways. Stretch the round range onto a square: a diagonal
+                 * is scaled until its larger axis reaches the rim's, so the
+                 * strafe-run speed is reachable; a straight push is unchanged. */
+                const s32 sx = md->analogStrafe;
+                const s32 sy = md->analogWalk;
+                const s32 ax = (sx < 0) ? -sx : sx;
+                const s32 ay = (sy < 0) ? -sy : sy;
+                const s32 m = (ax > ay) ? ax : ay;
+
+                if (portAnalogStrafeRun() && ax != 0 && ay != 0 && m > 0)
+                {
+                    const f32 k = sqrtf((f32) (sx * sx + sy * sy)) / (f32) m;
+                    f32 nx = (f32) sx * k;
+                    f32 ny = (f32) sy * k;
+
+                    if (nx > 80.0f) nx = 80.0f;
+                    if (nx < -80.0f) nx = -80.0f;
+                    if (ny > 80.0f) ny = 80.0f;
+                    if (ny < -80.0f) ny = -80.0f;
+                    md->analogStrafe = (s32) nx;
+                    md->analogWalk = (s32) ny;
+                }
+            }
+            md->analogTurn = 0;
+            md->analogPitch = 0;
+            /* TURN ANALOG STRAFING ON: despite its name, canTurnTank gates
+             * `speedsideways = analogStrafe / 70` on foot, and the 1.x styles
+             * leave it clear, so without this a port-driven player could not
+             * strafe. Setting it is the vanilla 2.x mechanism; on foot it has
+             * no other effect. */
+            md->canTurnTank = 1;
+            /* ...AND FORWARD: `speedforwards = analogWalk / 70` is gated on
+             * canLookAhead, which 1.2 / 1.4 leave clear, so set it here too or
+             * those saves can't walk with the left stick. Look Ahead also keys
+             * off this flag. */
+            md->canLookAhead = 1;
+            /* the C buttons keep their aim-mode jobs (lean, zoom, duck); what
+             * they lose is MOVING you, which is now the Move stick's */
+            md->digitalStepLeft = 0;
+            md->digitalStepRight = 0;
+            md->digitalStepForward = 0;
+            md->digitalStepBack = 0;
+            /* ...and the 1.1 / 1.3 pitch on C-up / C-down, which made W and S
+             * tilt the camera instead of walking. In aim mode those buttons
+             * zoom and duck, which is why this is the NOT-aiming branch. */
+            md->speedVertaUp = 0;
+            md->speedVertaDown = 0;
+
+            /* DIGITAL MOVE uses the C buttons' own steps: a D-pad or Move key
+             * sets the vanilla digitalStep flags (full forward plus full
+             * sideways on diagonals, with the run boost) instead of a stick
+             * value the octagon gate would cut down. The analog override on
+             * that axis is switched off, the other axis stays analog, and a
+             * real stick is untouched. */
+            {
+                s32 ddx = 0;
+                s32 ddy = 0;
+
+                if (portSeatDigitalMove(pl, islot, &ddx, &ddy))
+                {
+                    if (ddy != 0)
+                    {
+                        md->digitalStepForward = (ddy > 0);
+                        md->digitalStepBack = (ddy < 0);
+                        md->canLookAhead = 0;
+                        sPortDigitalWalk = 1; /* Look Ahead still arms */
+                    }
+                    if (ddx != 0)
+                    {
+                        md->digitalStepRight = (ddx > 0);
+                        md->digitalStepLeft = (ddx < 0);
+                        md->canTurnTank = 0;
+                    }
+                }
+            }
+
+            /* LOOK: the Look stick as degrees for this tick, unswapped
+             * (lookOnPad1 = 0) and with muteC so it doesn't also fire C
+             * buttons. A keyboard's Look keys (unbound by default) stand in for
+             * a right stick with the same ramp and rates, ORed in with any pad. */
+            {
+                s32 kx = 0;
+                s32 ky = 0;
+
+                if (portVideoLookDigitalFor(islot, &kx, &ky)) /* player 1's keyboard, or this player's own */
+                {
+                    lx = (s8) kx;
+                    ly = (s8) ky;
+                }
+            }
+            if ((lx != 0 || ly != 0 || portJoyTwinStickRead(pl, &lx, &ly, 1, 0)) && !portPadLookDirect())
+            {   /* Feed the look stick through the N64 stick's dead band and
+                 * natural-look path (squared response, fov scaling, gun sway),
+                 * the feel players preferred. The flags are forced only while
+                 * the stick is deflected and the mouse is untouched. */
+                static u8 sPadLookNatural[MAX_PLAYER_COUNT];
+                s32 gx = lx;
+                s32 gy = ly;
+                s32 ax;
+                s32 ay;
+                s32 live;
+
+                if (gx > 85) gx = 85; else if (gx < -85) gx = -85;
+                if (gy > 85) gy = 85; else if (gy < -85) gy = -85;
+                ax = (gx < 0) ? -gx : gx;
+                ay = (gy < 0) ? -gy : gy;
+                if (ax + ay > 130)
+                {
+                    gx = gx * 130 / (ax + ay);
+                    gy = gy * 130 / (ax + ay);
+                }
+                gx = (gx < -5) ? gx + 5 : ((gx > 5) ? gx - 5 : 0);
+                gy = (gy < -5) ? gy + 5 : ((gy > 5) ? gy - 5 : 0);
+                live = (gx != 0 || gy != 0);
+                if (live || sPadLookNatural[pl & MAX_PLAYER_MASK])
+                {
+                    md->analogTurn = gx;
+                    md->analogPitch = gy;
+                    md->canNaturalTurn = 1;
+                    md->canNaturalPitch = 1;
+                }
+                sPadLookNatural[pl & MAX_PLAYER_MASK] = (u8) live;
+            }
+            else if (lx != 0 || ly != 0)
+            {   /* GE_PADLOOK=direct: the older degrees path, kept for A/B */
+                const f32 dead = 8.0f;   /* of 85 */
+                f32 fx = (f32) lx;
+                f32 fy = (f32) ly;
+
+                fx = (fx > dead) ? (fx - dead) : ((fx < -dead) ? (fx + dead) : 0.0f);
+                fy = (fy > dead) ? (fy - dead) : ((fy < -dead) ? (fy + dead) : 0.0f);
+                /* SQUARED response: a small lean aims, a full push spins.
+                 * Linear felt twitchy at the centre and slow at the rim. */
+                fx = (fx * ((fx < 0.0f) ? -fx : fx)) / ((85.0f - dead) * (85.0f - dead));
+                fy = (fy * ((fy < 0.0f) ? -fy : fy)) / ((85.0f - dead) * (85.0f - dead));
+                g_portPadLookYawDeg = fx * PORT_PADLOOK_YAW_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
+                g_portPadLookPitchDeg = fy * PORT_PADLOOK_PITCH_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
+                /* PITCH SIGN: vv_verta counts downward, and the Look stick
+                 * reports the opposite sign to the mouse, so it negates exactly
+                 * where the mouse doesn't. Beware: invertPitch == 1 means the
+                 * setting is UPRIGHT (it is `..._inverted() == 0`). */
+                if (md->invertPitch)
+                {
+                    g_portPadLookPitchDeg = -g_portPadLookPitchDeg;
+                }
+            }
+        }
+        else if (portSeatKbdBesideN64(pl, islot) && portBondControlsLive() && g_PlayerIsInTank == 1)
+        {   /* G081's tank twin: with an N64-class pad left in player 1's slot
+             * (a raphnet, or a pad kept there after player 1 picked mouse and
+             * keyboard), video.c zeroes the keyboard's stick, so the tank branch
+             * above never runs and the Move keys did nothing in the tank. A / D
+             * steer the hull, W / S drive; the pad's own stick keeps working
+             * when no key is down. */
+            s32 kx = 0;
+            s32 ky = 0;
+
+            portSeatKbdMoveBesideN64(pl, islot, &kx, &ky);
+            if (kx != 0)
+            {
+                g_portPadTankSteer = (f32) kx * (viGetFovY() / GE_DEFAULT_FOV);
+            }
+            if (ky != 0)
+            {
+                md->analogWalk = (ky > 0) ? 70 : -70;
+                md->canLookAhead = 1;   /* the gate that lets the tank drive */
+            }
+        }
+        else if (portSeatKbdBesideN64(pl, islot) && portBondControlsLive() && g_PlayerIsInTank != 1
+            && !g_CurrentPlayer->insightaimmode)
+        {   /* G081: the keyboard shares player 1's slot, and a raphnet there makes
+             * the slot N64, so the branch above never runs for it. The Move keys
+             * (W / A / S / D) walk and strafe through Rare's own C-button steps;
+             * the raphnet's stick and C buttons keep their N64 meaning. */
+            s32 kx = 0;
+            s32 ky = 0;
+
+            portSeatKbdMoveBesideN64(pl, islot, &kx, &ky);
+            if (ky != 0)
+            {
+                md->digitalStepForward = (ky > 0);
+                md->digitalStepBack = (ky < 0);
+                /* the raphnet's stick sets canLookAhead even at rest, and its
+                 * analogWalk (0) then overwrites the step's forward speed */
+                md->canLookAhead = 0;
+            }
+            if (kx != 0)
+            {
+                md->digitalStepRight = (kx > 0);
+                md->digitalStepLeft = (kx < 0);
+            }
+        }
+        else if (portSeatKbdBesideN64(pl, islot) && portBondControlsLive() && g_PlayerIsInTank != 1
+            && g_CurrentPlayer->insightaimmode)
+        {   /* While aiming, the Move keys do the C-button jobs they stand in for on
+             * an N64 slot: A / D lean, S ducks, and W / S zoom a sniper or camera. */
+            const s32 nocrouch = bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_DISABLE_CROUCH) != 0;
+            s32 kx = 0;
+            s32 ky = 0;
+
+            portSeatKbdMoveBesideN64(pl, islot, &kx, &ky);
+            if (kx < 0)
+            {
+                md->rLeanLeft = 1;
+            }
+            else if (kx > 0)
+            {
+                md->rLeanRight = 1;
+            }
+            if (ky < 0)
+            {
+                if (nocrouch)
+                {
+                    md->zoomOutFovPersec = 1.0f;
+                }
+                else
+                {
+                    md->crouchDown = 1;
+                }
+            }
+            else if (ky > 0 && nocrouch)
+            {
+                md->zoomInFovPersec = 1.0f;
+            }
+        }
+        else if (!portSeatPadIsN64(pl, islot) && g_portBondFrozenTick != 0 && g_PlayerIsInTank != 1
+            && g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
+            && g_CurrentPlayer->bonddead == FALSE
+            && (portSoloRegime() || (g_stopPlayFlag == 0 && g_gameOverFlag == 0))
+            && lvlGetControlsLockedFlag() == 0 && disablePlayerActionsWhenPausedOrInMpMenu())
+        {   /* CUTSCENE RUN-UP: on 2.x Rare reads the second pad even while the camera is
+             * frozen, so holding it through an intro builds speed and the run boost.
+             * A port-driven player gets the same from the Move stick or keys. */
+
+            if (get_is_ramrom_flag() == 0)
+            {
+                const s32 mx = joyGetStickX(pl);
+                const s32 my = joyGetStickY(pl);
+
+                /* the same 5-unit dead zone as the 2.x second-pad read */
+                md->analogStrafe = (mx < -5) ? mx + 5 : ((mx > 5) ? mx - 5 : 0);
+                md->analogWalk = (my < -5) ? my + 5 : ((my > 5) ? my - 5 : 0);
+                md->canTurnTank = 1;
+                md->canLookAhead = !g_CurrentPlayer->insightaimmode;
+                {   /* keys and D-pad as Rare's steps, as in live play: a diagonal is full
+                     * forward plus full sideways and builds the run boost */
+                    s32 ddx = 0;
+                    s32 ddy = 0;
+
+                    if (portSeatDigitalMove(pl, islot, &ddx, &ddy))
+                    {
+                        if (ddy != 0)
+                        {
+                            md->digitalStepForward = (ddy > 0);
+                            md->digitalStepBack = (ddy < 0);
+                            md->canLookAhead = 0;
+                        }
+                        if (ddx != 0)
+                        {
+                            md->digitalStepRight = (ddx > 0);
+                            md->digitalStepLeft = (ddx < 0);
+                            md->canTurnTank = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* zoom gets its own binds, since modern pads have no C buttons: read
+         * as a LEVEL, so a stick zooms by how far it is pushed and a key
+         * zooms at the 1.x C-button rate of 1.0. As in vanilla, only the
+         * sniper rifle and camera zoom, and only while aiming. */
+        if (portBondControlsLive() && g_PlayerIsInTank != 1 && g_CurrentPlayer->insightaimmode)
+        {   /* any slot class: the keyboard rides player 1's slot even when it is N64-class,
+             * and the faster of the C buttons and the bind wins */
+            const f32 zi = portJoyPortLevel(portJoyPortActZoomIn());
+            const f32 zo = portJoyPortLevel(portJoyPortActZoomOut());
+
+            if (zi > md->zoomInFovPersec)
+            {
+                md->zoomInFovPersec = zi;
+            }
+            if (zo > md->zoomOutFovPersec)
+            {
+                md->zoomOutFovPersec = zo;
+            }
+        }
+    }
+}
+
+/** bondviewProcessInput: mouse aim's edge-turn (the crosshair held at the edge
+ *  of the aim box rotates the camera). */
+static void portInputAimEdgeTurn(struct MoveData *md)
+{
+    /* AIM edge-turn, mouse only: holding the crosshair at the edge of the aim
+     * box rotates the camera, using last tick's combined swivel converted back
+     * to stick units. Pure-stick aim keeps its native >60 feel; placed after
+     * the invert swap so signs match the speedVerta convention. */
+    if (g_CurrentPlayer->controldef == CONTROLLER_CONFIG_KISSY
+        && md->canManualAim && g_PlayerIsInTank != 1
+        && !portAimLockActive()) /* AIM LOCK: the view turns directly, no edge band */
+    {
+        /* Uses the 1964 injector's band: scrolling starts once the crosshair
+         * passes 0.72 of its reach and ramps linearly to full at the edge. */
+#define AIMSCROLL_ONSET 0.72f
+        f32 equiv;
+        f32 push;
+
+        /* the band belongs to the mouse; a nonzero offset no longer implies
+         * mouse input since it is seeded at every aim entry */
+        if (g_bondviewAimMouseMoved[get_cur_playernum()] && g_bondviewMouseSwivelX[get_cur_playernum()] != 0.0f) /* MP: this player's own mouse / gyro crosshair */
+        {
+            /* swivel -> stick units; the wide-aim reach (portAimReachX)
+             * counts as the full 80 so the band stays the outer 28% */
+            equiv = g_bondviewAimSwivelPosX[get_cur_playernum()] * (80.0f / (0.65f * portAimReachX()));
+            push = (((equiv < 0.0f) ? -equiv : equiv) / 80.0f - AIMSCROLL_ONSET)
+                   / (1.0f - AIMSCROLL_ONSET);
+            if (push > 0.0f)
+            {
+                if (push > 1.0f) push = 1.0f;
+                if (equiv > 0.0f)
+                {
+                    if (push > md->aimTurnRightSpeed) md->aimTurnRightSpeed = push;
+                }
+                else
+                {
+                    if (push > md->aimTurnLeftSpeed) md->aimTurnLeftSpeed = push;
+                }
+            }
+        }
+
+        if (g_bondviewAimMouseMoved[get_cur_playernum()] && g_bondviewMouseSwivelY[get_cur_playernum()] != 0.0f) /* like X */
+        {
+            equiv = g_bondviewAimSwivelPosY[get_cur_playernum()] * (80.0f / 0.65f);
+            push = (((equiv < 0.0f) ? -equiv : equiv) / 80.0f - AIMSCROLL_ONSET)
+                   / (1.0f - AIMSCROLL_ONSET);
+            if (push > 0.0f)
+            {
+                if (push > 1.0f) push = 1.0f;
+                if (equiv > 0.0f)
+                {
+                    if (push > md->speedVertaDown) md->speedVertaDown = push;
+                }
+                else
+                {
+                    if (push > md->speedVertaUp) md->speedVertaUp = push;
+                }
+            }
+        }
+    }
+}
+
+/** bondviewProcessInput, Solitaire / Kissy styles outside aim mode: the gun
+ *  follows the stick plus this player's accumulated mouse offset, same clamp. */
+static void portInputGunSwayKissy(struct MoveData *md)
+{
+    { /* stick position + accumulated mouse offset, same clamp
+       * (MP: each player's own offset; a pad-only player's is 0) */
+        f32 mswx = g_bondviewMouseSwivelX[get_cur_playernum()];
+        f32 mswy = g_bondviewMouseSwivelY[get_cur_playernum()];
+        f32 swx = (((f32) md->controlStickXRaw * 0.65f) / 80.0f) + mswx;
+        f32 swy = (((f32) md->controlStickYRaw * 0.65f) / 80.0f) + mswy;
+        f32 reachx = 0.65f * portAimReachX(); /* wide mouse aim: window-edge reach */
+        if (swx >  reachx) swx =  reachx;
+        if (swx < -reachx) swx = -reachx;
+        if (swy >  0.65f) swy =  0.65f;
+        if (swy < -0.65f) swy = -0.65f;
+        /* GYRO: the nudge around wherever stick + mouse put the sight,
+         * clamped (and written back, so nothing banks) to what is left of
+         * the reach on that side */
+        f32 gyx = g_bondviewGyroSwivelX[get_cur_playernum()];
+        f32 gyy = g_bondviewGyroSwivelY[get_cur_playernum()];
+        if (gyx >  reachx - swx) gyx =  reachx - swx;
+        if (gyx < -reachx - swx) gyx = -reachx - swx;
+        if (gyy >  0.65f - swy) gyy =  0.65f - swy;
+        if (gyy < -0.65f - swy) gyy = -0.65f - swy;
+        g_bondviewGyroSwivelX[get_cur_playernum()] = gyx;
+        g_bondviewGyroSwivelY[get_cur_playernum()] = gyy;
+        /* where the crosshair actually sits - drives the edge-turn
+         * injection early next tick (this player's own) */
+        g_bondviewAimSwivelPosX[get_cur_playernum()] = swx + gyx;
+        g_bondviewAimSwivelPosY[get_cur_playernum()] = swy + gyy;
+        /* DIRECT MOUSE: once the mouse has moved the crosshair this aim
+         * session, write the swivel to the crosshair outright instead of
+         * letting the CrosshairSpeed low-pass glide to it (see gunfire.c
+         * g_portAimCrosshairSnap); pure-stick aim keeps its glide. */
+        {
+            if (portAimLockActive())
+            {
+                /* AIM LOCK: crosshair to the centre (the filter decays
+                 * there in ~140 ms); the stick turned the view above */
+                swx = 0.0f;
+                swy = 0.0f;
+                g_bondviewAimSwivelPosX[get_cur_playernum()] = 0.0f;
+                g_bondviewAimSwivelPosY[get_cur_playernum()] = 0.0f;
+            }
+            /* only the mouse snaps; the entry seed alone (pad aim, or
+             * before the first mouse count) keeps the glide */
+            g_portAimCrosshairSnap = g_portMouseDirect && g_bondviewAimMouseMoved[get_cur_playernum()]
+                && (mswx != 0.0f || mswy != 0.0f);
+            /* the gyro offset rides on top of the filtered stick (aim
+             * lock has already cleared it to 0 at the top of this block).
+             * Only with a gyro feeding (it sets g_portMouseDirect) or an
+             * offset held (padN_gyro=hold, button up): a pad-only player's
+             * aim stays vanilla. */
+            g_portAimGyroOn = g_portMouseDirect || gyx != 0.0f || gyy != 0.0f;
+            g_portAimGyroOffX = gyx;
+            g_portAimGyroOffY = gyy;
+            sub_GAME_7F067FBC(swx, swy);
+            g_portAimGyroOn = 0;
+            g_portAimGyroOffX = 0.0f;
+            g_portAimGyroOffY = 0.0f;
+            g_portAimCrosshairSnap = 0;
+        }
+    }
+}
 
 /**
  * US address 7F081974.
@@ -6477,241 +7917,21 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     moveData.analogStrafe = moveData.controlStickXSafe;
     moveData.analogWalk = moveData.controlStickYSafe;
 
-#ifndef TARGET_N64
-    /* The twin-stick flags are file statics only the 2.x branch sets, but the
-     * aim-lock block after the style dispatch reads them for every style and
-     * player, so clear them per call or a 1.x tick inherits stale flags. */
-    sPortTwinFed = 0;
-    sPortTwinMoveSecond = 0;
-    sPortDigitalWalk = 0;
-    /* MOUSE LOOK: sample the captured mouse's scaled delta once per tick,
-     * player 1 only (split-screen players 2-4 are pad-only); it feeds the
-     * analog look terms and, in aim mode, the crosshair. */
-    moveData.freeLookDx = 0.0f;
-    moveData.freeLookDy = 0.0f;
-#ifdef GE_VIDEO
-    if (get_cur_playernum() == 0)
-    {
-        extern void portInputMouseLookDelta(f32 *dx, f32 *dy);
-        extern void portInputMouseLookDeltaDeg(f32 *dxdeg, f32 *dydeg);
-        extern s32 portInputMouseDirectMode(void);
-        portInputMouseLookDelta(&moveData.freeLookDx, &moveData.freeLookDy);
-        g_portMouseDirect = portInputMouseDirectMode();
-        g_portMouseYawDeg = 0.0f;
-        g_portMousePitchDeg = 0.0f;
-        if (g_portMouseDirect)
-        {
-            portInputMouseLookDeltaDeg(&g_portMouseYawDeg, &g_portMousePitchDeg);
-        }
-        { /* GE_INPUTREC / GE_INPUTPLAY (port/src/inputrec.c): this tick's sample */
-            extern void portInputRecMouse(f32 *dx, f32 *dy, s32 *direct, f32 *yawdeg, f32 *pitchdeg);
-            extern void portInputRecCheck(f32 theta, f32 x, f32 y, f32 z);
-            portInputRecMouse(&moveData.freeLookDx, &moveData.freeLookDy, &g_portMouseDirect,
-                              &g_portMouseYawDeg, &g_portMousePitchDeg);
-            if (g_CurrentPlayer->prop != NULL)
-            {
-                portInputRecCheck(g_CurrentPlayer->vv_theta, g_CurrentPlayer->prop->pos.x,
-                                  g_CurrentPlayer->prop->pos.y, g_CurrentPlayer->prop->pos.z);
-            }
-        }
-        /* Drain the mouse accumulator every tick but discard the result while
-         * controls are locked (e.g. cutscenes), so look deltas neither leak in
-         * nor bank up and snap the camera when control returns. */
-        /* GE_CUTDBG=1 debug: print what state the cutscene mouse gate
-         * actually sees. */
-        {
-            static int cutdbg = -1;
-            if (cutdbg < 0) {
-                extern char *getenv(const char *);
-                cutdbg = getenv("GE_CUTDBG") != NULL;
-            }
-            if (cutdbg && (moveData.freeLookDx != 0.0f || moveData.freeLookDy != 0.0f)) {
-                extern int printf(const char *, ...);
-                printf("ge: cutdbg cammode=%d gcam=%d lock=%d paused=%d frozen=%d watch=%d ok=%d dead=%d inv=%d aim=%d dy=%.2f dx=%.2f sverta=%.3f verta=%.3f theta=%.3f\n",
-                       (int) g_CurrentPlayer->cameramode, (int) g_CameraMode, (int) lvlGetControlsLockedFlag(),
-                       (int) checkGamePaused(), (int) g_portBondFrozenTick,
-                       (int) g_CurrentPlayer->watch_animation_state, (int) portMouseLookPermitted(),
-                       (int) g_CurrentPlayer->bonddead, (int) moveData.invertPitch, (int) g_CurrentPlayer->insightaimmode,
-                       moveData.freeLookDy, moveData.freeLookDx, g_CurrentPlayer->speedverta,
-                       g_CurrentPlayer->vv_verta, g_CurrentPlayer->vv_theta);
-            }
-        }
-        /* Permission (see portMouseLookPermitted): drain the delta every tick
-         * but discard it unless the stick could move Bond, so motion never
-         * banks up; this single predicate replaces per-consumer checks that
-         * kept missing cases. */
-        if (!portMouseLookPermitted())
-        {
-            /* Controls-lock alone misses cutscene cameras that run unlocked:
-             * normal first-person play is cameramode == 0 (the intro swirl is
-             * 1), so mouse look is legal only in mode 0 with controls unlocked. */
-            moveData.freeLookDx = 0.0f;
-            moveData.freeLookDy = 0.0f;
-            g_portMouseYawDeg = 0.0f;
-            g_portMousePitchDeg = 0.0f;
-        }
-        /* PORT: the mouse-pitch sign downstream was tuned for the default
-         * REVERSE setting, so negate on UPRIGHT (mouse forward looks up,
-         * standard FPS) rather than on REVERSE; the stick path is untouched. */
-        if (!moveData.invertPitch)
-        {
-            moveData.freeLookDy = -moveData.freeLookDy;
-            g_portMousePitchDeg = -g_portMousePitchDeg;
-        }
-    }
-    else
-    {
-        /* MP: the direct-mouse deltas are written on player 1's tick but read
-         * by every player's consumers, so zero them on the pad players' ticks
-         * or P1's mouse turns players 2-4. */
-        g_portMouseYawDeg = 0.0f;
-        g_portMousePitchDeg = 0.0f;
-    }
-#endif
-#endif
+    portInputSampleLook(&moveData);
 
-#ifndef TARGET_N64
-    { /* PAUSE TO OBJECTIVES: the Port watch_objectives bind is a START press
-       * that lands on the Mission Status page, only from a closed watch in play
-       * (the latch is consumed either way so it never fires later). */
-        extern s32 portJoyPortWatchObjectivesPressed(s32 pad);
-        extern void portWatchRequestPage(s32 page);
-        extern s32 portWatchModalBack(void);
-        extern s32 get_is_ramrom_flag(void);
-        extern void portRamromEscapeExit(const char *reason); /* ramromreplay.c */
-        /* frozen camera (intro / cutscene / end-level): leave the press for
-         * bondviewFrozenCameraTick's cutscene skip, which runs after us; on
-         * unskippable cameras portJoyPortTake's staleness timeout drops it */
-        s32 objpressed = (g_portBondFrozenTick == 0)
-            ? portJoyPortWatchObjectivesPressed(get_cur_playernum()) : 0;
-
-        if (objpressed && get_is_ramrom_flag() != 0)
-        {   /* demo playback: a latch arriving after the ramrom replay sweep
-             * must still skip the demo, never open the watch over it (same gate
-             * as Escape below) */
-            portRamromEscapeExit("real input press (watch_objectives bind)");
-            objpressed = 0;
-        }
-        if (objpressed && getPlayerCount() >= 2)
-        { /* MP has no solo watch, so give this bind (Xbox layout: Back) the
-           * nearest MP meaning: toggle this player's pause menu, as START does. */
-            portJoyInjectPressed((s8) get_cur_playernum(), START_BUTTON);
-        }
-        if (objpressed && getPlayerCount() == 1)
-        {
-            if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
-                && g_CurrentPlayer->bonddead == FALSE
-                && g_bondviewForceDisarm <= 0
-                && lvlGetControlsLockedFlag() == 0)
-            {
-                /* the objectives live on the Briefing page (Mission Status is
-                 * the page the watch opens on anyway) */
-                portWatchRequestPage(WATCH_INDEX_MISSION_BRIEFING);
-                trigger_solo_watch_menu(0);
-            }
-            else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5)
-            {
-                /* pressed again with the watch up: close it, like START does */
-                if (!portWatchModalBack())
-                {   /* a drop-down or an armed key capture eats the back press
-                     * first, so it shuts the box rather than the whole watch */
-                    set_open_close_solo_watch_menu_to1();
-                }
-            }
-            else if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0
-                     && g_CurrentPlayer->bonddead == FALSE
-                     && g_bondviewForceDisarm <= 0)
-            {   /* MID-ANIMATION: a second press cancels the pause, as START
-                 * does on the N64 (the vanilla START test below fires for every
-                 * state but 5) */
-                trigger_solo_watch_menu(0);
-            }
-        }
-    }
-
-    { /* Escape opens and closes the watch. The keyboard is pad 0, so only
-       * player 0 may consume the latch; keep the short-circuit order, or in
-       * split screen whichever player runs first would eat it. */
-        extern s32 portEscPressed(void); /* input_pc.c; weak 0 headless */
-        extern s32 get_is_ramrom_flag(void);
-        extern void portRamromEscapeExit(const char *reason); /* ramromreplay.c */
-
-        if (get_cur_playernum() == 0 && portEscPressed())
-        {
-            if (get_is_ramrom_flag() != 0)
-            {   /* demo playback: Escape is a PC key the replay's "any real
-                 * press" exit can't see, and the watch must never open over a
-                 * recording, so Escape skips the demo like any other key. */
-                portRamromEscapeExit("real input press (Escape key)");
-            }
-            else if (getPlayerCount() >= 2)
-            {   /* With the MP menu up, send B to close it, because START there
-                 * confirms and could end the match for everyone. Game over
-                 * keeps START so player 1 can still end the match. */
-                portJoyInjectPressed((s8) 0,
-                    (g_CurrentPlayer->mpmenuon && !g_gameOverFlag) ? B_BUTTON : START_BUTTON);
-            }
-            else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
-                     && g_CurrentPlayer->bonddead == FALSE
-                     && g_bondviewForceDisarm <= 0
-                     && lvlGetControlsLockedFlag() == 0
-                     && g_portBondFrozenTick == 0) /* live play only: never from the intro /
-                                                    * cutscene / end-level cameras, where vanilla
-                                                    * zeroes START (bondviewFrozenMoveBond) */
-            {
-                trigger_solo_watch_menu(0);
-            }
-            else if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5)
-            {
-                if (!portWatchModalBack())
-                {   /* a drop-down or an armed key capture eats the back press
-                     * first, so it shuts the box rather than the whole watch */
-                    set_open_close_solo_watch_menu_to1();
-                }
-            }
-            else if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0
-                     && g_CurrentPlayer->bonddead == FALSE
-                     && g_bondviewForceDisarm <= 0)
-            {   /* MID-ANIMATION: Escape again cancels the pause, as START does
-                 * on the N64 (see the watch_objectives branch above) */
-                trigger_solo_watch_menu(0);
-            }
-        }
-
-        { /* CLASSIC MODE KEY ([controls] classic_toggle, default Tab - video.c):
-           * flip it in play, as the watch's Classic Mode row does. The keyboard
-           * is player 1, so only player 0 consumes; never over a recording. */
-            extern s32 portVideoClassicTogglePressed(void); /* video.c; weak 0 headless */
-            extern s32 portJoyPortClassicTogglePressed(s32 pad); /* joy_port.c: a pad's bound control */
-            extern void portClassicToggle(void);            /* port_options.c */
-            /* the keyboard's edge (player 1's), or this player's own pad bind */
-            const s32 kb = get_cur_playernum() == 0 && portVideoClassicTogglePressed();
-            const s32 pad = portJoyPortClassicTogglePressed(get_cur_playernum());
-
-            /* not with the watch up - the press is still taken above, so it
-             * cannot fire as the watch closes */
-            if ((kb || pad) && get_is_ramrom_flag() == 0
-                && g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0)
-            {
-                portClassicToggle();
-            }
-        }
-    }
-#endif
+    portInputPauseToObjectives();
     if (g_CurrentPlayer->bonddead == FALSE
         && g_bondviewForceDisarm <= 0
         && (
             (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x5
                 && ((buttons & ~oldbuttons) & START_BUTTON)
-#ifndef TARGET_N64
                 && !portReturnStartThisTick() /* spec 6: Return confirms, it does not open the watch */
-#endif
             )
             ||
             (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5
                 && g_CurrentPlayer->open_close_solo_watch_menu)
         )
-        && (getPlayerCount() == 1))
+        && (portSoloRegime()))
     {
         trigger_solo_watch_menu(0);
     }
@@ -6719,14 +7939,12 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
         && g_CurrentPlayer->bonddead == FALSE
         && (
-            getPlayerCount() == 1
+            portSoloRegime()
             || (
                 g_stopPlayFlag == 0
                 && g_gameOverFlag == 0)))
     {
-#ifndef TARGET_N64
         { /* twin-stick harness: GE_TWINSTICK_AUTO="x,y,style" forces a 2.x style */
-            extern s32 portJoyTwinStickAutoStyle(void);
             s32 autostyle = portJoyTwinStickAutoStyle();
             if (autostyle >= CONTROLLER_CONFIG_PLENTY && autostyle <= CONTROLLER_CONFIG_GOODHEAD
                 && cur_player_get_control_type() != autostyle)
@@ -6734,20 +7952,17 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 cur_player_set_control_type(autostyle);
             }
         }
-#endif
         if (cur_player_get_control_type() == CONTROLLER_CONFIG_DOMINO /* 2.3 */
             || cur_player_get_control_type() == CONTROLLER_CONFIG_GOODHEAD /* 2.4 */
             || cur_player_get_control_type() == CONTROLLER_CONFIG_GALORE /* 2.2 */
             || cur_player_get_control_type() == CONTROLLER_CONFIG_PLENTY /* 2.1 */
             )
         {
-#ifndef TARGET_N64
             { /* TWIN STICK (joy_port.c): the second pad is the player's own
                * controller's right stick, with LT as its Z; pads without one
                * fall back to the N64 read below. muteC = controls live: the
                * right stick must not also fire C buttons while aiming, except
                * in the watch. */
-                extern s32 portJoyTwinStickRead(s32 pad, s8 *x, s8 *y, s32 muteC, s32 lookOnPad1);
                 s8 tx = 0;
                 s8 ty = 0;
                 /* 2.2 / 2.4 read pad 1 as LOOK and the second pad as MOVE, so
@@ -6755,21 +7970,19 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                  * only, because port-driven players already read the sticks the
                  * modern way and the swap would cross them. Port-driven players
                  * are folded to 1.x anyway; this gate is a safety net. */
-                extern s32 portInputPadIsN64(s32 slot);
-                s32 lookOnPad1 = portInputPadIsN64(get_cur_playernum())
+                s32 lookOnPad1 = portSeatPadIsN64(get_cur_playernum(), portInputSlotOfPlayer(get_cur_playernum()))
                               && (cur_player_get_control_type() == CONTROLLER_CONFIG_GALORE
                                || cur_player_get_control_type() == CONTROLLER_CONFIG_GOODHEAD);
                 /* TWO REAL PADS: a slot marked "2.xp2" in Options > Control is
                  * this player's second controller wherever it is plugged in,
                  * beating the player's own right stick; otherwise use the right
                  * stick if any, else the console's fixed port. */
-                extern s32 portInputSecondPadIndex(s32 playernum, s32 fam);
-                extern s32 get_is_ramrom_flag(void);
                 /* demo playback: the recording's own second pad, never a live
                  * right stick or slot - recorded input stays authoritative, and
                  * 2.1 attract demos desync without it */
                 const s32 demo = get_is_ramrom_flag() != 0;
-                s32 second = demo ? -1 : portInputSecondPadIndex(get_cur_playernum(),
+                const s32 islot = portInputSlotOfPlayer(get_cur_playernum());   /* online: slot 0's devices, local seat only */
+                s32 second = (demo || islot < 0) ? -1 : portInputSecondPadIndex(islot,
                         cur_player_get_control_type() - CONTROLLER_CONFIG_PLENTY);
 
                 sPortTwinMoveSecond = 0;
@@ -6803,11 +8016,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     }
                 }
             }
-#else
-            player_joyGetStickX = joyGetStickX(get_cur_playernum() + getPlayerCount());
-            player_joyGetStickY = joyGetStickY(get_cur_playernum() + getPlayerCount());
-            player_joyGetButtons = joyGetButtons(get_cur_playernum() + getPlayerCount() , (u32)ANY_BUTTON);
-#endif
 
             copy_prev_buttons_pressed = g_CurrentPlayer->prev_buttons_pressed;
 
@@ -6982,12 +8190,10 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                             moveData.zoomOutFovPersec = 1.0f;
                         }
 
-#ifndef TARGET_N64
                         /* twin stick: the N64 two-pad zoom rate is double the
                          * 1.x C-button rate, which felt too fast; on the Move
                          * stick match the 1.x rate at full deflection */
                         if (!sPortTwinFed)
-#endif
                         moveData.zoomOutFovPersec *= 2.0f;
                     }
 
@@ -6999,14 +8205,11 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                             moveData.zoomInFovPersec = 1.0f;
                         }
 
-#ifndef TARGET_N64
                         if (!sPortTwinFed)
-#endif
                         moveData.zoomInFovPersec *= 2.0f;
                     }
                 }
 
-#ifndef TARGET_N64
                 if (sPortTwinFed && g_CurrentPlayer->insightaimmode)
                 { /* AIM MODE on a modern pad, any 2.x style: do what the 1.x
                    * styles do with the C buttons - no walking or strafing, Move
@@ -7021,7 +8224,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     moveData.rLeanLeft = mvx < -30;
                     moveData.rLeanRight = mvx > 30;
                 }
-#endif
                 moveData.crouchDown = (bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_DISABLE_CROUCH) == 0)
                     && (g_CurrentPlayer->insightaimmode)
                     && (player_joyGetStickY < -30);
@@ -7030,7 +8232,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     && (g_CurrentPlayer->insightaimmode)
                     && (player_joyGetStickY > 30);
 
-#ifndef TARGET_N64
                 if (sPortTwinFed && !sPortTwinMoveSecond && g_CurrentPlayer->insightaimmode
                     && bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_DISABLE_CROUCH) == 0)
                 { /* 2.1 / 2.3: the lines above read the second pad, which is the
@@ -7039,7 +8240,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     moveData.crouchDown = moveData.controlStickYSafe < -30;
                     moveData.crouchUp = moveData.controlStickYSafe > 30;
                 }
-#endif
 
                 if ((
                            (((buttons & A_BUTTON) != 0) && (((buttons & ~oldbuttons) & B_BUTTON) != 0))
@@ -7357,486 +8557,12 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         }
     }
 
-#ifndef TARGET_N64
-    /* For non-N64 devices the port drives movement and look itself: the move
-     * stick walks and strafes, the look stick adds turn and pitch in degrees,
-     * and the control style's own turn and step output is zeroed so nothing
-     * counts twice. The mouse keeps its own path and is never touched here. */
-    {
-        extern s32 portInputPadIsN64(s32 slot);
-        extern s32 portJoyTwinStickRead(s32 pad, s8 *x, s8 *y, s32 muteC, s32 lookOnPad1);
-        extern s32 portBondControlsLive(void);
-        const s32 pl = get_cur_playernum();
-
-        g_portPadLookYawDeg = 0.0f;
-        g_portPadLookPitchDeg = 0.0f;
-        g_portPadTankSteer = 0.0f;
-        port_aim_look_on = FALSE;
-        if (!portInputPadIsN64(pl) && portBondControlsLive() && g_PlayerIsInTank == 1)
-        {   /* Tank: the move stick steers and drives the hull, the look stick
-             * or mouse turns the turret and pitches the gun. Steer through the
-             * tank filter's own input, never canNaturalTurn, because its
-             * speedtheta drives the hull and the mouse would then steer it. */
-            s8 lx = 0;
-            s8 ly = 0;
-            f32 t = (f32) moveData.controlStickXSafe / 70.0f;
-            s32 kx = 0;
-            s32 ky = 0;
-
-            {   /* READ THE LOOK FIRST: both branches below want it, and in aim
-                 * mode it is what the crosshair follows instead of the Move
-                 * input. Keyboard Look keys stand in for a right stick. */
-                extern s32 portVideoLookDigital(s32 *x, s32 *y);
-
-                if (pl == 0 && portVideoLookDigital(&kx, &ky)) /* the keyboard is player 1's */
-                {
-                    lx = (s8) kx;
-                    ly = (s8) ky;
-                }
-                else
-                {
-                    (void) portJoyTwinStickRead(pl, &lx, &ly, 1, 0);
-                }
-            }
-
-            if (t > 1.0f) { t = 1.0f; }
-            if (t < -1.0f) { t = -1.0f; }
-            /* signed square and the fov ratio: the SAME shape the on-foot
-             * turn uses, so the hull answers a stick like the body does */
-            t = (t >= 0.0f) ? (t * t) : -(t * t);
-            g_portPadTankSteer = t * (viGetFovY() / GE_DEFAULT_FOV);
-
-            moveData.analogWalk = moveData.controlStickYSafe;   /* drive */
-            moveData.canLookAhead = 1;   /* ...and the gate that lets it drive:
-                                          * 1.2 / 1.4 never set it, so the tank sat
-                                          * still on those styles */
-            moveData.analogStrafe = 0;   /* NOT the turret, NOT a sidestep */
-            moveData.analogPitch = 0;    /* NOT the gun's pitch either: 1.2 / 1.4
-                                          * would otherwise pitch the view from this
-                                          * same Y (W drove AND looked up) */
-            /* ...and the hull turns from the MOVE stick only: 2.2 / 2.4 would
-             * write the Look stick's X here and steer the hull with it. Port-
-             * driven players are folded to 1.x so this is a safety net, and for
-             * other styles it changes nothing. */
-            moveData.analogTurn = moveData.controlStickXSafe;
-            moveData.digitalStepLeft = 0;
-            moveData.digitalStepRight = 0;
-            moveData.digitalStepForward = 0;
-            moveData.digitalStepBack = 0;
-            /* THE MOVE INPUT NEVER TURNS THE TURRET, aiming or not: in 1.1 the
-             * Move keys are bound to the C buttons, which set the turret's
-             * tankTurnLeft/RightSpeed, so clear them for both branches. */
-            moveData.tankTurnLeftSpeed = 0;
-            moveData.tankTurnRightSpeed = 0;
-            if (g_CurrentPlayer->insightaimmode)
-            {   /* AIMING IN A TANK: the crosshair follows the LOOK input, and
-                 * the Move input's crosshair position and edge-turn values are
-                 * dropped so pressing a direction doesn't snap the aim. With
-                 * the tank weapon in hand there is no crosshair (aiming moves
-                 * the turret), so the aim position stays at zero. */
-                port_aim_look_x = portTankTurretWeaponHeld() ? 0 : lx;
-                port_aim_look_y = portTankTurretWeaponHeld() ? 0 : ly;
-                port_aim_look_on = TRUE;
-                portAimEdgeTurnFromLook(&moveData, (s8) port_aim_look_x, (s8) port_aim_look_y);
-                /* in a tank the edge turn moves the TURRET, as the vanilla
-                 * tank+aim block does (aimTurn* -> tankTurn*), not the hull.
-                 * With the tank weapon the aim position is 0, so both are 0. */
-                moveData.tankTurnLeftSpeed = moveData.aimTurnLeftSpeed;
-                moveData.tankTurnRightSpeed = moveData.aimTurnRightSpeed;
-                moveData.aimTurnLeftSpeed = 0;
-                moveData.aimTurnRightSpeed = 0;
-            }
-            else
-            {   /* Outside aim mode, also clear the C-button pitch (speedVerta*)
-                 * and turret turn, which the Move keys still drive in 1.1, so
-                 * the Move input only steers and drives the hull; the turret
-                 * and gun pitch belong to the Look input. */
-                moveData.speedVertaUp = 0;
-                moveData.speedVertaDown = 0;
-            }
-
-            /* The Look stick turns the turret and pitches the gun under the
-             * same rule as the mouse: with the tank weapon aiming still moves
-             * the turret; with any other gun aim mode belongs to the crosshair. */
-            if ((!g_CurrentPlayer->insightaimmode || portTankTurretWeaponHeld())
-                && (lx != 0 || ly != 0))
-            {
-                const f32 dead = 8.0f;
-                f32 fx = (f32) lx;
-                f32 fy = (f32) ly;
-
-                fx = (fx > dead) ? (fx - dead) : ((fx < -dead) ? (fx + dead) : 0.0f);
-                fy = (fy > dead) ? (fy - dead) : ((fy < -dead) ? (fy + dead) : 0.0f);
-                fx = (fx * ((fx < 0.0f) ? -fx : fx)) / ((85.0f - dead) * (85.0f - dead));
-                fy = (fy * ((fy < 0.0f) ? -fy : fy)) / ((85.0f - dead) * (85.0f - dead));
-                g_portPadLookYawDeg = fx * PORT_PADLOOK_YAW_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
-                g_portPadLookPitchDeg = fy * PORT_PADLOOK_PITCH_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
-                /* PITCH SIGN: vv_verta counts downward, and the Look stick
-                 * reports the opposite sign to the mouse, so it negates exactly
-                 * where the mouse doesn't. Beware: invertPitch == 1 means the
-                 * setting is UPRIGHT (it is `..._inverted() == 0`). */
-                if (moveData.invertPitch)
-                {
-                    g_portPadLookPitchDeg = -g_portPadLookPitchDeg;
-                }
-            }
-        }
-        else if (!portInputPadIsN64(pl) && portBondControlsLive()
-            && g_CurrentPlayer->insightaimmode)
-        {   /* AIM MODE keeps its own handling (crosshair, edge-turn, duck), and
-             * the MOVE input leans while aiming, as C-left/C-right do on a
-             * console, so no separate lean bind is needed and pads without C
-             * buttons can lean. Uses the twin-stick +-30 of 85 threshold and
-             * ORs in, so the vanilla C-button lean still works. */
-            extern s32 portJoyPortHeld(s32 act);
-
-            if (moveData.controlStickXSafe < -30)
-            {
-                moveData.rLeanLeft = 1;
-            }
-            else if (moveData.controlStickXSafe > 30)
-            {
-                moveData.rLeanRight = 1;
-            }
-            /* ...and pulling it BACK crouches, as the 2.x Move stick does on a
-             * console, for pads and keyboards alike. ORs in with the C-down
-             * line, with the same -30 threshold and DISABLE_CROUCH gate as the
-             * vanilla 2.x line. */
-            if (moveData.controlStickYSafe < -30
-                && bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_DISABLE_CROUCH) == 0)
-            {
-                moveData.crouchDown = 1;
-            }
-
-            /* THE MOVE INPUT MUST NOT AIM: in aim mode the crosshair sits at the
-             * stick's position, so a full-deflection movement key threw it to
-             * the screen edge. For port-driven devices the Move input only
-             * leans and crouches, the LOOK input places the crosshair, and the
-             * edge-turn values are re-derived later from where it actually is. */
-            {
-                extern s32 portVideoLookDigital(s32 *x, s32 *y);
-                s8 ax = 0;
-                s8 ay = 0;
-                s32 kx = 0;
-                s32 ky = 0;
-
-                if (pl == 0 && portVideoLookDigital(&kx, &ky)) /* the keyboard is player 1's */
-                {
-                    ax = (s8) kx;
-                    ay = (s8) ky;
-                }
-                else
-                {
-                    (void) portJoyTwinStickRead(pl, &ax, &ay, 1, 0);
-                }
-                /* RECORDED, not applied here: the invert-pitch step further down
-                 * re-derives controlStickYRaw from the raw pad stick and would
-                 * overwrite it, so it is applied after that swap instead. */
-                port_aim_look_x = ax;
-                port_aim_look_y = ay;
-                port_aim_look_on = TRUE;
-                if (portAimLockActive())
-                {   /* AIM LOCK turns the view through the natural-look terms,
-                     * which still held the Move stick, so feed them the Look
-                     * input instead (same gate and dead band as on-foot look);
-                     * the Move input keeps only its lean, and there is no edge
-                     * band because the crosshair doesn't move under the lock. */
-                    s32 gx = ax;
-                    s32 gy = ay;
-                    s32 mx;
-                    s32 my;
-
-                    if (gx > 85) gx = 85; else if (gx < -85) gx = -85;
-                    if (gy > 85) gy = 85; else if (gy < -85) gy = -85;
-                    mx = (gx < 0) ? -gx : gx;
-                    my = (gy < 0) ? -gy : gy;
-                    if (mx + my > 130)
-                    {
-                        gx = gx * 130 / (mx + my);
-                        gy = gy * 130 / (mx + my);
-                    }
-                    moveData.analogTurn = (gx < -5) ? gx + 5 : ((gx > 5) ? gx - 5 : 0);
-                    moveData.analogPitch = (gy < -5) ? gy + 5 : ((gy > 5) ? gy - 5 : 0);
-                    portAimEdgeTurnFromLook(&moveData, 0, 0);
-                }
-                else
-                {
-                    portAimEdgeTurnFromLook(&moveData, ax, ay);
-                }
-            }
-        }
-        else if (!portInputPadIsN64(pl) && portBondControlsLive() && g_PlayerIsInTank != 1)
-        {
-            s8 lx = 0;
-            s8 ly = 0;
-
-            /* MOVE: the pad-1 stick is already the Move stick (a pad's
-             * move_* rows and the keyboard's analog_* binds both land in it),
-             * so this only has to stop the style reading it as TURN. */
-            moveData.analogStrafe = moveData.controlStickXSafe;
-            moveData.analogWalk = moveData.controlStickYSafe;
-            moveData.analogTurn = 0;
-            moveData.analogPitch = 0;
-            /* TURN ANALOG STRAFING ON: despite its name, canTurnTank gates
-             * `speedsideways = analogStrafe / 70` on foot, and the 1.x styles
-             * leave it clear, so without this a port-driven player could not
-             * strafe. Setting it is the vanilla 2.x mechanism; on foot it has
-             * no other effect. */
-            moveData.canTurnTank = 1;
-            /* ...AND FORWARD: `speedforwards = analogWalk / 70` is gated on
-             * canLookAhead, which 1.2 / 1.4 leave clear, so set it here too or
-             * those saves can't walk with the left stick. Look Ahead also keys
-             * off this flag. */
-            moveData.canLookAhead = 1;
-            /* the C buttons keep their aim-mode jobs (lean, zoom, duck); what
-             * they lose is MOVING you, which is now the Move stick's */
-            moveData.digitalStepLeft = 0;
-            moveData.digitalStepRight = 0;
-            moveData.digitalStepForward = 0;
-            moveData.digitalStepBack = 0;
-            /* ...and the 1.1 / 1.3 pitch on C-up / C-down, which made W and S
-             * tilt the camera instead of walking. In aim mode those buttons
-             * zoom and duck, which is why this is the NOT-aiming branch. */
-            moveData.speedVertaUp = 0;
-            moveData.speedVertaDown = 0;
-
-            /* DIGITAL MOVE uses the C buttons' own steps: a D-pad or Move key
-             * sets the vanilla digitalStep flags (full forward plus full
-             * sideways on diagonals, with the run boost) instead of a stick
-             * value the octagon gate would cut down. The analog override on
-             * that axis is switched off, the other axis stays analog, and a
-             * real stick is untouched. */
-            {
-                extern s32 portInputDigitalMove(s32 slot, s32 *dx, s32 *dy);
-                s32 ddx = 0;
-                s32 ddy = 0;
-
-                if (portInputDigitalMove(pl, &ddx, &ddy))
-                {
-                    if (ddy != 0)
-                    {
-                        moveData.digitalStepForward = (ddy > 0);
-                        moveData.digitalStepBack = (ddy < 0);
-                        moveData.canLookAhead = 0;
-                        sPortDigitalWalk = 1; /* Look Ahead still arms */
-                    }
-                    if (ddx != 0)
-                    {
-                        moveData.digitalStepRight = (ddx > 0);
-                        moveData.digitalStepLeft = (ddx < 0);
-                        moveData.canTurnTank = 0;
-                    }
-                }
-            }
-
-            /* LOOK: the Look stick as degrees for this tick, unswapped
-             * (lookOnPad1 = 0) and with muteC so it doesn't also fire C
-             * buttons. A keyboard's Look keys (unbound by default) stand in for
-             * a right stick with the same ramp and rates, ORed in with any pad. */
-            {
-                extern s32 portVideoLookDigital(s32 *x, s32 *y);
-                s32 kx = 0;
-                s32 ky = 0;
-
-                if (pl == 0 && portVideoLookDigital(&kx, &ky)) /* the keyboard is player 1's */
-                {
-                    lx = (s8) kx;
-                    ly = (s8) ky;
-                }
-            }
-            if ((lx != 0 || ly != 0 || portJoyTwinStickRead(pl, &lx, &ly, 1, 0)) && !portPadLookDirect())
-            {   /* Feed the look stick through the N64 stick's dead band and
-                 * natural-look path (squared response, fov scaling, gun sway),
-                 * the feel players preferred. The flags are forced only while
-                 * the stick is deflected and the mouse is untouched. */
-                static u8 sPadLookNatural[4];
-                s32 gx = lx;
-                s32 gy = ly;
-                s32 ax;
-                s32 ay;
-                s32 live;
-
-                if (gx > 85) gx = 85; else if (gx < -85) gx = -85;
-                if (gy > 85) gy = 85; else if (gy < -85) gy = -85;
-                ax = (gx < 0) ? -gx : gx;
-                ay = (gy < 0) ? -gy : gy;
-                if (ax + ay > 130)
-                {
-                    gx = gx * 130 / (ax + ay);
-                    gy = gy * 130 / (ax + ay);
-                }
-                gx = (gx < -5) ? gx + 5 : ((gx > 5) ? gx - 5 : 0);
-                gy = (gy < -5) ? gy + 5 : ((gy > 5) ? gy - 5 : 0);
-                live = (gx != 0 || gy != 0);
-                if (live || sPadLookNatural[pl & 3])
-                {
-                    moveData.analogTurn = gx;
-                    moveData.analogPitch = gy;
-                    moveData.canNaturalTurn = 1;
-                    moveData.canNaturalPitch = 1;
-                }
-                sPadLookNatural[pl & 3] = (u8) live;
-            }
-            else if (lx != 0 || ly != 0)
-            {   /* GE_PADLOOK=direct: the older degrees path, kept for A/B */
-                const f32 dead = 8.0f;   /* of 85 */
-                f32 fx = (f32) lx;
-                f32 fy = (f32) ly;
-
-                fx = (fx > dead) ? (fx - dead) : ((fx < -dead) ? (fx + dead) : 0.0f);
-                fy = (fy > dead) ? (fy - dead) : ((fy < -dead) ? (fy + dead) : 0.0f);
-                /* SQUARED response: a small lean aims, a full push spins.
-                 * Linear felt twitchy at the centre and slow at the rim. */
-                fx = (fx * ((fx < 0.0f) ? -fx : fx)) / ((85.0f - dead) * (85.0f - dead));
-                fy = (fy * ((fy < 0.0f) ? -fy : fy)) / ((85.0f - dead) * (85.0f - dead));
-                g_portPadLookYawDeg = fx * PORT_PADLOOK_YAW_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
-                g_portPadLookPitchDeg = fy * PORT_PADLOOK_PITCH_DEG_PER_SEC * g_GlobalTimerDelta / 60.0f;
-                /* PITCH SIGN: vv_verta counts downward, and the Look stick
-                 * reports the opposite sign to the mouse, so it negates exactly
-                 * where the mouse doesn't. Beware: invertPitch == 1 means the
-                 * setting is UPRIGHT (it is `..._inverted() == 0`). */
-                if (moveData.invertPitch)
-                {
-                    g_portPadLookPitchDeg = -g_portPadLookPitchDeg;
-                }
-            }
-        }
-        else if (pl == 0 && portInputPadIsN64(0) && portBondControlsLive() && g_PlayerIsInTank != 1
-            && !g_CurrentPlayer->insightaimmode)
-        {   /* G081: the keyboard shares player 1's slot, and a raphnet there makes
-             * the slot N64, so the branch above never runs for it. The Move keys
-             * (W / A / S / D) walk and strafe through Rare's own C-button steps;
-             * the raphnet's stick and C buttons keep their N64 meaning. */
-            extern void portVideoKbdDigitalMove(s32 *dx, s32 *dy);
-            s32 kx = 0;
-            s32 ky = 0;
-
-            portVideoKbdDigitalMove(&kx, &ky);
-            if (ky != 0)
-            {
-                moveData.digitalStepForward = (ky > 0);
-                moveData.digitalStepBack = (ky < 0);
-                /* the raphnet's stick sets canLookAhead even at rest, and its
-                 * analogWalk (0) then overwrites the step's forward speed */
-                moveData.canLookAhead = 0;
-            }
-            if (kx != 0)
-            {
-                moveData.digitalStepRight = (kx > 0);
-                moveData.digitalStepLeft = (kx < 0);
-            }
-        }
-        else if (pl == 0 && portInputPadIsN64(0) && portBondControlsLive() && g_PlayerIsInTank != 1
-            && g_CurrentPlayer->insightaimmode)
-        {   /* While aiming, the Move keys do the C-button jobs they stand in for on
-             * an N64 slot: A / D lean, S ducks, and W / S zoom a sniper or camera. */
-            extern void portVideoKbdDigitalMove(s32 *dx, s32 *dy);
-            const s32 nocrouch = bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_DISABLE_CROUCH) != 0;
-            s32 kx = 0;
-            s32 ky = 0;
-
-            portVideoKbdDigitalMove(&kx, &ky);
-            if (kx < 0)
-            {
-                moveData.rLeanLeft = 1;
-            }
-            else if (kx > 0)
-            {
-                moveData.rLeanRight = 1;
-            }
-            if (ky < 0)
-            {
-                if (nocrouch)
-                {
-                    moveData.zoomOutFovPersec = 1.0f;
-                }
-                else
-                {
-                    moveData.crouchDown = 1;
-                }
-            }
-            else if (ky > 0 && nocrouch)
-            {
-                moveData.zoomInFovPersec = 1.0f;
-            }
-        }
-        else if (!portInputPadIsN64(pl) && g_portBondFrozenTick != 0 && g_PlayerIsInTank != 1
-            && g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0
-            && g_CurrentPlayer->bonddead == FALSE
-            && (getPlayerCount() == 1 || (g_stopPlayFlag == 0 && g_gameOverFlag == 0))
-            && lvlGetControlsLockedFlag() == 0 && disablePlayerActionsWhenPausedOrInMpMenu())
-        {   /* CUTSCENE RUN-UP: on 2.x Rare reads the second pad even while the camera is
-             * frozen, so holding it through an intro builds speed and the run boost.
-             * A port-driven player gets the same from the Move stick or keys. */
-            extern s32 get_is_ramrom_flag(void);
-
-            if (get_is_ramrom_flag() == 0)
-            {
-                const s32 mx = joyGetStickX(pl);
-                const s32 my = joyGetStickY(pl);
-
-                /* the same 5-unit dead zone as the 2.x second-pad read */
-                moveData.analogStrafe = (mx < -5) ? mx + 5 : ((mx > 5) ? mx - 5 : 0);
-                moveData.analogWalk = (my < -5) ? my + 5 : ((my > 5) ? my - 5 : 0);
-                moveData.canTurnTank = 1;
-                moveData.canLookAhead = !g_CurrentPlayer->insightaimmode;
-                {   /* keys and D-pad as Rare's steps, as in live play: a diagonal is full
-                     * forward plus full sideways and builds the run boost */
-                    extern s32 portInputDigitalMove(s32 slot, s32 *dx, s32 *dy);
-                    s32 ddx = 0;
-                    s32 ddy = 0;
-
-                    if (portInputDigitalMove(pl, &ddx, &ddy))
-                    {
-                        if (ddy != 0)
-                        {
-                            moveData.digitalStepForward = (ddy > 0);
-                            moveData.digitalStepBack = (ddy < 0);
-                            moveData.canLookAhead = 0;
-                        }
-                        if (ddx != 0)
-                        {
-                            moveData.digitalStepRight = (ddx > 0);
-                            moveData.digitalStepLeft = (ddx < 0);
-                            moveData.canTurnTank = 0;
-                        }
-                    }
-                }
-            }
-        }
-
-        /* zoom gets its own binds, since modern pads have no C buttons: read
-         * as a LEVEL, so a stick zooms by how far it is pushed and a key
-         * zooms at the 1.x C-button rate of 1.0. As in vanilla, only the
-         * sniper rifle and camera zoom, and only while aiming. */
-        if (portBondControlsLive() && g_PlayerIsInTank != 1 && g_CurrentPlayer->insightaimmode)
-        {   /* any slot class: the keyboard rides player 1's slot even when it is N64-class,
-             * and the faster of the C buttons and the bind wins */
-            extern f32 portJoyPortLevel(s32 act);
-            extern s32 portJoyPortActZoomIn(void);
-            extern s32 portJoyPortActZoomOut(void);
-            const f32 zi = portJoyPortLevel(portJoyPortActZoomIn());
-            const f32 zo = portJoyPortLevel(portJoyPortActZoomOut());
-
-            if (zi > moveData.zoomInFovPersec)
-            {
-                moveData.zoomInFovPersec = zi;
-            }
-            if (zo > moveData.zoomOutFovPersec)
-            {
-                moveData.zoomOutFovPersec = zo;
-            }
-        }
-    }
-#endif
+    portInputDriveMoveLook(&moveData);
 
     g_CurrentPlayer->field_D0 = 0;
-#ifndef TARGET_N64
     { /* Port suite use (joy_port.c) = the game's own B tap: tank enter/exit
        * below, else field_D0 -> lv.c interact (its reload fallback is
        * suppressed for this tap via portJoyPortUseNoReload) */
-        extern s32 portJoyPortUseTap(void);
-        extern s32 portJoyPortDetonate(s32 minesInHand);
         /* DETONATE first: the Port detonate bind (and use/reload with remote
          * mines in hand) acts as the vanilla A+B detonate chord, and taking the
          * use latch here stops it also becoming a B tap below. */
@@ -7852,7 +8578,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             moveData.btap = 1;
         }
     }
-#endif
 
     if (moveData.btap)
     {
@@ -7888,7 +8613,10 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         else if (g_PlayerTankProp != NULL
             && g_PlayerTankProp->type == PROP_TYPE_OBJ
             && g_PlayerTankProp->obj->type == PROPDEF_TANK
-            && g_BondCanEnterTank)
+            && g_BondCanEnterTank
+            /* one driver: a teammate already in this tank keeps it (Co-Op) */
+            && portTankDriverSeat(g_PlayerTankProp) < 0
+            )
         {
             spEC = (struct TankRecord *)g_PlayerTankProp->obj;
 
@@ -7908,12 +8636,10 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             g_CurrentPlayer->speedsideways = 0;
             g_CurrentPlayer->speedforwards = 0;
             g_CurrentPlayer->speedtheta = 0;
-#ifndef TARGET_N64
             /* a Look Ahead centre still running at the B press would stay
              * latched for the whole tank ride and block the gun's pitch, so
              * clear it */
             g_CurrentPlayer->docentreupdown = FALSE;
-#endif
             g_CurrentPlayer->crouchpos = CROUCH_HALF;
             g_TankEnteringSitHeight = 0;
             g_TankEnteringSitHeightRemain = 1.0f;
@@ -7943,7 +8669,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         moveData.speedVertaUp = ftemp_nostack_spE8;
     }
 
-#ifndef TARGET_N64
     if (port_aim_look_on)
     {   /* the crosshair follows the LOOK input, not the Move input (see the aim
          * branch above), applied AFTER the invert swap so an upward look reads
@@ -7951,72 +8676,12 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         moveData.controlStickXRaw = port_aim_look_x;
         moveData.controlStickYRaw = moveData.invertPitch ? port_aim_look_y : -port_aim_look_y;
     }
-#endif
 
-#ifndef TARGET_N64
-    /* AIM edge-turn, mouse only: holding the crosshair at the edge of the aim
-     * box rotates the camera, using last tick's combined swivel converted back
-     * to stick units. Pure-stick aim keeps its native >60 feel; placed after
-     * the invert swap so signs match the speedVerta convention. */
-    if (g_CurrentPlayer->controldef == CONTROLLER_CONFIG_KISSY
-        && moveData.canManualAim && g_PlayerIsInTank != 1
-        && !portAimLockActive()) /* AIM LOCK: the view turns directly, no edge band */
-    {
-        /* Uses the 1964 injector's band: scrolling starts once the crosshair
-         * passes 0.72 of its reach and ramps linearly to full at the edge. */
-#define AIMSCROLL_ONSET 0.72f
-        f32 equiv;
-        f32 push;
+    portInputAimEdgeTurn(&moveData);
 
-        /* the band belongs to the mouse; a nonzero offset no longer implies
-         * mouse input since it is seeded at every aim entry */
-        if (get_cur_playernum() == 0 && g_bondviewAimMouseMoved && g_bondviewMouseSwivelX != 0.0f) /* MP: P1's mouse crosshair only */
-        {
-            /* swivel -> stick units; the wide-aim reach (portAimReachX)
-             * counts as the full 80 so the band stays the outer 28% */
-            equiv = g_bondviewAimSwivelPosX * (80.0f / (0.65f * portAimReachX()));
-            push = (((equiv < 0.0f) ? -equiv : equiv) / 80.0f - AIMSCROLL_ONSET)
-                   / (1.0f - AIMSCROLL_ONSET);
-            if (push > 0.0f)
-            {
-                if (push > 1.0f) push = 1.0f;
-                if (equiv > 0.0f)
-                {
-                    if (push > moveData.aimTurnRightSpeed) moveData.aimTurnRightSpeed = push;
-                }
-                else
-                {
-                    if (push > moveData.aimTurnLeftSpeed) moveData.aimTurnLeftSpeed = push;
-                }
-            }
-        }
-
-        if (get_cur_playernum() == 0 && g_bondviewAimMouseMoved && g_bondviewMouseSwivelY != 0.0f) /* MP: P1's mouse crosshair only, like X */
-        {
-            equiv = g_bondviewAimSwivelPosY * (80.0f / 0.65f);
-            push = (((equiv < 0.0f) ? -equiv : equiv) / 80.0f - AIMSCROLL_ONSET)
-                   / (1.0f - AIMSCROLL_ONSET);
-            if (push > 0.0f)
-            {
-                if (push > 1.0f) push = 1.0f;
-                if (equiv > 0.0f)
-                {
-                    if (push > moveData.speedVertaDown) moveData.speedVertaDown = push;
-                }
-                else
-                {
-                    if (push > moveData.speedVertaUp) moveData.speedVertaUp = push;
-                }
-            }
-        }
-    }
-#endif
-
-#ifndef TARGET_N64
     {   /* THE A+Z CHORD for the port binds ([input] shoot_next_prev): with
          * next weapon / next gadget held, each shoot tap steps BACK one
          * (joy_port.c) and does not fire, as A held + Z on a console */
-        extern s32 portJoyPortShootChord(s32 held);
         u16 shoot = (cur_player_get_control_type() == CONTROLLER_CONFIG_KISSY
             || cur_player_get_control_type() == CONTROLLER_CONFIG_GOODNIGHT) ? A_BUTTON : Z_TRIG;
 
@@ -8025,9 +8690,8 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             moveData.triggerOn = 0;
         }
     }
-#endif
 
-    if (bondviewGetIfCurrentPlayerDamageShowTime() && getPlayerCount() == 1)
+    if (bondviewGetIfCurrentPlayerDamageShowTime() && portSoloRegime())
     {
         moveData.triggerOn = 0;
     }
@@ -8114,7 +8778,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 g_TankTurretTurn += DegToRad1Fact(1) * targetSpeed * g_GlobalTimerDelta;
             }
 
-#ifndef TARGET_N64
             /* PORT: mouse yaw rotates the TURRET via g_TankTurretTurn (its angle
              * relative to the hull) rather than speedtheta, which would steer
              * the tank too; stick and mouse can both contribute in one tick.
@@ -8153,7 +8816,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             {
                 g_TankTurretTurn += DegToRad1Fact(g_portPadLookYawDeg) / 2.5f;
             }
-#endif
 
             if (!g_CurrentPlayer->insightaimmode)
             {
@@ -8310,10 +8972,8 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             currentPlayerSetSwayTarget(0);
         }
 
-#ifndef TARGET_N64
         { /* [input] no_aim_crouch: every crouchDown above is aim + down, so
            * drop it; the crouch binds below still work. */
-            extern s32 portJoyPortNoAimCrouch(void);
 
             if (portJoyPortNoAimCrouch())
             {
@@ -8322,17 +8982,14 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         }
         { /* Port suite crouch toggle/hold (joy_port.c): the aim-mode duck
            * without aim mode - stand <-> squat through the same +-2 step */
-            extern s32 portJoyPortCrouchStep(void);
             s32 step = portJoyPortCrouchStep();
             if (step < 0 && g_CurrentPlayer->insightaimmode
                 && (buttons & (U_JPAD | U_CBUTTONS))
                 && bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_DISABLE_CROUCH) == 0)
             {   /* An N64 pad's own stand-up (aim + C-up / D-up) ends a crouch
                  * latched from the keyboard; the every-tick -1 hid it before. */
-                extern s32 portInputPadIsN64(s32 slot);
-                extern s32 portJoyPortCrouchRelease(void);
 
-                if (portInputPadIsN64(get_cur_playernum()) && portJoyPortCrouchRelease())
+                if (portSeatPadIsN64(get_cur_playernum(), portInputSlotOfPlayer(get_cur_playernum())) && portJoyPortCrouchRelease())
                 {
                     step = 1;
                 }
@@ -8348,7 +9005,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 moveData.crouchDown = 0;
             }
         }
-#endif
 
         if (moveData.crouchDown)
         {
@@ -8385,7 +9041,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         }
     }
 
-#ifndef TARGET_N64
     /* MOUSE LOOK: styles like 1.1 Honey leave canNaturalPitch off, so force the
      * natural-look path on whenever the mouse moved; gated on canSwivelGun so
      * cutscenes, pause, menus and aim mode stay mouse-immune. */
@@ -8417,7 +9072,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             moveData.analogTurn = adjustedStickX;
         }
     }
-#endif
 
     if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x0)
     {
@@ -8481,29 +9135,24 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
 
         if (g_PlayerIsInTank == 0)
         {
-#ifndef TARGET_N64
             /* The port's pitch inputs (Look stick analogPitch, direct mouse,
              * GE_PADLOOK=direct) count as manual pitch too; otherwise Look
              * Ahead never let go and held the view near level. */
             const s32 portPitch = (moveData.canNaturalPitch && moveData.analogPitch != 0)
                 || (g_portMousePitchDeg != 0.0f) || (g_portPadLookPitchDeg != 0.0f);
-#endif
             /**
              * If the player is giving manual pitch inputs, stop the automatic look ahead pitch adjust.
              */
             if ((moveData.speedVertaDown > 0) || (moveData.speedVertaUp > 0)
-#ifndef TARGET_N64
                 /* mouse pitch counts as manual input too, else auto-centre
                  * fights the mouse while walking */
                 || (moveData.freeLookDy != 0.0f && moveData.canNaturalPitch)
                 || portPitch
-#endif
                 )
             {
                 g_CurrentPlayer->docentreupdown = FALSE;
                 g_CurrentPlayer->prevupdown = TRUE;
                 g_CurrentPlayer->automovecentre = FALSE;
-#ifndef TARGET_N64
                 /* ...and hold the view where it was put, as a C-button pitch
                  * does below, so a tick with no pitch input while running
                  * doesn't re-arm the centre and yank it back. Not gated on
@@ -8512,19 +9161,17 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 {
                     g_CurrentPlayer->movecentrerelease = TRUE;
                 }
-                sPortLookAheadHold[get_cur_playernum() & 3] = 0.0f;   /* pitch input: the second starts again */
-#endif
+                sPortLookAheadHold[get_cur_playernum() & MAX_PLAYER_MASK] = 0.0f;   /* pitch input: the second starts again */
             }
             else
             {
-#ifndef TARGET_N64
                 { /* LOOK AHEAD WAITS A SECOND of walking with no pitch input
                    * before centring may start, and then releases the pitch
                    * hold. Demo playback keeps Rare's instant rule, which the
                    * recorded aim depends on. */
                     const s32 walking = ((moveData.canLookAhead) && ((moveData.analogWalk > 60) || (moveData.analogWalk < -60)))
                         || sPortDigitalWalk;
-                    f32 *hold = &sPortLookAheadHold[get_cur_playernum() & 3];
+                    f32 *hold = &sPortLookAheadHold[get_cur_playernum() & MAX_PLAYER_MASK];
 
                     *hold = walking ? (*hold + g_GlobalTimerDelta) : 0.0f;
                     if (*hold >= 60.0f && get_is_ramrom_flag() == 0)
@@ -8532,7 +9179,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                         g_CurrentPlayer->movecentrerelease = FALSE;
                     }
                 }
-#endif
                 if (moveData.disableLookAhead)
                 {
                     g_CurrentPlayer->automovecentre = FALSE;
@@ -8540,9 +9186,7 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 else if (g_CurrentPlayer->automovecentreenabled)
                 {
                     if (((moveData.canLookAhead) && ((moveData.analogWalk > 60) || (moveData.analogWalk < -60)))
-#ifndef TARGET_N64
                         || sPortDigitalWalk /* a digital walk, as a full stick push */
-#endif
                         )
                     {
                         g_CurrentPlayer->automovecentre = TRUE;
@@ -8555,9 +9199,7 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     if ((g_CurrentPlayer->automovecentre)
                         && (( ((targetPitch + 5.0f) < g_CurrentPlayer->vv_verta)) || (g_CurrentPlayer->vv_verta < (targetPitch + -FLOAT_TEN_A)))
                         && (g_CurrentPlayer->movecentrerelease == FALSE)
-#ifndef TARGET_N64
-                        && (sPortLookAheadHold[get_cur_playernum() & 3] >= 60.0f || get_is_ramrom_flag() != 0)
-#endif
+                        && (sPortLookAheadHold[get_cur_playernum() & MAX_PLAYER_MASK] >= 60.0f || get_is_ramrom_flag() != 0)
                         )
                     {
                         g_CurrentPlayer->docentreupdown = TRUE;
@@ -8579,12 +9221,8 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             }
         }
 
-#ifndef TARGET_N64
         { /* diagnostic (GE_DEMODIAG, demo playback only): trace the
            * look-ahead engagement chain. */
-            extern char *getenv(const char *);
-            extern int printf(const char *, ...);
-            extern s32 get_is_ramrom_flag(void);
             static int diag = -1;
             static u32 calls;
             if (diag < 0) diag = getenv("GE_DEMODIAG") != NULL;
@@ -8598,7 +9236,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                        moveData.freeLookDy, moveData.disableLookAhead);
             }
         }
-#endif
 
         /**
          * If look ahead (docentreupdown) is active, adjust the player's camera pitch to the target pitch.
@@ -8622,14 +9259,10 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     bondviewCurrentPlayerUpdateSpeedVerta(0);
                 }
 
-#ifndef TARGET_N64
                 /* ...and swings back at a third of Rare's speed;
                  * demo playback keeps the full speed */
                 ftemp_nostack_spB8 = g_CurrentPlayer->vv_verta
                     + (2.0f * (g_CurrentPlayer->speedverta * g_GlobalTimerDelta)) * ((get_is_ramrom_flag() != 0) ? 1.0f : (1.0f / 3.0f));
-#else
-                ftemp_nostack_spB8 = g_CurrentPlayer->vv_verta + (2.0f * (g_CurrentPlayer->speedverta * g_GlobalTimerDelta));
-#endif
 
                 if ((targetPitch < g_CurrentPlayer->vv_verta) && (targetPitch < ftemp_nostack_spB8))
                 {
@@ -8676,7 +9309,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     ftemp_nostack_sp94 *= -ftemp_nostack_sp94;
                 }
 
-#ifndef TARGET_N64
                 /* MOUSE LOOK pitch: dividing by the tick length cancels the
                  * consumer's * g_GlobalTimerDelta so motion maps 1:1 at any
                  * frame rate, and the FOV scale slows it when zoomed. SUBTRACT
@@ -8686,7 +9318,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 {
                     ftemp_nostack_sp94 -= moveData.freeLookDy / g_GlobalTimerDelta;
                 }
-#endif
 
                 g_CurrentPlayer->speedverta = -ftemp_nostack_sp94 * ftemp_nostack_sp98;
             }
@@ -8716,7 +9347,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
 
             g_CurrentPlayer->vv_verta += g_CurrentPlayer->speedverta * g_GlobalTimerDelta * 3.5f;
 
-#ifndef TARGET_N64
             /* DIRECT MOUSE pitch (1964 model): the delta IS the angle, added
              * after the engine's own integration and scaled by fov/basefov.
              * The tank's -20 floor and the engine's normal limits below still
@@ -8738,7 +9368,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             {
                 g_CurrentPlayer->vv_verta += g_portPadLookPitchDeg;
             }
-#endif
 
             if ((g_PlayerIsInTank == 1) && (g_EnterTankAudioState == TANK_RUN_STATE_RUNNING) && (g_CurrentPlayer->vv_verta < -20.0f))
             {
@@ -8770,14 +9399,12 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             ftemp_nostack_sp84 *= -ftemp_nostack_sp84;
         }
 
-#ifndef TARGET_N64
         /* MOUSE LOOK turn - see the pitch injection above for the scaling */
         if (!g_portMouseDirect
             && moveData.freeLookDx != 0.0f && g_GlobalTimerDelta > 0.0f)
         {
             ftemp_nostack_sp84 += moveData.freeLookDx / g_GlobalTimerDelta;
         }
-#endif
 
         ftemp_nostack_sp88 = (ftemp_nostack_sp8C / GE_DEFAULT_FOV); /* yaw vs the CONFIGURED base fov, like
                                                                      * pitch */
@@ -8814,7 +9441,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             {
                 ftemp_nostack_sp80 = sub_GAME_7F080228(-1) * 0.3f;
             }
-#ifndef TARGET_N64
             if (g_portPadTankSteer != 0.0f)
             {   /* THE HULL, and only the hull: injected as this filter's own
                  * input, not through canNaturalTurn (which would let the mouse
@@ -8822,18 +9448,15 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                  * tank's weight is unchanged. */
                 ftemp_nostack_sp80 = g_portPadTankSteer * 0.3f;
             }
-#endif
 /* PORT: don't feed the mouse in here: this accumulator becomes speedtheta,
  * which drives both the hull (g_TankOrientationAngle) and the turret, so the
  * mouse would swing them together. Turret-only input is g_TankTurretTurn. */
 
-#ifndef TARGET_N64
             if (portSmoothOn())
             {
                 portLagStep(&g_TankTurnSpeed, TANKUPDATEROTATION_SCALE, ftemp_nostack_sp80, g_GlobalTimerDelta);
             }
             else
-#endif
             for (i_1=0; i_1<g_ClockTimer; i_1++)
             {
                 g_TankTurnSpeed = (TANKUPDATEROTATION_SCALE * g_TankTurnSpeed) + ftemp_nostack_sp80;
@@ -8846,13 +9469,10 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             g_CurrentPlayer->speedtheta = 0;
         }
 
-#ifndef TARGET_N64
         { /* GE_TANKDBG=1: once a second in a tank, print every yaw-ish input
            * alongside the hull angle (g_TankOrientationAngle) and turret angle
            * relative to the hull (g_TankTurretAngle), to show which input moves
            * what. */
-            extern char *getenv(const char *);
-            extern int printf(const char *, ...);
             static s32 tankdbg = -1;
             static s32 tankdbgtick;
 
@@ -8872,7 +9492,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                        (s32) g_CurrentPlayer->insightaimmode);
             }
         }
-#endif
     }
 
     if (moveData.detonating)
@@ -8882,9 +9501,7 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         trigger_remote_mine_detonation();
     }
 
-#ifndef TARGET_N64
     { /* Port suite prev/next weapon (joy_port.c) = the A-tap / A+Z paths */
-        extern s32 portJoyPortWeaponStep(void);
         s32 step = portJoyPortWeaponStep();
         if (step < 0)
         {
@@ -8895,13 +9512,20 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             moveData.weaponForwardOffset = 1;
         }
     }
-#endif
 
     canCycleWeapons = 1;
 
-    if ((getPlayerCount() >= 2) && (get_scenario() == 2) && (bondinvIsAliveWithFlag()))
+    if ((portRegimeCount() >= 2) && (get_scenario() == 2) && (bondinvIsAliveWithFlag()) && !portModeFlagWeapon())   /* PORT: Allow Weapons (game_modes.c) */
     {
         canCycleWeapons = 0;
+    }
+    {   /* PORT: nor Capture the Flag's carrier (game_modes.c) */
+        extern s32 portModeCtfCarrying(s32 seat);
+
+        if (portModeCtfCarrying(get_cur_playernum()))
+        {
+            canCycleWeapons = 0;
+        }
     }
 
     if (canCycleWeapons)
@@ -8926,42 +9550,38 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         g_CurrentPlayer->controldef = CONTROLLER_CONFIG_KISSY;
     }
 
-#ifndef TARGET_N64
     /* MOUSE aim-mode crosshair: the stick positions the crosshair absolutely,
      * but a mouse is relative, so accumulate its deltas into a persistent
-     * offset clamped to the stick's reach and clear it when aim mode ends
-     * (player 1 only). */
-    if (get_cur_playernum() != 0)
-    {
-        /* MP: the swivel accumulators belong to player 1 (the mouse owner);
-         * the pad players' ticks must not zero them through the reset arm
-         * below, or P1's crosshair collapses. */
-    }
-    else if (g_CurrentPlayer->controldef != CONTROLLER_CONFIG_KISSY || !moveData.canManualAim
+     * offset clamped to the stick's reach and clear it when aim mode ends.
+     * Per player: a player 2-4's own mouse or pad gyro lands in its own
+     * accumulator (a pad-only player's stays 0, so its aim is vanilla). */
+    if (g_CurrentPlayer->controldef != CONTROLLER_CONFIG_KISSY || !moveData.canManualAim
         || portAimLockActive()) /* AIM LOCK: the mouse never reaches the crosshair */
     {
-        g_bondviewMouseSwivelX = 0.0f;
-        g_bondviewMouseSwivelY = 0.0f;
-        g_bondviewAimSwivelPosX = 0.0f;
-        g_bondviewAimSwivelPosY = 0.0f;
-        g_bondviewAimSeeded = 0;
-        g_bondviewAimMouseMoved = 0;
+        g_bondviewMouseSwivelX[get_cur_playernum()] = 0.0f;
+        g_bondviewMouseSwivelY[get_cur_playernum()] = 0.0f;
+        g_bondviewGyroSwivelX[get_cur_playernum()] = 0.0f;
+        g_bondviewGyroSwivelY[get_cur_playernum()] = 0.0f;
+        g_bondviewAimSwivelPosX[get_cur_playernum()] = 0.0f;
+        g_bondviewAimSwivelPosY[get_cur_playernum()] = 0.0f;
+        g_bondviewAimSeeded[get_cur_playernum()] = 0;
+        g_bondviewAimMouseMoved[get_cur_playernum()] = 0;
         /* who swayed the gun: the mouse, or the stick / pad look stick /
          * keyboard turn (speedtheta, speedverta), whichever turned last */
         if (g_portMouseYawDeg != 0.0f || g_portMousePitchDeg != 0.0f
             || moveData.freeLookDx != 0.0f || moveData.freeLookDy != 0.0f)
         {
-            g_bondviewSwayFromMouse = 1;
+            g_bondviewSwayFromMouse[get_cur_playernum()] = 1;
         }
         else if (g_CurrentPlayer->speedtheta != 0.0f || g_CurrentPlayer->speedverta != 0.0f
                  || g_portPadLookYawDeg != 0.0f || g_portPadLookPitchDeg != 0.0f)
         {
-            g_bondviewSwayFromMouse = 0;
+            g_bondviewSwayFromMouse[get_cur_playernum()] = 0;
         }
     }
     else
     {
-    if (!g_bondviewAimSeeded)
+    if (!g_bondviewAimSeeded[get_cur_playernum()])
     {
         /* AIM ENTRY: seed the mouse offset with the turn that holds the gun
          * where it currently points (pos*(1-d), from gunfire.c's sway filter),
@@ -8970,10 +9590,9 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
          * Only when the mouse did the looking: after a pad or keyboard turn
          * the sight glides back to the centre as in vanilla, and so does an
          * axis Auto-Aim was steering, since aiming drops the lock. */
-        extern s32 get_is_ramrom_flag(void); /* a demo replays an N64 pad */
 
-        g_bondviewAimSeeded = 1;
-        if (g_portMouseDirect && g_bondviewSwayFromMouse && get_is_ramrom_flag() == 0)
+        g_bondviewAimSeeded[get_cur_playernum()] = 1;
+        if (g_portMouseDirect && g_bondviewSwayFromMouse[get_cur_playernum()] && get_is_ramrom_flag() == 0)
         {
             f32 d = g_CurrentPlayer->guncrossdamp;
             s32 autoGun = bondwalkItemCheckBitflags(getCurrentPlayerWeaponId(GUNRIGHT), WEAPONSTATBITFLAG_HAS_AUTO_AIM);
@@ -8983,19 +9602,37 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 if (!portTankTurretWeaponHeld()
                     && !(autoGun && g_CurrentPlayer->autoaim_target_x && currentPlayerGetXAutoAimEnabledRedirect()))
                 {
-                    g_bondviewMouseSwivelX = g_CurrentPlayer->crosshair_x_pos * (1.0f - d);
+                    g_bondviewMouseSwivelX[get_cur_playernum()] = g_CurrentPlayer->crosshair_x_pos * (1.0f - d);
                 }
                 if (!(autoGun && g_CurrentPlayer->autoaim_target_y && currentPlayerGetYAutoAimEnabledRedirect()))
                 {
-                    g_bondviewMouseSwivelY = g_CurrentPlayer->crosshair_y_pos * (1.0f - d);
+                    g_bondviewMouseSwivelY[get_cur_playernum()] = g_CurrentPlayer->crosshair_y_pos * (1.0f - d);
                 }
             }
         }
     }
-    if (moveData.freeLookDx != 0.0f || moveData.freeLookDy != 0.0f
-             || g_portMouseYawDeg != 0.0f || g_portMousePitchDeg != 0.0f)
+    /* the mouse's own degrees: the gyro's share goes to its own offset
+     * below, so a gyro never claims the aim session for the mouse (that
+     * made the stick snap instead of glide and fight the gyro offset) */
+    const f32 mouseYawDeg = g_portMouseYawDeg - g_portGyroYawDeg;
+    const f32 mousePitchDeg = g_portMousePitchDeg - g_portGyroPitchDeg;
+
+    if (g_portMouseDirect && (g_portGyroYawDeg != 0.0f || g_portGyroPitchDeg != 0.0f))
     {
-        g_bondviewAimMouseMoved = 1; /* from here on the mouse owns this aim session */
+        /* GYRO: same degrees-to-crosshair rate as the mouse (mouse_sens_aim
+         * scales both); the tank turret owns X as for the mouse */
+        f32 gscale = AIM_CROSSHAIR_PER_DEG * portInputMouseAimScale();
+
+        if (!portTankTurretWeaponHeld())
+        {
+            g_bondviewGyroSwivelX[get_cur_playernum()] += g_portGyroYawDeg * gscale;
+        }
+        g_bondviewGyroSwivelY[get_cur_playernum()] -= g_portGyroPitchDeg * gscale * portAimIsoY();
+    }
+    if (moveData.freeLookDx != 0.0f || moveData.freeLookDy != 0.0f
+             || mouseYawDeg != 0.0f || mousePitchDeg != 0.0f)
+    {
+        g_bondviewAimMouseMoved[get_cur_playernum()] = 1; /* from here on the mouse owns this aim session */
 
         /* AIM-MODE CROSSHAIR SPEED: matched to the 1964 injector (full reach in
          * ~376 counts) so the crosshair crosses the screen in a deliberate
@@ -9005,7 +9642,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             /* midas.ini [input] mouse_sens_aim scales this independently of the
              * look sensitivity, since dragging a crosshair and rotating a
              * camera want different speeds. */
-            extern f32 portInputMouseAimScale(void);
             f32 aimscale = AIM_CROSSHAIR_PER_DEG * portInputMouseAimScale();
 
             /* TANK WEAPON: mouse X belongs to the turret (g_TankTurretTurn)
@@ -9013,39 +9649,38 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
              * in the tank aims as on foot. */
             if (!portTankTurretWeaponHeld())
             {
-                g_bondviewMouseSwivelX += g_portMouseYawDeg * aimscale;
+                g_bondviewMouseSwivelX[get_cur_playernum()] += mouseYawDeg * aimscale;
             }
-            g_bondviewMouseSwivelY -= g_portMousePitchDeg * aimscale * portAimIsoY(); /* same px per degree as X */
+            g_bondviewMouseSwivelY[get_cur_playernum()] -= mousePitchDeg * aimscale * portAimIsoY(); /* same px per degree as X */
         }
         else
         {
             if (!portTankTurretWeaponHeld())
             {
-                g_bondviewMouseSwivelX += moveData.freeLookDx * 0.3f;
+                g_bondviewMouseSwivelX[get_cur_playernum()] += moveData.freeLookDx * 0.3f;
             }
-            g_bondviewMouseSwivelY -= moveData.freeLookDy * 0.3f * portAimIsoY(); /* same px per degree as X */
+            g_bondviewMouseSwivelY[get_cur_playernum()] -= moveData.freeLookDy * 0.3f * portAimIsoY(); /* same px per degree as X */
         }
     }
-    else if (!g_bondviewAimMouseMoved
+    else if (!g_bondviewAimMouseMoved[get_cur_playernum()]
              && (moveData.controlStickXRaw != 0 || moveData.controlStickYRaw != 0))
     {
         /* PAD AIM: the entry seed makes the offset nonzero, which would send a
          * pad down the mouse's unfiltered snap path and make it jittery. Once
          * the stick takes over without the mouse, drop the seed so the pad
          * glides as in vanilla. */
-        g_bondviewMouseSwivelX = 0.0f;
-        g_bondviewMouseSwivelY = 0.0f;
+        g_bondviewMouseSwivelX[get_cur_playernum()] = 0.0f;
+        g_bondviewMouseSwivelY[get_cur_playernum()] = 0.0f;
     }
     { /* the reach clamp covers the seed as well as the accumulation */
         f32 reachx = 0.65f * portAimReachX(); /* wide mouse aim: window-edge reach */
 
-        if (g_bondviewMouseSwivelX >  reachx) g_bondviewMouseSwivelX =  reachx;
-        if (g_bondviewMouseSwivelX < -reachx) g_bondviewMouseSwivelX = -reachx;
+        if (g_bondviewMouseSwivelX[get_cur_playernum()] >  reachx) g_bondviewMouseSwivelX[get_cur_playernum()] =  reachx;
+        if (g_bondviewMouseSwivelX[get_cur_playernum()] < -reachx) g_bondviewMouseSwivelX[get_cur_playernum()] = -reachx;
     }
-    if (g_bondviewMouseSwivelY >  0.65f) g_bondviewMouseSwivelY =  0.65f;
-    if (g_bondviewMouseSwivelY < -0.65f) g_bondviewMouseSwivelY = -0.65f;
+    if (g_bondviewMouseSwivelY[get_cur_playernum()] >  0.65f) g_bondviewMouseSwivelY[get_cur_playernum()] =  0.65f;
+    if (g_bondviewMouseSwivelY[get_cur_playernum()] < -0.65f) g_bondviewMouseSwivelY[get_cur_playernum()] = -0.65f;
     }
-#endif
 
     if (g_CurrentPlayer->controldef == CONTROLLER_CONFIG_HONEY)
     {
@@ -9075,7 +9710,6 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             ftemp_nostack_sp78 = -g_CurrentPlayer->speedverta * 0.1f;
         }
 
-#ifndef TARGET_N64
         /* MOUSE GUN SWAY: in direct mode the mouse doesn't touch speedtheta /
          * speedverta, which the engine derives sway from, so convert this
          * tick's applied angle back into the equivalent rate and feed that.
@@ -9119,16 +9753,13 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 ftemp_nostack_sp78 -= (g_portPadLookPitchDeg / (g_GlobalTimerDelta * 3.5f)) * 0.1f;
             }
         }
-#endif
 
-#ifndef TARGET_N64
         { /* MOUSE gun-sway clamp, in every mode: mouse look makes speedtheta /
            * speedverta unbounded, so clamp the MANUAL feed to the stick's
            * envelope at the current FOV or fast turns swing the gun and its aim
            * ray beyond the 4:3 window. The AUTOAIM branch is bounded already
            * and must keep full authority (capping it broke auto-aim and
            * desynced a demo); only the low-pass below is legacy-only. */
-            extern s32 get_is_ramrom_flag(void);
             f32 stickmax = viGetFovY() / GE_DEFAULT_FOV; /* aim reach vs the base fov */
             f32 lim;
             s32 xAuto = moveData.canAutoAim
@@ -9158,7 +9789,7 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
              * makes replayed shots trail); accumulators track the live value
              * while bypassed so handoffs don't snap. */
             if (!g_portMouseDirect
-                && get_cur_playernum() == 0 && get_is_ramrom_flag() == 0)
+                && get_cur_playernum() == portLocalSeat() && get_is_ramrom_flag() == 0)
             {
                 f32 k = GUN_SWAY_LP_GAIN * g_GlobalTimerDelta;
                 if (k > 1.0f)
@@ -9202,60 +9833,13 @@ void bondviewProcessInput(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 }
             }
         }
-#endif
 
         sub_GAME_7F067F58(sp70, ftemp_nostack_sp78, MAX_AIMLOCK_SPEED_DEFAULT);
     }
     else if (g_CurrentPlayer->controldef == CONTROLLER_CONFIG_KISSY)
     {
         gunSetAimType(0);
-#ifdef TARGET_N64
-        sub_GAME_7F067FBC(((f32) moveData.controlStickXRaw * 0.65f) / 80.0f, ((f32) moveData.controlStickYRaw * 0.65f) / 80.0f);
-#else
-        { /* stick position + accumulated mouse offset, same clamp
-           * (MP: the mouse offset is player 1's - pad players get 0) */
-            f32 mswx = (get_cur_playernum() == 0) ? g_bondviewMouseSwivelX : 0.0f;
-            f32 mswy = (get_cur_playernum() == 0) ? g_bondviewMouseSwivelY : 0.0f;
-            f32 swx = (((f32) moveData.controlStickXRaw * 0.65f) / 80.0f) + mswx;
-            f32 swy = (((f32) moveData.controlStickYRaw * 0.65f) / 80.0f) + mswy;
-            f32 reachx = 0.65f * portAimReachX(); /* wide mouse aim: window-edge reach */
-            if (swx >  reachx) swx =  reachx;
-            if (swx < -reachx) swx = -reachx;
-            if (swy >  0.65f) swy =  0.65f;
-            if (swy < -0.65f) swy = -0.65f;
-            /* where the crosshair actually sits - drives the edge-turn
-             * injection early next tick (player 1's crosshair only - the
-             * edge-turn reader is gated the same way) */
-            if (get_cur_playernum() == 0)
-            {
-                g_bondviewAimSwivelPosX = swx;
-                g_bondviewAimSwivelPosY = swy;
-            }
-            /* DIRECT MOUSE: once the mouse has moved the crosshair this aim
-             * session, write the swivel to the crosshair outright instead of
-             * letting the CrosshairSpeed low-pass glide to it (see gunfire.c
-             * g_portAimCrosshairSnap); pure-stick aim keeps its glide. */
-            {
-                extern s32 g_portAimCrosshairSnap;
-
-                if (portAimLockActive())
-                {
-                    /* AIM LOCK: crosshair to the centre (the filter decays
-                     * there in ~140 ms); the stick turned the view above */
-                    swx = 0.0f;
-                    swy = 0.0f;
-                    g_bondviewAimSwivelPosX = 0.0f;
-                    g_bondviewAimSwivelPosY = 0.0f;
-                }
-                /* only the mouse snaps; the entry seed alone (pad aim, or
-                 * before the first mouse count) keeps the glide */
-                g_portAimCrosshairSnap = g_portMouseDirect && g_bondviewAimMouseMoved
-                    && (mswx != 0.0f || mswy != 0.0f);
-                sub_GAME_7F067FBC(swx, swy);
-                g_portAimCrosshairSnap = 0;
-            }
-        }
-#endif
+        portInputGunSwayKissy(&moveData);
     }
 }
 
@@ -9470,6 +10054,7 @@ void bondviewPlayerTickExplode(void)
 }
 
 
+
 /**
  * NTSC Address 0x7F084648.
  * NTSC-J address 0x7F084CF8.
@@ -9505,24 +10090,35 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     s32 use_stanHeight;
     f32 sp390;
 
-#ifndef TARGET_N64
     g_portBondFrozenTick = 0;
     { /* GE_KILLBOND=n (diag): kill player 1 on the n-th MoveBond tick so a
        * headless run can exercise the death sequence (mouse gates, red
        * screen, death cam) without a guard doing it. */
-        static long killat = -1;
+        static s32 killat = -1;
         static u32 ticks;
         if (killat < 0) {
-            extern char *getenv(const char *);
             const char *e = getenv("GE_KILLBOND");
-            killat = (e != NULL) ? atol(e) : 0;
+            killat = (e != NULL) ? (s32) atol(e) : 0;
         }
         ticks++;
-        if (killat > 0 && ticks == (u32) killat && get_cur_playernum() == 0) {
-            bondviewKillCurrentPlayer();
+        if (killat > 0 && ticks >= (u32) killat && getenv("GE_KILLALL") == NULL) {
+            /* GE_KILLSEAT=n (1 = player 1, the default): the player killed, once */
+            static s32 seat = -1, done;
+            if (seat < 0) { const char *e = getenv("GE_KILLSEAT"); seat = (e != NULL && atoi(e) > 0) ? atoi(e) - 1 : 0; }
+            if (!done && get_cur_playernum() == seat) { done = 1; bondviewKillCurrentPlayer(); }
+        }
+        { /* GE_KILLALL=n with it: the first n players instead, from that tick
+           * on, once each - hit as a guard hits (record_damage_kills, player
+           * -1), so the death is counted (Co-Op lives) */
+            static s32 all = -1;
+            static u8 done[MAX_PLAYER_COUNT];
+            if (all < 0) { const char *e = getenv("GE_KILLALL"); all = (e != NULL) ? atoi(e) : 0; }
+            if (all > 0 && killat > 0 && ticks >= (u32) killat && get_cur_playernum() < all && !done[get_cur_playernum()]) {
+                done[get_cur_playernum()] = 1;
+                record_damage_kills(1000.0f, 0.0f, 0.0f, -1, FALSE);
+            }
         }
     }
-#endif
     move_offset = g_DefaultMoveBondOffset;
 
     use_stanHeight = 0;
@@ -9557,9 +10153,7 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         bondviewPlayerStopAudioForPause();
     }
 
-#ifndef TARGET_N64
     portPauseBoxTick(); /* every tick, state 0 included, so the box always settles back to 0 */
-#endif
     if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0)
     {
         bondviewWatchAnimationTick();
@@ -9572,18 +10166,15 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     */
     if (g_PlayerIsInTank == 0)
     {
-#ifndef TARGET_N64
         { /* Port suite walk (joy_port.c): half speed, applied to the final
            * scalars so analog, C-button digital steps and controllers all
            * slow alike (the keyboard's WASD in style 1.2 is digital) */
-            extern s32 portJoyPortWalkActive(void);
             if (portJoyPortWalkActive())
             {
                 g_CurrentPlayer->speedforwards *= 0.5f;
                 g_CurrentPlayer->speedsideways *= 0.5f;
             }
         }
-#endif
         // This `if` block is Perfect Dark bwalkApplyCrouchSpeed.
         if (currentPlayerGetCrouchPos() == CROUCH_SQUAT)
         {
@@ -9852,13 +10443,11 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             ftemp += M_TAU_F;
         }
 
-#ifndef TARGET_N64
         if (portSmoothOn())
         {
             portLagStep(&g_TankTurretOrientationAngleDeg, TANKUPDATEROTATION_SCALE, ftemp, g_GlobalTimerDelta);
         }
         else
-#endif
         for (i_1=0; i_1<g_ClockTimer; i_1++)
         {
             g_TankTurretOrientationAngleDeg = ((TANKUPDATEROTATION_SCALE) * g_TankTurretOrientationAngleDeg) + ftemp;
@@ -9918,7 +10507,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             bondviewCalcUpdatePlayerCollision(&tank_move_offset, 1);
         }
 
-#ifndef TARGET_N64
         if (portSmoothOn())
         {
             /* this tick's turret input (already delta-scaled) as a rate,
@@ -9930,7 +10518,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             }
         }
         else
-#endif
         if (g_ClockTimer > 0) {
             for (i=0; i<g_ClockTimer; i++)
             {
@@ -9960,7 +10547,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     {
         stack_padding_9 = g_CurrentPlayer->vv_theta + (g_CurrentPlayer->speedtheta * g_GlobalTimerDelta * 3.5f);
 
-#ifndef TARGET_N64
         /* DIRECT MOUSE yaw (1964 model): the delta goes straight onto the camera
          * angle with no integration or damping; in a tank it goes to the turret
          * instead. NOT while aiming: then the mouse belongs to the crosshair
@@ -9982,8 +10568,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         { /* GE_AIMDBG=1 aim probe: print whether insightaimmode is set and
            * where the crosshair sits, on aim-state change plus a 1s heartbeat
            * while aiming. */
-            extern char *getenv(const char *);
-            extern int printf(const char *, ...);
             static s32 aimdbg = -1;
             static s32 lastaim = -1;
             static s32 lasttick;
@@ -10004,8 +10588,8 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                        "cross=(%.1f,%.1f) gunaim=(%.1f,%.1f) dx=%+.1f dy=%+.1f\n",
                        (s32) g_CurrentPlayer->insightaimmode, (s32) g_CurrentPlayer->controldef,
                        g_portMouseYawDeg, g_portMousePitchDeg,
-                       g_bondviewMouseSwivelX, g_bondviewMouseSwivelY,
-                       g_bondviewAimSwivelPosX, g_bondviewAimSwivelPosY,
+                       g_bondviewMouseSwivelX[get_cur_playernum()], g_bondviewMouseSwivelY[get_cur_playernum()],
+                       g_bondviewAimSwivelPosX[get_cur_playernum()], g_bondviewAimSwivelPosY[get_cur_playernum()],
                        g_CurrentPlayer->speedtheta, g_CurrentPlayer->speedverta,
                        g_CurrentPlayer->vv_theta,
                        g_CurrentPlayer->crosshair_angle.f[0], g_CurrentPlayer->crosshair_angle.f[1],
@@ -10014,7 +10598,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                        g_CurrentPlayer->field_FFC.y - g_CurrentPlayer->crosshair_angle.f[1]);
             }
         }
-#endif
 
         while (stack_padding_9 < 0.0f)
         {
@@ -10186,12 +10769,15 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             if (g_EnterTankAudioState == TANK_RUN_STATE_STARTING)
             {
                 g_EnterTankAudioState = TANK_RUN_STATE_RUNNING;
+                if (portTankSfxSeat()) /* the engine voices are one pair for the machine */
+                {
                 if ((g_TankSfxState[0] == NULL) && (lvlGetControlsLockedFlag() == 0))
                 {
                     sndPlaySfx(g_musicSfxBufferPtr, TRUCK_START_SFX, &g_TankSfxState[0]);
                 }
 
                 sndCreatePostEvent(g_TankSfxState[0], 8, 0x61A8);
+                }
                 g_TankEngineSfxVolume = 0x61A8;
             }
             /**
@@ -10205,7 +10791,10 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                 f32 tank_scaled_speedtheta;
                 f32 tank_vertical_angle;
 
-                tank_scaled_speedforwards = g_CurrentPlayer->speedforwards / TANK_MAX_SPEED;
+                {
+                    /* the engine sound's speed scale: this cart's `lui at` (cart-code.md Part 3) */
+                    tank_scaled_speedforwards = g_CurrentPlayer->speedforwards / romdataCodeLuiF32(0x7F0856A4u, 1, 0.001f, 1000000.0f, TANK_MAX_SPEED);
+                }
                 tank_scaled_speedtheta = g_CurrentPlayer->speedtheta / 0.3f;
 
                 if (tank_scaled_speedforwards < 0.0f)
@@ -10223,6 +10812,8 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     tank_engine_utilization_percent = tank_scaled_speedtheta;
                 }
 
+                if (portTankSfxSeat()) /* the engine voices are one pair for the machine */
+                {
                 if (tank_engine_utilization_percent > 0.0f)
                 {
                     if (tank_engine_utilization_percent > 1.0f)
@@ -10284,6 +10875,7 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
 
                     sndCreatePostEvent(g_TankSfxState[0], 8, g_TankEngineSfxVolume);
                 }
+                }
 
                 if (getCurrentPlayerWeaponId(GUNRIGHT) == ITEM_TANKSHELLS)
                 {
@@ -10306,13 +10898,11 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                     tank_vertical_angle = -0.087266468f;
                 }
 
-#ifndef TARGET_N64
                 if (portSmoothOn())
                 {
                     portLagStep(&g_TankTurretVerticalAngleRelated, TANKTURRETVERTICALANGLERELATED_SCALE, tank_vertical_angle, g_GlobalTimerDelta);
                 }
                 else
-#endif
                 for (i_3=0; i_3<g_ClockTimer; i_3++)
                 {
                     g_TankTurretVerticalAngleRelated = (TANKTURRETVERTICALANGLERELATED_SCALE * g_TankTurretVerticalAngleRelated) + tank_vertical_angle;
@@ -10404,6 +10994,11 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         f32 sp16C;
         f32 sp168;
 
+        /* on foot: fade the engine out - only the seat whose engine it is (a
+         * second player walking beside the tank cut the driver's engine on
+         * every one of its ticks) */
+        if (portTankSfxSeat())
+        {
         if ((g_TankSfxState[0] != NULL) && (sndGetPlayingState(g_TankSfxState[0]) != 0))
         {
             #if defined(VERSION_US)
@@ -10428,6 +11023,7 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         {
             sndDeactivate(g_TankSfxState[1]);
         }
+        }
 
 
         ftemp_7 = (g_BondMoveAnimationSetup[1].speedMultiplier * 0.5f  * g_GlobalTimerDelta);
@@ -10447,10 +11043,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
 
         if (dist >= 100.0f)
         {
-#ifdef TARGET_N64
-            sp220 *= 0.6f * 1.0f;
-            sp21C *= 0.6f * 1.0f;
-#else
             /* PORT: the 0.6 lean approach factor is applied per tick without
              * delta scaling, so the PC's faster ticks leaned ~2x too quickly;
              * delta-scale it as k = 1 - 0.4^(delta/ref) to match the console. */
@@ -10459,7 +11051,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             /* Explicit prototypes: the tree's IDO math.h hides its float
              * declarations from GCC, and an implicit powf returns garbage (lean
              * snapped in one frame); atof needs one for the same reason. */
-            extern float powf(float, float);
             /* 2.0 (the NTSC console's full-speed tick) makes a full lean take
              * 6 frames at 60fps instead of 7. */
             const f32 leanref = 2.0f;
@@ -10467,12 +11058,8 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             /* GE_LEANDBG=1: print the actual inputs while leaning. */
             {
                 static int leandbg = -1;
-                if (leandbg < 0) {
-                    extern char *getenv(const char *);
-                    leandbg = getenv("GE_LEANDBG") != NULL;
-                }
+                portEnvSet("GE_LEANDBG", &leandbg);
                 if (leandbg && g_CurrentPlayer->swaytarget != 0.0f) {
-                    extern int printf(const char *, ...);
                     printf("ge: lean delta=%.3f ref=%.3f k=%.3f off=(%.2f %.2f)\n",
                            g_GlobalTimerDelta, leanref, leank,
                            g_CurrentPlayer->swayoffset0, g_CurrentPlayer->swayoffset2);
@@ -10480,7 +11067,6 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
             }
             sp220 *= leank;
             sp21C *= leank;
-#endif
         }
 
         speedsideways = g_CurrentPlayer->speedsideways * MAX_SPEED_FACTOR;
@@ -10802,8 +11388,14 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
         sp138_tank_as_ObjectRecord = (struct  ObjectRecord*)g_PlayerTankProp->obj;
         sp130 = (struct ModelNode_BoundingBoxRecord *)((struct ModelNode *)sp138_tank_as_ObjectRecord->model->obj->Switches)->Child->Data;
 
-        sp140_tank_as_TankRecord->is_firing_tank = (getCurrentPlayerWeaponId(GUNRIGHT) == ITEM_TANKSHELLS)
-            && get_hands_firing_status(GUNRIGHT);
+        {
+            /* the compare is this cart's instruction (cart-code.md Part 3): stock
+             * `xori v1,v0,ITEM_TANKSHELLS`; 15 carts make it `addi v1,v0,32`
+             * (never true: the turret's firing flash is off) */
+            sp140_tank_as_TankRecord->is_firing_tank =
+                (romdataCodeAluImm(0x7F0864D0u, 0x38430000u | ITEM_TANKSHELLS, getCurrentPlayerWeaponId(GUNRIGHT)) == 0)
+                && get_hands_firing_status(GUNRIGHT);
+        }
 
         sp140_tank_as_TankRecord->turret_vertical_angle = g_TankTurretVerticalAngle;
         sp140_tank_as_TankRecord->turret_orientation_angle = g_TankTurretOrientationAngleRad;
@@ -10835,13 +11427,11 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
 
         sp140_tank_as_TankRecord->stan_y = stanGetPositionYValue(sp138_tank_as_ObjectRecord->prop->stan, spE4.f[0], spE4.f[2]);
 
-#ifndef TARGET_N64
         if (portSmoothOn())
         {
             portLagStep(&sp140_tank_as_TankRecord->unkD0, TANK_UNKD0_SCALE, sp140_tank_as_TankRecord->stan_y, g_GlobalTimerDelta);
         }
         else
-#endif
         for (i_4=0; i_4<g_ClockTimer; i_4++)
         {
             sp140_tank_as_TankRecord->unkD0 = (sp140_tank_as_TankRecord->unkD0 * TANK_UNKD0_SCALE) + sp140_tank_as_TankRecord->stan_y;
@@ -10902,6 +11492,7 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
 #endif
                             {
                                 sp6C->chrflags |= CHRFLAG_01000000;
+                                {
                                 if ((g_GlobalTickCount % 3) < 2)
                                 {
                                     chrobjSndCreatePostEventDefault(sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, CRUSHED_YELL_SFX, NULL), &prop->pos);
@@ -10909,6 +11500,7 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
                                 if ((g_GlobalTickCount % 3) > 0)
                                 {
                                     chrobjSndCreatePostEventDefault(sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, TANK_CRUSH_MAN_SFX, NULL), &prop->pos);
+                                }
                                 }
                             }
                         }
@@ -10961,6 +11553,52 @@ void MoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     }
 }
 
+/* MOVEBOND EDITS (romdata.c romdataServe, every cart load; docs/port/cart-
+ * code.md Part 3). MoveBond is the netplay-predicted player tick: the host
+ * and every client run it from the same commands, so it stays native C on
+ * all of them; a constant a cart edits in it is read off the cart (the same
+ * cart everywhere: identical on server and clients). Logged per cart: what
+ * is applied, and what the port does not run. */
+void portMoveBondFromCart(void)
+{
+    const s32 changed = portCartCodeWordsChanged(0x7F084648u, 0x7F086990u - 0x7F084648u);
+    s32 applied = 0;
+    u32 w;
+
+    if (changed <= 0)
+    {
+        return;
+    }
+    if (portCartCodeCartWord(0x7F0864D0u) != portCartCodeStockWord(0x7F0864D0u))
+    {
+        applied++;
+        portConLogf("ge: movebond: the tank's firing compare is this cart's (%08X): tank shells %s the turret's firing flash\n",
+                    portCartCodeCartWord(0x7F0864D0u), romdataCodeAluImm(0x7F0864D0u, 0x38430000u | ITEM_TANKSHELLS, ITEM_TANKSHELLS) == 0 ? "show" : "never show");
+    }
+    if (romdataCodeLuiF32(0x7F0856A4u, 1, 0.001f, 1000000.0f, TANK_MAX_SPEED) != TANK_MAX_SPEED)
+    {
+        applied++;
+        portConLogf("ge: movebond: the tank engine sound's speed scale is this cart's: %.1f (stock %.1f)\n",
+                    romdataCodeLuiF32(0x7F0856A4u, 1, 0.001f, 1000000.0f, TANK_MAX_SPEED), TANK_MAX_SPEED);
+    }
+    /* not run, said so: the tank sound ids read from the cart's own RAM (a
+     * vehicle its hook code sets up at tank entry: Goldfinger), a mask on
+     * the buttons Bond's input sees (the Compilation Pack frees the D-pad
+     * for its own code) */
+    w = portCartCodeCartWord(0x7F085668u);
+    if (w != portCartCodeStockWord(0x7F085668u) && (w >> 26) == 0x25u)
+    {
+        portConLogf("ge: movebond: this cart reads the tank sounds from its own RAM (set by its vehicle code at tank entry, which the port does not run) - stock tank sounds\n");
+    }
+    w = portCartCodeCartWord(0x7F084784u);
+    if (w != portCartCodeStockWord(0x7F084784u) && (w >> 26) == 0x0Cu)
+    {
+        portConLogf("ge: movebond: this cart masks the buttons Bond's input sees (andi %04X, for its own code, which the port does not run) - not applied\n",
+                    w & 0xFFFFu);
+    }
+    portConLogf("ge: movebond: %d word(s) of MoveBond differ from stock; %d edit(s) applied natively\n", changed, applied);
+}
+
 
 /**
  * US address 7F086990.
@@ -10975,29 +11613,63 @@ void bondviewFrozenMoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     struct StandTile *room_pointer_tile;
     struct coord3d stan_walk_start;
 
-#ifndef TARGET_N64
     /* MoveBond ticks it in play; the cutscenes run this instead. It carries
      * the classic pillars and the HUD slide (the intro's bottom-left text
      * rides it: frozen at Wide, it snapped back under the pillars), and the
      * pause box itself, which a mission aborted from the watch left at 1:
      * its pillars and bars then held through the next level's intro. */
     portPauseBoxTick();
-#endif
     property_pos = g_DefaultFrozenPlayerPos;
     property_pos2 = g_DefaultFrozenPlayerPos2;
     property_offset = g_DefaultFrozenPlayerOffset;
     offset = g_DefaultFrozenMoveOffset;
 
-#ifndef TARGET_N64
     g_portBondFrozenTick = 1;
-#endif
     bondviewPlayerTickDamageAndHealth();
     bondviewPlayerTickExplode();
-    bondviewProcessInput(0, 0, 0, 0);
+    if (portCutsceneActionsLive())
+    {   /* Cutscene Actions: this pad's shoot, use and weapon swap, nothing
+         * else (no stick, so Bond stays where the intro puts him) */
+        const u16 pass = portCutsceneActionButtons();
+
+        if (portCutsceneFireHarness())
+        {   /* held shoot, and one A tap (1.1: next weapon) half a second in */
+            static s32 frames = 0;
+
+            frames++;
+            if (portCutsceneFireHarness() == 2)
+            {
+                if ((frames % 20) < 3)
+                {
+                    buttons |= B_BUTTON;
+                }
+            }
+            else
+            {
+                buttons |= Z_TRIG;
+                if (frames >= 30 && frames < 34)
+                {
+                    buttons |= A_BUTTON;
+                }
+            }
+        }
+
+        bondviewProcessInput(0, 0, buttons & pass, oldbuttons & pass);
+    }
+    else
+    {
+        bondviewProcessInput(0, 0, 0, 0);
+    }
     bondviewApplyVertaTheta();
     bondviewMoveAnimationTick(0, 0, 0);
 
-    if ((g_ForceBondMoveOffset.f[0] != 0.0f) || (g_ForceBondMoveOffset.f[2] != 0.0f))
+    /* CO-OP: the forced walk is the global the level's script set for the
+     * player it was dealing with (Dam: the one at the bungee). Every frozen
+     * player ran it, so the teammates walked off with him, first person
+     * (Murk online: "when a client finished off the mission, the host
+     * started sliding forward"). */
+    if (((g_ForceBondMoveOffset.f[0] != 0.0f) || (g_ForceBondMoveOffset.f[2] != 0.0f))
+        && (!portCoopActive() || (g_PortForceMoveSeat < 0) || (g_PortForceMoveSeat == get_cur_playernum())))
     {
         offset.f[0] += g_ForceBondMoveOffset.f[0] * g_GlobalTimerDelta;
         offset.f[2] += g_ForceBondMoveOffset.f[2] * g_GlobalTimerDelta;
@@ -11021,8 +11693,40 @@ void bondviewFrozenMoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
     bondviewSetCurrentPlayerPosition(&property_pos, &property_pos2, &property_offset, room_pointer_tile, &stan_walk_start);
 }
 
+/* NETPLAY (net.c netPredictStep): 1 = a script holds this pawn - its tick is
+ * bondviewFrozenMoveBond (the control lock in first person, an exit camera),
+ * which takes no stick, so a replay must not walk it by its cmds */
+s32 portPawnScriptHeld(void)
+{
+    return ((g_CameraMode == CAMERAMODE_FP) && (is_timer_active == 0)) || (g_CameraMode == CAMERAMODE_POSEND);
+}
 
-#ifndef TARGET_N64
+/* ...and the movement bondviewFrozenMoveBond makes for it (its forced walk
+ * and the head anim's root motion), for the replay to step instead */
+void portPawnScriptHeldStep(void)
+{
+    struct coord3d offset = g_DefaultFrozenMoveOffset;
+
+    if (g_CameraMode == CAMERAMODE_POSEND)
+    {   /* an exit camera: the body chr places the player (cameramode 1, chrTick) */
+        return;
+    }
+    bondviewApplyVertaTheta();
+    bondviewMoveAnimationTick(0, 0, 0);
+    if (((g_ForceBondMoveOffset.f[0] != 0.0f) || (g_ForceBondMoveOffset.f[2] != 0.0f))
+        && (!portCoopActive() || (g_PortForceMoveSeat < 0) || (g_PortForceMoveSeat == get_cur_playernum())))
+    {
+        offset.f[0] += g_ForceBondMoveOffset.f[0] * g_GlobalTimerDelta;
+        offset.f[2] += g_ForceBondMoveOffset.f[2] * g_GlobalTimerDelta;
+    }
+    offset.f[0] += ((g_CurrentPlayer->headpos.f[2] * g_CurrentPlayer->field_488.theta_transform.f[0]) - (g_CurrentPlayer->headpos.f[0] * g_CurrentPlayer->field_488.theta_transform.f[2])) * g_GlobalTimerDelta;
+    offset.f[2] += ((g_CurrentPlayer->headpos.f[2] * g_CurrentPlayer->field_488.theta_transform.f[2]) + (g_CurrentPlayer->headpos.f[0] * g_CurrentPlayer->field_488.theta_transform.f[0])) * g_GlobalTimerDelta;
+    bondviewCalcUpdatePlayerCollision(&offset, 1);
+    bondviewUpdatePlayerY(0, 0.0f);
+    bondviewUpdatePlayerCollisionPositionFields();
+}
+
+
 /**
  * WIDESCREEN: keep the game's whole coordinate space 4:3 and widen ONLY the
  * projection aspect fed to guPerspectiveF (PD's model), so 2D stays put.
@@ -11033,9 +11737,6 @@ void bondviewFrozenMoveBond(s8 stick_x, s8 stick_y, u16 buttons, u16 oldbuttons)
  * pins 2D texrects to a centred 4:3 band (gfx_ge_aspect_pin; video.c decides
  * per frame from portSetSceneWide).
  */
-extern f32 portWideFactor(void);       /* windowAspect/(4:3), video.c; weak 1.0 headless */
-extern void portSetSceneWide(s32 wide); /* this frame renders a wide 3D view */
-#endif
 
 s16 getWidth320or440(void)
 {
@@ -11058,7 +11759,6 @@ s16 getHeight330or240(void)
     return SCREEN_HEIGHT;
 }
 
-#ifndef TARGET_N64
 /* FULL HEIGHT: the NTSC single-player viewport is 320x220 at y=10, an
  * overscan margin a CRT hid but a PC window shows as black bands. When active,
  * the full-screen viewport becomes all 240 lines at y=0; scissor, aspect and
@@ -11074,18 +11774,21 @@ s16 getHeight330or240(void)
  * above and below its old picture. */
 s32 portFullHeightActive(void)
 {
-    extern char *getenv(const char *);
-    extern s32 get_is_ramrom_flag(void);
     static s32 want = -1;
 
-    if (want < 0)
-    {
-        const char *e = getenv("GE_FULLHEIGHT");
-        want = !(e != NULL && e[0] == '0');
-    }
+    portEnvNot0("GE_FULLHEIGHT", &want);
     return want && get_is_ramrom_flag() == 0;
 }
-#endif
+
+/* SPLIT LAYOUT (player.c portSplitCell): a 3P split with [display]
+ * mp_3p_wide_top puts player 1 across the top, a 2P-sized view, and players
+ * 2 and 3 in the bottom quadrants. TRUE and the cell when that is in force. */
+static s32 portMp3pWideCell(s32 *x, s32 *y, s32 *w)
+{
+    s32 h;
+
+    return portViewPlayerCount() == 3 && portMp3pWideTop() && portSplitCell(get_cur_playernum(), x, y, w, &h);
+}
 
 s16 bondviewGetCurrentPlayerViewportWidth(void)
 {
@@ -11137,7 +11840,7 @@ s16 bondviewGetCurrentPlayerViewportHeight(void)
 
     if (getPlayerCount() >= 2)
     {
-#if !defined(TARGET_N64) && !defined(VERSION_EU)
+#if !defined(VERSION_EU)
         if (portFullHeightActive())
         {
             return (SCREEN_HEIGHT / 2) - 1; /* to the screen edge; the divider keeps its two lines */
@@ -11174,7 +11877,6 @@ s16 bondviewGetCurrentPlayerViewportHeight(void)
     }
     else
     {
-#ifndef TARGET_N64
         if (portFullHeightActive())
         {
             /* 240 NTSC in play (PAL is 272 = already full); the vanilla 220 once
@@ -11182,7 +11884,6 @@ s16 bondviewGetCurrentPlayerViewportHeight(void)
              * overlays, see portPauseBoxTick; no stepped viewport */
             return (portPauseBoxProgress() >= 0.98f) ? VIEWPORT_HEIGHT_DEFAULT : SCREEN_HEIGHT;
         }
-#endif
         return VIEWPORT_HEIGHT_DEFAULT;
     }
 }
@@ -11279,6 +11980,183 @@ s16 bondviewGetCurrentPlayerViewportUly(void)
     }
 }
 
+/* GE_EXITDBG=1: each player's tick - live or frozen, the camera mode, the
+ * cutscene owner, the control lock and the forced move (Co-Op exits) */
+s32 portExitDbgOn(void)
+{
+    static s32 on = -1;
+
+    return portEnvIs1("GE_EXITDBG", &on);
+}
+
+void portExitDbgNote(s32 kind, s32 a, s32 b)
+{
+    if (portExitDbgOn())
+    {
+        fprintf(stderr, "ge: exitdbg: %s (%d,%d) by p%d\n", (kind == 0) ? "controls locked" : "locked velocity",
+                (int) a, (int) b, get_cur_playernum());
+    }
+}
+
+static void portExitDbgTick(void)
+{
+    static u32 calls[MAX_PLAYER_COUNT];
+    static s32 last[MAX_PLAYER_COUNT] = { -1, -1, -1, -1,
+#if MAX_PLAYER_COUNT > 4
+        -1, -1, -1, -1
+#endif
+    };
+    const s32 p = get_cur_playernum();
+    s32 live, key;
+
+    if (!portExitDbgOn() || p < 0 || p >= MAX_PLAYER_COUNT || g_CurrentPlayer == NULL || g_CurrentPlayer->prop == NULL)
+    {
+        return;
+    }
+    live = (g_CameraMode == CAMERAMODE_NONE) || ((g_CameraMode == CAMERAMODE_FP) && (is_timer_active != 0))
+        || (g_CameraMode == CAMERAMODE_FADE_TO_TITLE);
+    {   /* each seat's control start (live) and camera mode changes, with the
+         * seat's cmd frame - the same number on the host and the owner */
+        static s32 waslive[MAX_PLAYER_COUNT] = { -1, -1, -1, -1,
+#if MAX_PLAYER_COUNT > 4
+        -1, -1, -1, -1
+#endif
+    };
+        static s32 wascam[MAX_PLAYER_COUNT] = { -1, -1, -1, -1,
+#if MAX_PLAYER_COUNT > 4
+        -1, -1, -1, -1
+#endif
+    };
+        const u32 cf = 0;
+
+        if (live != waslive[p] || (s32) g_CameraMode != wascam[p])
+        {
+            fprintf(stderr, "ge: exitdbg: seat p%d live %d cam %d at seat cf %u\n", p, live, (int) g_CameraMode, cf);
+            waslive[p] = live;
+            wascam[p] = g_CameraMode;
+        }
+    }
+    key = live | (g_CameraMode << 1) | (is_timer_active << 6) | (g_PortCoopCutOwner << 7)
+        | ((g_ForceBondMoveOffset.f[2] != 0.0f) << 10);
+    {   /* GE_TELEPORT=seat,x,y,z,n (harness, the host): at that player's n-th
+         * live tick, put the pawn at (x y z) - the snapshot carries it */
+        static s32 tp = -1, tpseat, tpn;
+        static f32 tpx, tpy, tpz;
+        static u32 livecount[MAX_PLAYER_COUNT];
+
+        if (tp < 0)
+        {
+            const char *e = getenv("GE_TELEPORT");
+
+            tp = (e != NULL && sscanf(e, "%d,%f,%f,%f,%d", &tpseat, &tpx, &tpy, &tpz, &tpn) == 5) ? 1 : 0;
+            if (tp == 1 && tpx == -99999.0f && tpy >= 0.0f && tpy < 2000.0f)
+            {   /* x = -99999: y is a pad number, its position */
+                const PadRecord *tpad = &g_CurrentSetup.pads[(s32) tpy];
+
+                tpx = tpad->pos.f[0];
+                tpy = tpad->pos.f[1];
+                tpz = tpad->pos.f[2];
+            }
+        }
+        if (tp == 1 && p == tpseat && live && ++livecount[p] == (u32) tpn)
+        {
+            struct coord3d pos;
+            StandTile *stan;
+            f32 h;
+
+            pos.f[0] = tpx;
+            pos.f[1] = tpy;
+            pos.f[2] = tpz;
+            stan = (StandTile *) sub_GAME_7F0AFB78(&pos.f[0], &pos.f[1], &pos.f[2], 30.0f);
+            if (stan != NULL)
+            {
+                walkTilesBetweenPoints_NoCallback(&stan, pos.f[0], pos.f[2], tpx, tpz);
+            }
+            if (stan != NULL)
+            {
+                pos.f[0] = tpx;
+                pos.f[2] = tpz;
+                h = bondviewYPositionRelated(stan, pos.f[0], pos.f[2]);
+                pos.f[1] = g_CurrentPlayer->eyeheight + h;
+                g_CurrentPlayer->field_70 = h;
+                g_CurrentPlayer->stanHeight = h;
+                g_CurrentPlayer->field_6C = h / 0.17000002f;
+                change_player_pos_to_target(&g_CurrentPlayer->field_488, &pos, stan);
+                g_CurrentPlayer->prop->pos = g_CurrentPlayer->bondprevpos = pos;
+                g_CurrentPlayer->prop->stan = stan;
+                bondviewUpdatePlayerRoom(g_CurrentPlayer);
+            }
+            fprintf(stderr, "ge: exitdbg: teleport p%d to (%.0f %.0f %.0f) stan=%p\n", p, pos.f[0], pos.f[1], pos.f[2], (void *) stan);
+            tp = 2;
+        }
+    }
+    {   /* GE_EQUIPAT=seat,item,n (harness, the machine that owns the seat): at
+         * that player's n-th live tick, switch the right hand to item
+         * (seat -1: every seat - a host's copies hold what their owners do) */
+        static s32 eq = -1, eqseat, eqitem, eqn;
+        static u32 eqcount[MAX_PLAYER_COUNT];
+
+        if (eq < 0)
+        {
+            const char *e = getenv("GE_EQUIPAT");
+
+            eq = (e != NULL && sscanf(e, "%d,%d,%d", &eqseat, &eqitem, &eqn) == 3) ? 1 : 0;
+        }
+        if (eq == 1 && (p == eqseat || eqseat < 0) && live && ++eqcount[p] == (u32) eqn)
+        {
+            if (eqitem < 0)
+            {   /* item < 0: switch to -item through the switch machine (as
+                 * the A cycle does), no inventory change */
+                currentPlayerEquipWeaponWrapper(GUNRIGHT, -eqitem);
+            }
+            else
+            {
+            if (eqitem != ITEM_UNARMED && !bondinvHasInvItem(eqitem))
+            {
+                bondinvAddInvItem(eqitem);
+            }
+            currentPlayerUnEquipWeaponWrapper(GUNRIGHT, eqitem);
+            }
+            fprintf(stderr, "ge: exitdbg: p%d equips item %d\n", p, eqitem);
+            eq = (eqseat < 0) ? 1 : 2;
+        }
+    }
+    if ((calls[p]++ % 30) == 0 || key != last[p])
+    {
+        fprintf(stderr, "ge: exitdbg: n=%u p=%d live=%d cam=%d owner=%d timer=%d force=(%.1f,%.1f) pos=(%.0f %.0f %.0f) col=(%.0f %.0f)\n",
+                calls[p] - 1, p, live, (int) g_CameraMode, (int) g_PortCoopCutOwner, (int) is_timer_active,
+                g_ForceBondMoveOffset.f[0], g_ForceBondMoveOffset.f[2],
+                g_CurrentPlayer->prop->pos.f[0], g_CurrentPlayer->prop->pos.f[1], g_CurrentPlayer->prop->pos.f[2],
+                g_CurrentPlayer->field_488.collision_position.f[0], g_CurrentPlayer->field_488.collision_position.f[2]);
+        if (portCoopActive())
+        {   /* every player's body: hidden, and what it holds (the exit cinema's gun) */
+            s32 i, h;
+
+            for (i = 0; i < getPlayerCount(); i++)
+            {
+                const struct player *pl = g_playerPointers[i];
+                const ChrRecord *bc = (pl != NULL && pl->prop != NULL) ? pl->prop->chr : NULL;
+
+                if (bc == NULL)
+                {
+                    continue;
+                }
+                for (h = 0; h < 2; h++)
+                {
+                    const PropRecord *wp = bc->weapons_held[h];
+
+                    fprintf(stderr, "ge: exitdbg:   body p%d hand%d wep=%d handitem=%d held=%s obj=%d propflags=0x%x objflags=0x%x hidden=%d chrhidden=0x%x\n",
+                            i, h, (int) pl->hands[h].weaponnum, (int) pl->hand_item[h], wp ? "yes" : "no",
+                            (wp && wp->obj) ? (int) wp->obj->obj : -1, wp ? (unsigned) wp->flags : 0u,
+                            (wp && wp->obj) ? (unsigned) wp->obj->flags : 0u,
+                            (bc->chrflags & CHRFLAG_HIDDEN) ? 1 : 0, (unsigned) bc->hidden);
+                }
+            }
+        }
+    }
+    last[p] = key;
+}
+
 /**
  * Sets/updates viewport for player.
  * Refreshes autoaim setting.
@@ -11357,18 +12235,6 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
 
 #else
 
-#ifdef TARGET_N64
-    if (get_screen_ratio() == SCREEN_RATIO_16_9)
-    {
-        set_cur_player_aspect(((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight()) * 0.75f * WIDESCREEN_ASPECT);
-        viSetAspect(((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight()) * 0.75f * WIDESCREEN_ASPECT);
-    }
-    else
-    {
-        set_cur_player_aspect((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight());
-        viSetAspect((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight());
-    }
-#else
     { /* WIDESCREEN: widen the projection aspect only (the coordinate space
        * stays 4:3 and the interpreter expands the 3D to the window); watch
        * frames render wide too, with bondviewRenderWatch widening its
@@ -11380,8 +12246,7 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
 
         {   /* PILLARBOX (video.c portSetScenePillar): an MP gameplay frame asks
              * for the centred 4:3 - set before the wide factor, which then reads 1 */
-            extern void portSetScenePillar(s32 on);
-            portSetScenePillar(getPlayerCount() >= 2);
+            portSetScenePillar(portRegimeCount() >= 2);
         }
         wf = portWideFactor();
 
@@ -11405,9 +12270,12 @@ void bondviewMovePlayerUpdateViewport(s8 stick_x, s8 stick_y, u16 buttons)
             s32 mp = getPlayerCount() >= 3 && !portMpPinActive();
             portSetSceneMp(mp);
             g_bondviewSceneWideFactor = mp ? 1.0f : wf; /* aim pin/unpin helpers follow the real presentation */
+            if (get_cur_playernum() >= 0 && get_cur_playernum() < MAX_PLAYER_COUNT)
+            {   /* ...and per player, for its render pass (portSceneWideRestore) */
+                g_portSceneWideByPlayer[get_cur_playernum()] = g_bondviewSceneWideFactor;
+            }
         }
     }
-#endif
 #endif
 
     set_cur_player_screen_size( bondviewGetCurrentPlayerViewportWidth(), bondviewGetCurrentPlayerViewportHeight());
@@ -11553,9 +12421,34 @@ void bondviewUpdateCameraMatrices(coord3d* cam_pos, coord3d* cam_look_dir, coord
     Mtxf sp60;
     s32 j;
     s32 i;
+    coord3d orthopos, ortholook, orthoup;   /* PORT: GE_ORTHO's camera (harness_ortho.c) */
+    extern s32 portOrthoActive(void);
+    extern void portOrthoCamera(coord3d *pos, coord3d *look, coord3d *up);
+
+    if (portOrthoActive())
+    {   /* a top-down map capture: the caller's camera stays as it is */
+        portOrthoCamera(&orthopos, &ortholook, &orthoup);
+        cam_pos = &orthopos;
+        cam_look_dir = &ortholook;
+        cam_up = &orthoup;
+    }
 
     i = bondviewGetCurrentPlayersRoom();
+    if (portOrthoActive())
+    {   /* GE_ORTHO: the reference room is the one nearest the capture's eye, so
+         * the rooms of the frame stay inside the s15.16 range about it */
+        extern s32 portOrthoNearestRoom(f32 x, f32 z);
+
+        i = portOrthoNearestRoom(orthopos.x, orthopos.z);
+    }
     bondviewUpdateCurrentRoomPosition(i);
+
+    if (portOrthoActive())
+    {   /* GE_ORTHO: a capture runs in world units - bg.c sets the level's
+         * visibility scale to 1 at load (eye AND room matrices); this keeps
+         * the eye's scale 1 should anything set it after load */
+        D_800364CC = 1.0f;
+    }
 
     g_CurrentPlayer->field_5C = dynAllocateMatrix();
     g_CurrentPlayer->field_60 = dynAllocateMatrix();
@@ -11756,7 +12649,7 @@ void bondviewSelectCuff(Model *model, ModelFileHeader *header, s32 switchindex)
 
     local = fileGetBondForCurrentFolder();
     switches = header->Switches;
-    offset = switchindex << 2;
+    offset = switchindex * (s32) sizeof(ModelNode *); /* PORT: Switches[] holds pointers, 8 bytes on 64-bit */
 
     if (1);
 
@@ -11853,9 +12746,7 @@ void bondviewSelectCuff(Model *model, ModelFileHeader *header, s32 switchindex)
 /**
  * Address: 7F087E74
  */
-#ifndef TARGET_N64
 static s32 g_portWatchDbgArm;   /* GE_WATCHDBG overlay: bondviewRenderWatch drew the arm this frame */
-#endif
 Gfx *bondviewRenderWatch(Gfx *gdl)
 {
     ModelRenderData renderdata;
@@ -11879,7 +12770,6 @@ Gfx *bondviewRenderWatch(Gfx *gdl)
         goto end;
     }
  
-#ifndef TARGET_N64
     /* ARM AT REST: the watch arm's rest pose sits beyond the N64's 4:3 screen
      * at the bottom-left, invisible on N64 but a one-frame sleeve corner in a
      * wide window, so don't render the arm while its animation is at rest. */
@@ -11889,20 +12779,19 @@ Gfx *bondviewRenderWatch(Gfx *gdl)
     {
         static f32 wr_thresh = -1.0f;
         if (wr_thresh < 0.0f) { const char *e = getenv("GE_WATCHREST"); wr_thresh = (e && *e) ? (f32) atoi(e) / 10.0f : 5.0f; }
-        if (getPlayerCount() == 1
+        if (portRegimeCount() == 1
             && (g_CurrentPlayer->step_in_view_watch_animation == 0
                 || (g_CurrentPlayer->step_in_view_watch_animation != 3 && g_CurrentPlayer->pause_animation_counter < wr_thresh)))
         {
             goto end;
         }
     }
-#endif
     g_portWatchDbgArm = 1; /* GE_WATCHDBG: arm submitted this frame */
     renderdata = D_8003683C;
     watchpos = ZeroCoordWatchPos;
     objheader = get_ptr_itemheader_in_hand(GUNLEFT);
     nodepos = (f32 *) objheader->Switches[3];
-    rwdata = modelGetNodeRwData((Model *) (&g_CurrentPlayer->something_with_watch_object_instance), (ModelNode *) nodepos);
+    rwdata = modelGetNodeRwData(PLAYER_WATCH_MODEL(g_CurrentPlayer), (ModelNode *) nodepos);
     perspmtx = dynAllocateMatrix();
     {
         f32 waspect;
@@ -11911,18 +12800,13 @@ Gfx *bondviewRenderWatch(Gfx *gdl)
 #else
         waspect = 1.4545455f;
 #endif
-#ifndef TARGET_N64
         /* WIDESCREEN: watch (pause) frames render wide like gameplay. Widening
          * the authored aspect keeps the watch the same size on screen, so the
          * pinned menu 2D still sits on the watch face. */
         waspect *= g_bondviewSceneWideFactor;
         {   /* Weapon FOV: the arm raises at the gun's FOV, ending on the face as before */
-            extern f32 gunWeaponFovY(f32 fovy); /* gunfire.c */
             guPerspective(perspmtx, &perspNorm, gunWeaponFovY(g_CurrentPlayer->zoominfovy), waspect, 10.0f, 300.0f, 1.0f);
         }
-#else
-        guPerspective(perspmtx, &perspNorm, g_CurrentPlayer->zoominfovy, waspect, 10.0f, 300.0f, 1.0f);
-#endif
     }
  
     gSPMatrix(gdl++, OS_PHYSICAL_TO_K0((u32) perspmtx), G_MTX_NOPUSH | G_MTX_LOAD | G_MTX_PROJECTION);
@@ -11959,10 +12843,10 @@ Gfx *bondviewRenderWatch(Gfx *gdl)
         matrix_4x4_set_position_and_rotation_around_y(watchpos.f, (360.0f - g_CurrentPlayer->vv_theta) * 0.017453292f, &watchmtx);
         matrix_4x4_multiply_homogeneous_in_place(camGetWorldToScreenMtxf(), &watchmtx);
         matrices = dynAllocate(objheader->numMatrices << 6);
-        bondviewSelectCuff((Model *) (&g_CurrentPlayer->something_with_watch_object_instance), objheader, 4);
+        bondviewSelectCuff(PLAYER_WATCH_MODEL(g_CurrentPlayer), objheader, 4);
         renderdata.basemtx = &watchmtx;
         renderdata.mtxlist = matrices;
-        subcalcmatrices(&renderdata, (Model *) (&g_CurrentPlayer->something_with_watch_object_instance));
+        subcalcmatrices(&renderdata, PLAYER_WATCH_MODEL(g_CurrentPlayer));
         nodepos = (f32 *) objheader->Switches[0]->Data;
         time = watch_time_0;
         t = g_CurrentPlayer->pause_watch_related_adjust / 20.0f;
@@ -12031,14 +12915,13 @@ Gfx *bondviewRenderWatch(Gfx *gdl)
             renderdata.envcolour.word = g_CurrentPlayer->tileColor.a | (((g_CurrentPlayer->tileColor.r << 24) | (g_CurrentPlayer->tileColor.g << 16)) | (g_CurrentPlayer->tileColor.b << 8));
         }
     
-        subdraw(&renderdata, (Model *) (&g_CurrentPlayer->something_with_watch_object_instance));
+        subdraw(&renderdata, PLAYER_WATCH_MODEL(g_CurrentPlayer));
         gdl = renderdata.gdl;
         nodepos2 = (f32 *) objheader->Switches[2]->Data;
         finalmtx = dynAllocateMatrix();
         matrix_4x4_set_identity_and_position((coord3d *) nodepos2, &handmtx);
         matrix_4x4_multiply_in_place(matrices, &handmtx);
         matrix_4x4_7F058C64();
-#ifndef TARGET_N64
         g_portWatchHandMtx = handmtx;              /* portWatchProjectFace */
         g_portWatchFovy = g_CurrentPlayer->zoominfovy;
 #if defined(VERSION_EU)
@@ -12046,12 +12929,11 @@ Gfx *bondviewRenderWatch(Gfx *gdl)
 #else
         g_portWatchAspect = 1.4545455f;            /* authored 4:3 aspect: hit-test in band space */
 #endif
-#endif
         matrix_4x4_f32_to_s32(&handmtx, finalmtx);
         matrix_4x4_7F058C88();
         gdl = draw_watch_current_page(gdl, finalmtx, (g_CurrentPlayer->watch_animation_state == 5) || (g_CurrentPlayer->watch_animation_state == 12));
         matrix_4x4_7F058C64();
-        bondviewTransformManyPosToViewMatrix(g_CurrentPlayer->field_23C, objheader->numMatrices);
+        bondviewTransformManyPosToViewMatrix(PLAYER_WATCH_MODEL(g_CurrentPlayer)->render_pos, objheader->numMatrices); /* field_23C: the watch Model's render_pos */
         matrix_4x4_7F058C88();
     }
  
@@ -12185,7 +13067,380 @@ Gfx *bondviewRenderGaugeBars(Gfx *gdl)
 }
 
 
-#ifndef TARGET_N64
+/* A SPECTATOR'S GAUGE (game_specmenu.c specmenuVitalsRender; Murk 2026-12-04:
+ * "two vertical bars on the left side of the viewport that show the current
+ * HP and Armor", "quadrants to match the vanilla HP bars", "two vertical
+ * quadrant bars"). Rare's health and armor gauges, straightened: each arc's
+ * own segments - five small then three large, bottom to top, as
+ * buildGaugeBarDL cuts them - with the colours, shading and fill that
+ * hudMakeDamageSegments gives them (an empty segment is the faint one, the
+ * part-filled one fades), laid up a straight vertical bar instead of round
+ * the arc. Health on the left, armor beside it, at the view's left edge, half
+ * way up, always on; the big arcs still come up on damage as the player sees
+ * them. Its own vertices (a seat each): the big arcs' live in the player
+ * struct and may be drawn the same frame.
+ * The ortho's extents are 1 / scale of the view's and its left edge sits
+ * just left of the health bar, so the pair hugs the view's true left edge at
+ * any window shape (triangles are not pinned to the 4:3 band); the x extent
+ * follows the view's own shape, so a half or a quadrant draws the bars as
+ * wide for their height as a solo view does. */
+#define SPEC_GAUGE_PAIRS  23      /* hudMakeDamageSegments: vertex pairs up the bar */
+#define SPEC_GAUGE_HALF   480     /* the bar's half height, gauge units (the arcs reach about 526) */
+#define SPEC_GAUGE_WIDE   104     /* a bar's width: the arcs' own thickness */
+#define SPEC_GAUGE_GAP    46      /* between the two bars */
+#define SPEC_GAUGE_EDGE   70      /* the view's left edge to the health bar */
+
+static struct damage_display_val s_SpecGauge[MAX_PLAYER_COUNT][2][SPEC_GAUGE_PAIRS * 2];
+
+Gfx *portSpecGaugeRender(Gfx *gdl, f32 scale)
+{
+    const s32 pn = get_cur_playernum();
+    const f32 shape = ((f32) bondviewGetCurrentPlayerViewportWidth() / (f32) bondviewGetCurrentPlayerViewportHeight())
+                    / (320.0f / 220.0f);
+    const f32 halfw = 800.0f * D_800364CC * portFrameWideFactor() * shape / scale;
+    const f32 halfh = 600.0f * D_800364CC / scale;
+    const f32 left = -(f32) SPEC_GAUGE_EDGE * D_800364CC;
+    Mtx *lookatmtx;
+    Mtx *orthomtx;
+    Mtxf lookatmtxf;
+    s32 bar;
+    s32 i;
+
+    if (pn < 0 || pn >= MAX_PLAYER_COUNT)
+    {
+        return gdl;
+    }
+    for (bar = 0; bar < 2; bar++)
+    {   /* 0 health, 1 armor: Rare's colours and fill, then up a straight line */
+        struct damage_display_val *v = s_SpecGauge[pn][bar];
+        f32 value = g_CurrentPlayer->bonddead ? 0.0f : bar ? g_CurrentPlayer->bondarmour : g_CurrentPlayer->bondhealth;
+        const s32 x0 = bar * (SPEC_GAUGE_WIDE + SPEC_GAUGE_GAP);
+
+        value = (value < 0.0f) ? 0.0f : value;
+        hudMakeDamageSegments(v, SPEC_GAUGE_PAIRS * 2, bar ? 1 : -1, value);
+        for (i = 0; i < SPEC_GAUGE_PAIRS; i++)
+        {   /* pair 0 is the bottom (the gauge's up is -z) */
+            const s16 z = (s16) (SPEC_GAUGE_HALF - (i * 2 * SPEC_GAUGE_HALF) / (SPEC_GAUGE_PAIRS - 1));
+
+            v[i * 2].pos.x = (s16) x0;
+            v[i * 2].pos.z = z;
+            v[i * 2 + 1].pos.x = (s16) (x0 + SPEC_GAUGE_WIDE);
+            v[i * 2 + 1].pos.z = z;
+        }
+    }
+
+    lookatmtx = dynAllocateMatrix();
+    orthomtx = dynAllocateMatrix();
+    guOrtho(orthomtx, left, left + 2.0f * halfw, -halfh, halfh, -100.0f, 1000.0f, 1.0f);
+    gSPMatrix(gdl++, osVirtualToPhysical(orthomtx), G_MTX_PROJECTION | G_MTX_LOAD | G_MTX_NOPUSH);
+    matrix_4x4_set_lookat_target(
+        &lookatmtxf,
+        0.0f, 500.0f, 0.0f,
+        0.0f, 0.0f,   0.0f,
+        0.0f, 0.0f,  -1.0f
+    );
+    matrix_4x4_f32_to_s32(&lookatmtxf, (Mtxf *)lookatmtx);
+    gSPMatrix(gdl++, osVirtualToPhysical(lookatmtx), G_MTX_MODELVIEW | G_MTX_LOAD | G_MTX_NOPUSH);
+
+    gDPPipeSync(gdl++);
+    gDPSetCycleType(gdl++, G_CYC_1CYCLE);
+    gDPSetRenderMode(gdl++, G_RM_AA_XLU_SURF, G_RM_AA_XLU_SURF2);
+    gDPSetAlphaCompare(gdl++, G_AC_NONE);
+    gDPSetCombineMode(gdl++, G_CC_SHADE, G_CC_SHADE);
+    gDPSetPrimColor(gdl++, 0, 0, 0xe6, 0xe6, 0xe6, 0x00);
+    gSPClearGeometryMode(gdl++, G_CULL_BOTH);
+    for (bar = 0; bar < 2; bar++)
+    {
+        for (i = 0; i <= SPEC_GAUGE_PAIRS - 2; i++)
+        {   /* buildGaugeBarDL's cut: five single segments, then three of three steps */
+            if ((i < 9) ? ((i & 1) == 0) : (((i + 3) % 4) != 0))
+            {
+                gSPVertex(gdl++, osVirtualToPhysical(&s_SpecGauge[pn][bar][i * 2]), 4, 0);
+                gSP2Triangles(gdl++, 0, 1, 2, 0, 1, 2, 3, 0);
+            }
+        }
+    }
+
+    gSPMatrix(gdl++, osVirtualToPhysical(currentPlayerGetProjectionMatrix()), G_MTX_PROJECTION | G_MTX_LOAD | G_MTX_NOPUSH);
+    return gdl;
+}
+
+/* CO-OP WATCH FACE (Murk: "the darkened rectangle is the same green colour as
+ * the watch, and it's a circle that sits behind the health and armour HUD";
+ * then "make the quick watch look more like the SP one ... the green goes
+ * inside the health and armour hud, with the top and bottom cut off ... the
+ * outside where the circle is a dark grey, maybe twice as dark as the pause
+ * grey ... add a silver ring to the entire thing"). On MP's darkened view, in
+ * the gauges' own space (their centred ortho, the split-screen aspect lock
+ * included), so the arcs, drawn next, sit on the bezel as on the solo watch:
+ *   bezel - a dark disc out past the arcs (520..624), half-black over the
+ *           darkening (twice as dark); the view's half height is 600, so it
+ *           is cut off top and bottom;
+ *   face  - the solo face's green inside the arcs, flat top and bottom;
+ *   ring  - silver round the bezel, light inside to dark outside. */
+#define COOP_FAN_LOADS   4      /* a disc: 14 wedges a load (F3D's 16-vertex buffer) */
+#define COOP_RING_LOADS  8      /* the ring: 7 quads a load */
+#define COOP_SEGS        56     /* both: segments round */
+#define COOP_BEZEL_R     680    /* gauge units */
+#define COOP_FACE_R      510    /* just inside the arcs */
+#define COOP_FACE_FLAT   440    /* the face's flat top and bottom */
+#define COOP_RING_R0     COOP_BEZEL_R
+#define COOP_RING_R1     712
+
+static Vtx s_CoopBezel[COOP_FAN_LOADS][16];   /* each fan load: the centre, then 15 rim points */
+static Vtx s_CoopFace[COOP_FAN_LOADS][16];
+static Vtx s_CoopRing[COOP_RING_LOADS][16];   /* each ring load: 8 inner, 8 outer */
+
+static void portCoopVtx(Vtx *vtx, f32 r, f32 a, f32 flat, u32 rgba)
+{
+    Vtx_t *v = &vtx->v;
+    f32 z = r * sinf(a);
+
+    if (z > flat)
+    {
+        z = flat;
+    }
+    if (z < -flat)
+    {
+        z = -flat;
+    }
+    v->ob[0] = (s16) (r * cosf(a));
+    v->ob[1] = 0;
+    v->ob[2] = (s16) z;
+    v->flag = 0;
+    v->tc[0] = 0;
+    v->tc[1] = 0;
+    v->cn[0] = (u8) (rgba >> 24);
+    v->cn[1] = (u8) (rgba >> 16);
+    v->cn[2] = (u8) (rgba >> 8);
+    v->cn[3] = (u8) rgba;
+}
+
+static void portCoopBuildFan(Vtx (*fan)[16], f32 r, f32 flat, u32 rgba)
+{
+    s32 b;
+    s32 k;
+
+    for (b = 0; b < COOP_FAN_LOADS; b++)
+    {
+        for (k = 0; k < 16; k++)
+        {
+            portCoopVtx(&fan[b][k], (k == 0) ? 0.0f : r, (f32) (b * 14 + k - 1) * M_TAU_F / COOP_SEGS, flat, rgba);
+        }
+    }
+}
+
+static Gfx *portCoopDrawFan(Gfx *gdl, Vtx (*fan)[16])
+{
+    s32 b;
+    s32 k;
+
+    for (b = 0; b < COOP_FAN_LOADS; b++)
+    {
+        gSPVertex(gdl++, osVirtualToPhysical(fan[b]), 16, 0);
+        for (k = 1; k < 15; k += 2)
+        {
+            gSP2Triangles(gdl++, 0, k, k + 1, 0, 0, k + 1, k + 2, 0);
+        }
+    }
+    return gdl;
+}
+
+static Gfx *portCoopWatchDisc(Gfx *gdl)
+{
+    static s32 built = 0;
+    Mtx *lookatmtx;
+    Mtx *facemtx;
+    Mtx *orthomtx;
+    Mtxf lookatmtxf;
+    f32 gsq = 1.0f;
+    f32 hx;
+    s32 b;
+    s32 k;
+
+    if (!built)
+    {
+        portCoopBuildFan(s_CoopBezel, COOP_BEZEL_R, 10000.0f, 0x080808b0);
+        portCoopBuildFan(s_CoopFace, COOP_FACE_R, COOP_FACE_FLAT, 0x003000a0);   /* the solo face's green; seen through (Murk: "a little more seethrough") */
+        for (b = 0; b < COOP_RING_LOADS; b++)
+        {
+            for (k = 0; k < 8; k++)
+            {
+                const f32 a = (f32) (b * 7 + k) * M_TAU_F / COOP_SEGS;
+
+                portCoopVtx(&s_CoopRing[b][k], COOP_RING_R0, a, 10000.0f, 0xe0e0e8ff);
+                portCoopVtx(&s_CoopRing[b][k + 8], COOP_RING_R1, a, 10000.0f, 0x707078ff);
+            }
+        }
+        built = 1;
+    }
+
+    if (portViewPlayerCount() >= 2)
+    {   /* the arcs' split-screen aspect lock (bondviewRenderGaugeBars) */
+        const f32 lock = portHealthIsWide() ? (21.0f / 9.0f) : (16.0f / 9.0f);
+
+        gsq = ((f32) bondviewGetCurrentPlayerViewportWidth()
+               / (f32) bondviewGetCurrentPlayerViewportHeight())
+            / (320.0f / 220.0f);
+        gsq *= (4.0f / 3.0f) / lock;
+        if (gsq < 1.0f)
+        {
+            gsq = 1.0f;
+        }
+    }
+    hx = 800.0f * D_800364CC * portFrameWideFactor() * gsq;
+
+    lookatmtx = dynAllocateMatrix();
+    orthomtx = dynAllocateMatrix();
+    guOrtho(orthomtx, -hx, hx, -600.0f * D_800364CC, 600.0f * D_800364CC, -100.0f, 1000.0f, 1.0f);
+    gSPMatrix(gdl++, osVirtualToPhysical(orthomtx), G_MTX_PROJECTION | G_MTX_LOAD | G_MTX_NOPUSH);
+    matrix_4x4_set_lookat_target(
+        &lookatmtxf,
+        0.0f, 500.0f, 0.0f,
+        0.0f, 0.0f,   0.0f,
+        0.0f, 0.0f,  -1.0f
+    );
+    matrix_4x4_f32_to_s32(&lookatmtxf, (Mtxf *)lookatmtx);
+    gSPMatrix(gdl++, osVirtualToPhysical(lookatmtx), G_MTX_MODELVIEW | G_MTX_LOAD | G_MTX_NOPUSH);
+    {   /* the face opens CRT-style (portCoopWatchOpen), as the arcs do */
+        f32 sx;
+        f32 sy;
+
+        portCoopWatchOpen(&sx, &sy);
+        for (k = 0; k < 3; k++)
+        {
+            lookatmtxf.m[0][k] *= sx;
+            lookatmtxf.m[2][k] *= sy;
+        }
+        facemtx = dynAllocateMatrix();
+        matrix_4x4_f32_to_s32(&lookatmtxf, (Mtxf *)facemtx);
+    }
+
+    gDPPipeSync(gdl++);
+    gDPSetCycleType(gdl++, G_CYC_1CYCLE);
+    gDPSetRenderMode(gdl++, G_RM_AA_XLU_SURF, G_RM_AA_XLU_SURF2);
+    gDPSetAlphaCompare(gdl++, G_AC_NONE);
+    gDPSetCombineMode(gdl++, G_CC_SHADE, G_CC_SHADE);
+    gSPClearGeometryMode(gdl++, G_CULL_BOTH);   /* the gauges' state, nothing more */
+
+    gdl = portCoopDrawFan(gdl, s_CoopBezel);
+    gSPMatrix(gdl++, osVirtualToPhysical(facemtx), G_MTX_MODELVIEW | G_MTX_LOAD | G_MTX_NOPUSH);
+    gdl = portCoopDrawFan(gdl, s_CoopFace);
+    gSPMatrix(gdl++, osVirtualToPhysical(lookatmtx), G_MTX_MODELVIEW | G_MTX_LOAD | G_MTX_NOPUSH);
+    for (b = 0; b < COOP_RING_LOADS; b++)
+    {
+        gSPVertex(gdl++, osVirtualToPhysical(s_CoopRing[b]), 16, 0);
+        for (k = 0; k < 7; k++)
+        {
+            gSP2Triangles(gdl++, k, k + 1, k + 8, 0, k + 1, k + 9, k + 8, 0);
+        }
+    }
+
+    gSPMatrix(gdl++, osVirtualToPhysical(currentPlayerGetProjectionMatrix()), G_MTX_PROJECTION | G_MTX_LOAD | G_MTX_NOPUSH);
+
+    return gdl;
+}
+
+/* CO-OP WATCH ARM root hold (playerTick, below): the height each body last
+ * stood at, and whether the watch pose is on it (playing, or the source of the
+ * blend back out) */
+static f32 s_CoopStandY[MAX_PLAYER_COUNT];
+static f32 portBodyFeetLift(const Model *model);   /* REAL BODY HEIGHT (above playerTick) */
+/* CO-OP WATCH ARM, upper body only: the anim / frame / flip the body was in
+ * when the arm went up; the pelvis and legs stay in it (model.c) */
+static ModelAnimation *s_CoopLegAnim[MAX_PLAYER_COUNT];
+static s32 s_CoopLegFrame[MAX_PLAYER_COUNT];
+static s32 s_CoopLegFlip[MAX_PLAYER_COUNT];
+/* ...and Rare's idle for the weapon and crouch it settles into as the arm
+ * rises (Murk 2026-11-01: walking, the legs stayed mid-stride) */
+static ModelAnimation *s_CoopLegIdle[MAX_PLAYER_COUNT];
+static s32 s_CoopLegIdleFrame[MAX_PLAYER_COUNT];
+static s32 portCoopWatchPosed(s32 index);   /* below */
+
+/** model.c, per body draw: 1 = this is a Co-Op player in (or blending out of)
+ *  the watch pose, with the held leg pose to use and the watch anim it masks */
+s32 portCoopLegBase(Model *model, struct PortCoopLegPose *pose)
+{
+    s32 i;
+
+    if (!portModernWatchActive())   /* Co-Op, and MP's Modern Watch (mpmenu.c) */
+    {
+        return 0;
+    }
+    for (i = 0; i < getPlayerCount(); i++)
+    {
+        if (g_playerPointers[i]->bodyModel == model)
+        {
+            ModelAnimation *w = (ModelAnimation *) (PTR_ANIM_bond_watch + (s32) ptr_animation_table);
+
+            if (!portCoopWatchPosed(i) || s_CoopLegAnim[i] == NULL || s_CoopLegAnim[i] == w)
+            {
+                return 0;
+            }
+            if (s_CoopLegFrame[i] < 0 || s_CoopLegFrame[i] >= (s32) s_CoopLegAnim[i]->unk04)
+            {
+                return 0;   /* never decode past the anim's end */
+            }
+            pose->from = s_CoopLegAnim[i];
+            pose->fromframe = s_CoopLegFrame[i];
+            pose->fromflip = s_CoopLegFlip[i];
+            pose->to = NULL;
+            pose->toframe = 0;
+            pose->toflip = s_CoopLegFlip[i];
+            if (s_CoopLegIdle[i] != NULL && s_CoopLegIdleFrame[i] >= 0
+                && s_CoopLegIdleFrame[i] < (s32) s_CoopLegIdle[i]->unk04)
+            {
+                pose->to = s_CoopLegIdle[i];
+                pose->toframe = s_CoopLegIdleFrame[i];
+            }
+            /* settle over the arm's rise (mpmenu.c: 0 down .. PORT_COOP_ARM_TOP up) */
+            pose->t = g_portCoopWatchArm[i] / PORT_COOP_ARM_TOP;
+            if (pose->t > 1.0f)
+            {
+                pose->t = 1.0f;
+            }
+            pose->watch = w;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static s32 portCoopWatchPosed(s32 index)
+{
+    const s32 watchanim = PTR_ANIM_bond_watch + (s32) ptr_animation_table;
+    Model *model = g_playerPointers[index]->bodyModel;
+
+    return g_playerPointers[index]->players_cur_animation == watchanim
+        || (model != NULL && (s32) model->anim2 == watchanim);
+}
+
+/** model.c sub_GAME_7F06D490, wherever a root is placed: a Co-Op body in the
+ * watch pose keeps its standing height. The anim's own root sits at the floor,
+ * and any pass that re-places the body between playerTick's hold and the draw
+ * (more of them at high tick rates) would otherwise sink it - Murk: "bond still
+ * clips into the ground very quickly when pausing at 120fps". */
+void portCoopWatchHoldRoot(Model *model, union ModelRwData *rw)
+{
+    s32 i;
+
+    if (!portModernWatchActive())
+    {
+        return;
+    }
+    for (i = 0; i < getPlayerCount(); i++)
+    {
+        if (g_playerPointers[i]->bodyModel == model)
+        {
+            if (portCoopWatchPosed(i))
+            {
+                rw->Header.pos.y = rw->Header.ground + s_CoopStandY[i] + portBodyFeetLift(model);
+            }
+            return;
+        }
+    }
+}
+
 #include "mp_weapon.h"
 
 /**
@@ -12234,7 +13489,6 @@ s32 portMpSpawnWithWeapon(void)
     }
     return set[0].itemID;
 }
-#endif
 
 void mp_respawn_handler(void)
 {
@@ -12264,9 +13518,15 @@ void mp_respawn_handler(void)
 
     hudmsgsSetOn(-1);
     bondviewClearUpperTextDisplayFlag(-1);
+    if (portCoopHudFlagsOn())
+    {   /* ...and the countdown's per-player reasons: the death's damage flash
+         * hid it (8) and only a living player's flash end shows it again - MP,
+         * where this ran alone, never draws the countdown */
+        countdownTimerSetVisible(4 | 8 | 16, TRUE);
+    }
 
 
-    if ((getPlayerCount() >= 2) && (startpadcount > 0))
+    if ((portMultiRegime()) && (startpadcount > 0))
     {
         var_v1 = bondviewGetRandomSpawnPadIndex();
     }
@@ -12283,12 +13543,36 @@ void mp_respawn_handler(void)
     start_pos.z = g_Startpad[var_v1]->pos.z;
     start_stan = g_Startpad[var_v1]->stan;
 
+    if (portCoopActive())
+    {   /* Co-Op: back at the mission start, spread as there */
+        /* start_stan is the decomp's s32: passing (StandTile **) &start_stan
+         * made a 64-bit build read 4 bytes of stack beside it as the pointer's
+         * upper half - a client respawn crashed in stanGetPositionYValue
+         * reading 0xffff... (Murk's log 2026-11-02). Round-trip through a real
+         * pointer (setup tiles live in the arena below 4 GB). */
+        StandTile *stan = (StandTile *) (uintptr_t) (u32) start_stan;
+
+        portCoopRespawnAtStart(&start_pos, &stan, var_v1);
+        start_stan = (s32) (uintptr_t) stan;
+    }
+    else
+    {   /* 8 seats online, a pad short: beside a pad someone stands on (bondview_r.c) */
+        StandTile *stan = (StandTile *) (uintptr_t) (u32) start_stan;
+
+        portMpSpawnShare(&start_pos, &stan, var_v1);
+        start_stan = (s32) (uintptr_t) stan;
+    }
+
     stan_height = bondviewYPositionRelated(start_stan, start_pos.x, start_pos.z);
 
     start_pos.y = g_CurrentPlayer->eyeheight + stan_height;
     g_CurrentPlayer->field_70 = stan_height;
 
     start_look_angle = randomGetNext() * 2.3283064e-10f * 6.2831855f;
+    if (portCoopActive())
+    {   /* ...facing the way the mission starts (bondviewLoadSetupIntroSection) */
+        start_look_angle = M_TAU_F - atan2f(g_Startpad[var_v1]->look.f[0], g_Startpad[var_v1]->look.f[2]);
+    }
 
     g_CurrentPlayer->vv_theta = (f32) ((start_look_angle * 360.0f) / 6.2831855f);
     g_CurrentPlayer->stanHeight = stan_height;
@@ -12299,16 +13583,15 @@ void mp_respawn_handler(void)
 #endif
 
     change_player_pos_to_target(&g_CurrentPlayer->field_488, &start_pos, start_stan);
-#ifndef TARGET_N64
     /* That reset the collision radius to 30, undoing MP Tiny Players' halving
      * (cheat.c, applied once per stage) while this player stays tiny, so halve
      * the radius again to match. */
-    if ((getPlayerCount() >= 2)
-        && (g_playerPerm->player_perspective_height < get_player_mp_char_height(get_cur_playernum())))
+    if ((portMultiRegime())
+        && (g_playerPerm->player_perspective_height < (portCoopActive() ? portCoopPlayerPov(get_cur_playernum())
+                                                                        : get_player_mp_char_height(get_cur_playernum()))))
     {
         g_CurrentPlayer->field_488.collision_radius /= 2.0f;
     }
-#endif
 
     g_CurrentPlayer->field_488.theta_transform.x = -sinf(start_look_angle);
     g_CurrentPlayer->field_488.theta_transform.y = 0.0f;
@@ -12318,10 +13601,8 @@ void mp_respawn_handler(void)
     g_CurrentPlayer->prop->pos.z = g_CurrentPlayer->bondprevpos.z = start_pos.f[2];
     g_CurrentPlayer->prop->stan = start_stan;
 
-#ifndef TARGET_N64
     { /* MP debug: one line per spawn (pad, stan room, position); a bad pad
        * tile shows up here as a wrong or 0 room. */
-        extern s32 getTileRoom(StandTile *tile);
         fprintf(stderr,
                 "ge: mp spawn p%d pad=%d (%s) stanroom=%d pos=(%.0f %.0f %.0f)\n",
                 get_cur_playernum(), var_v1, g_Startpad[var_v1]->plink,
@@ -12329,7 +13610,6 @@ void mp_respawn_handler(void)
                 start_pos.f[0], start_pos.f[1], start_pos.f[2]);
         fflush(stderr);
     }
-#endif
 #if defined(VERSION_EU)
     g_CurrentPlayer->field_3B8.x = (f32) (g_CurrentPlayer->field_488.pos.x / 0.118799984f);
     g_CurrentPlayer->field_3B8.y = (f32) (g_CurrentPlayer->field_488.pos.y / 0.118799984f);
@@ -12340,6 +13620,10 @@ void mp_respawn_handler(void)
     g_CurrentPlayer->field_3B8.z = (f32) (g_CurrentPlayer->field_488.pos.z / 0.100000024f);
 #endif
 
+    if (portCoopActive())
+    {
+        bondinvCoopKeep();   /* the mission items outlive the player */
+    }
     bondinvReinitInv();
     var_v0 = 0;
 
@@ -12385,7 +13669,21 @@ void mp_respawn_handler(void)
                 case 6: // INTROTYPE_CAMERA
                     intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCamera));
                     break;
-                default: // INTROTYPE_WATCH, INTROTYPE_CREDITS
+                /* Rare stepped these one word, which never mattered: an MP
+                 * setup has neither. A Co-Op respawn walks the SOLO setup,
+                 * and most have a WatchTime: one word in, the walk read the
+                 * hours as a type, lost the start weapon and ammo, and could
+                 * run past the end into object records the game writes prop
+                 * pointers into - an AMMO "type" of 0x120565EC crashed
+                 * give_cur_player_ammo (Brandon's Mod Bunker, 4P, 2026-10-31).
+                 * Sized as the mission start walks them (bondview_r.c). */
+                case 7: // INTROTYPE_WATCH
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroWatch));
+                    break;
+                case 8: // INTROTYPE_CREDITS
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCredits));
+                    break;
+                default:
                     intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroEmpty));
                     break;
             }
@@ -12398,7 +13696,10 @@ void mp_respawn_handler(void)
     g_CurrentPlayer->field_78 = 0.0f;
     g_CurrentPlayer->field_7C = -0.0001f;
     g_CurrentPlayer->field_80 = 0.0f;
-#ifndef TARGET_N64
+    if (portCoopActive())
+    {
+        bondinvCoopRestore();
+    }
     { /* Spawn with Weapon: after Rare's inventory rebuild above, drawn */
         const s32 item = portMpSpawnWithWeapon();
 
@@ -12407,7 +13708,6 @@ void mp_respawn_handler(void)
             currentPlayerEquipWeaponWrapper(GUNRIGHT, item);
         }
     }
-#endif
     currentPlayerStartChrFade(120.0f, 1.0f);
 }
 
@@ -12440,9 +13740,6 @@ Gfx *bondviewRenderCredits(Gfx *gdl)
         xpos2 = 0xdc;
         align1 = CREDITS_ALIGN_RIGHT;
         align2 = CREDITS_ALIGN_RIGHT;
-#ifdef TARGET_N64
-        camera_80036438++;
-#else
         /* Cuba credits scroll: vanilla steps 1px per rendered frame, authored
          * for the N64's ~30fps, so at PC frame rates it scrolled far too fast.
          * Advance it from the measured field delta at GE_CREDITSHZ steps/s
@@ -12463,7 +13760,6 @@ Gfx *bondviewRenderCredits(Gfx *gdl)
                 while (acc >= per) { acc -= per; camera_80036438++; }
             }
         }
-#endif
         frame = camera_80036438;
         gdl = microcode_constructor(gdl);
         start = (frame - viGetViewHeight()) / 16;
@@ -12603,7 +13899,6 @@ Gfx *bondviewRenderCredits(Gfx *gdl)
             }
         }
 
-#ifndef TARGET_N64
         {   /* Skip hint: "Press Start to Skip" in the bottom right while the
              * credits roll, since START skips the roll and the cast parade
              * (bondviewFrozenCameraTick). */
@@ -12636,7 +13931,6 @@ Gfx *bondviewRenderCredits(Gfx *gdl)
                                  0xE0000000u | (u32) a, viGetX(), viGetY(), 0, 0);
             }
         }
-#endif
 
         gdl = combiner_bayer_lod_perspective(gdl);
     }
@@ -12645,7 +13939,6 @@ Gfx *bondviewRenderCredits(Gfx *gdl)
 }
 
 
-#ifndef TARGET_N64
 /* The show_fps counter, drawn LAST in the frame by maybe_mp_interface so the
  * pause pillars can't cover it, and outside sub_GAME_7F08AAE8, whose top-text
  * branch skips its overlays and made the counter blink. */
@@ -12654,7 +13947,6 @@ static Gfx *portDrawFpsCounter(Gfx *gdl)
     { /* midas.ini [display] show_fps=1 (GE_SHOWFPS env override): rendered
        * frames per second, drawn in-window for fullscreen use, from gfx_sdl2's
        * 500ms stat window via g_PortStatFps (0 headless). */
-        extern s32 portVideoShowFps(void); /* video.c; weak 0 headless */
         if (portVideoShowFps() && (getPlayerCount() == 1 || get_cur_playernum() == 0))
         {
             /* Just the number, in the small Gothic font, two units in from the
@@ -12687,9 +13979,7 @@ static Gfx *portDrawFpsCounter(Gfx *gdl)
     }
     return gdl;
 }
-#endif
 
-#ifndef TARGET_N64
 /* The pause box's pillars and bars, and Classic Mode's pillars, over the
  * finished frame. Gameplay draws them last before the FPS strip and the
  * fade; the intro and outro cameras (cameramode 1) draw them too, so
@@ -12699,11 +13989,9 @@ static Gfx *portPillarOverlayDraw(Gfx *gdl)
     { /* Pause box pillarbox and letterbox for solo play, as fill rects at the
        * true window edges. Drawn last, before the fade, so the pillars cover
        * the edge-anchored Wide HUD. */
-        extern f32 portFrameWideFactor(void);
-        extern s32 portPausePillars(void); /* video.c: midas.ini [display] pause_pillars; weak 1 headless */
         f32 e = portPauseBoxProgress();
         f32 ep = (portClassicPillarsProgress() > e) ? portClassicPillarsProgress() : e;   /* the pillars: pause box or classic */
-        if (ep > 0.0f && getPlayerCount() == 1)
+        if (ep > 0.0f && portRegimeCount() == 1)
         {
             f32 wf = portFrameWideFactor();
             /* the frame's own size: the Cuba credits draw at 440x330, not 320x240 */
@@ -12744,7 +14032,6 @@ static Gfx *portPillarOverlayDraw(Gfx *gdl)
     }
     return gdl;
 }
-#endif
 
 Gfx *maybe_mp_interface(Gfx *gdl)
 {
@@ -12763,13 +14050,13 @@ Gfx *maybe_mp_interface(Gfx *gdl)
     {
         bondviewIntroCameraTextTick();
         gdl = hudmsgBottomRender(gdl);
+        if (portCoopActive()) portCoopTopLoad(get_cur_playernum());   /* this player's talk text */
         bondviewUpperTextWindowTimerTick();
         gdl = sub_GAME_7F08AAE8(gdl);
+        if (portCoopActive()) portCoopTopStore(get_cur_playernum());
         gdl = countdownTimerRender(gdl);
-#ifndef TARGET_N64
         gdl = portPillarOverlayDraw(gdl);   /* Classic Mode's pillars stay up in the cutscenes */
         gdl = portDrawFpsCounter(gdl);
-#endif
         gdl = currentPlayerDrawFade(gdl);
         return bondviewRenderCredits(gdl);
     }
@@ -12778,7 +14065,7 @@ Gfx *maybe_mp_interface(Gfx *gdl)
     gunRenderCasings(&gdl);
     gunRenderFirstPersonGunModels(&gdl);
     gdl = bondviewRenderWatch(gdl);
-    if (g_CurrentPlayer->mpmenuon != 0)
+    if (g_CurrentPlayer->mpmenuon != 0 || portCoopWatchUp())   /* Co-Op: also while it goes down */
     {
         ulx = viGetViewLeft();
         uly = viGetViewTop();
@@ -12786,19 +14073,19 @@ Gfx *maybe_mp_interface(Gfx *gdl)
         lry = viGetViewTop() + viGetViewHeight();
         gdl = microcode_constructor(gdl);
         gdl = microcode_constructor_related_to_menus(gdl, ulx, uly, lrx, lry, 160);
+        if (portModernWatchActive())
+        {   /* Murk: "the dark grey, same colour as when an MP game finishes"
+             * (that screen is this one: MP's darkening above), then the watch
+             * face on it, behind the arcs */
+            gdl = portCoopWatchDisc(gdl);
+        }
     }
 
-#ifndef TARGET_N64
     /* GE_HUDGAUGE=1: keep the health/armour arcs on screen (HUD layout /
      * HUD Centering captures - no damage needed). Diagnostic only. */
     {
         static s32 gaugeforce = -1;
-        if (gaugeforce < 0)
-        {
-            extern char *getenv(const char *);
-            const char *e = getenv("GE_HUDGAUGE");
-            gaugeforce = (e != NULL && e[0] != '0') ? 1 : 0;
-        }
+        portEnvNonZero("GE_HUDGAUGE", &gaugeforce);
         if (gaugeforce && (g_CurrentPlayer->watch_animation_state == 0) &&
             !bondviewGetIfCurrentPlayerHealthShowTime())
         {
@@ -12807,7 +14094,6 @@ Gfx *maybe_mp_interface(Gfx *gdl)
             gdl = bondviewRenderGaugeBars(gdl);
         }
     }
-#endif
     if (bondviewGetIfCurrentPlayerHealthShowTime() &&
         (g_CurrentPlayer->watch_animation_state == 0))
     {
@@ -12826,7 +14112,8 @@ Gfx *maybe_mp_interface(Gfx *gdl)
         }
     }
 
-    if (getPlayerCount() == 1)
+    /* Co-Op: once a frame, on the first viewport's pass; it tells everyone */
+    if (portRegimeCount() == 1 || (portCoopActive() && get_player_position_in_shuffled(get_cur_playernum()) == 0))
     {
         display_objective_status_text_on_status_change();
     }
@@ -12844,7 +14131,7 @@ Gfx *maybe_mp_interface(Gfx *gdl)
             if (doblood)
             {
                 die_blood_image_routine(0);
-                if (getPlayerCount() == 1)
+                if (portSoloRegime())
                 {
                     // This unusual comma-expression syntax is required for a byte match.
                     set_missionstate((musicStopSlot(-1), 0));
@@ -12854,9 +14141,24 @@ Gfx *maybe_mp_interface(Gfx *gdl)
                     g_musicXTrack2Fade = 0;
                     musicTrack1Play(27);
                 }
-                else
+                else if (portMpDeathMusic())
                 {
                     set_missionstate(6);
+                }
+                else
+                {   /* PORT: [display] mp_death_music off - no death jingle in
+                     * MP / Co-Op: the match music is never faded out, so the
+                     * mission state stays where it was and lv.c's "every dead
+                     * player's blood is done" resume (6 -> 1) has nothing to
+                     * undo. Music only: mission_state feeds nothing else. */
+                    static s32 dbg = -1;
+
+                    portEnvSet("GE_MUSICDBG", &dbg);
+                    if (dbg)
+                    {
+                        fprintf(stderr, "ge: music: p%d died - death music off (mp_death_music=0), state %d kept gt=%d\n",
+                                (int) get_cur_playernum(), (int) get_mission_state(), (int) g_GlobalTimer);
+                    }
                 }
             }
             else
@@ -12875,15 +14177,13 @@ Gfx *maybe_mp_interface(Gfx *gdl)
                     {
                         doblood = 2;
                     }
-#ifndef TARGET_N64
                     /* PORT: this runs once per rendered frame, so the death blood
                      * animation sped up with the frame rate. portBloodFrameDue
                      * (blood_animation.c) paces it at 30fps of real time, and
                      * held frames re-present the previous image. */
                     {
-                        extern s32 portBloodFrameDue(u32 *stamp); /* blood_animation.c */
-                        static u32 bloodstamp[4];
-                        s32 pnum = get_cur_playernum() & 3;
+                        static u32 bloodstamp[MAX_PLAYER_COUNT];
+                        s32 pnum = get_cur_playernum() & MAX_PLAYER_MASK;
 
                         if (doblood == 1 && !portBloodFrameDue(&bloodstamp[pnum]))
                         {
@@ -12891,15 +14191,12 @@ Gfx *maybe_mp_interface(Gfx *gdl)
                             goto blood_frame_held;
                         }
                     }
-#endif
                     if (die_blood_image_routine(doblood))
                     {
                         g_CurrentPlayer->redbloodfinished = TRUE;
                     }
                     gdl = gameplayBloodOverlayDL(gdl);
-#ifndef TARGET_N64
 blood_frame_held:;
-#endif
                 }
             }
         }
@@ -12916,7 +14213,7 @@ blood_frame_held:;
                 }
                 if (currentPlayerIsFadeComplete())
                 {
-                    if (getPlayerCount() == 1)
+                    if (portSoloRegime())
                     {
                         bondviewSetCameraMode(CAMERAMODE_DEATH_CAM_SP);
                     }
@@ -12924,31 +14221,23 @@ blood_frame_held:;
                     {
                         scenario = get_scenario();
                         cur      = get_cur_playernum();
-                        count    = getPlayerCount();
+                        count    = portSeatTotal();   /* a departed higher seat's kills on cur count (player.c) */
                         total    = 0;
                         for (i = 0; i < count; i++)
                         {
                             total += g_playerPlayerData[i].kill_counts[cur];
                         }
-#ifndef TARGET_N64
                         /* out of lives (Limits screen; YOLT is 2): no respawn */
                         (void) scenario;
-                        if ((portMpLives() == 0) || (total < portMpLives()))
-#else
-                        if ((scenario != SCENARIO_YOLT) || (total < 2))
-#endif
+                        if (((portMpLives() == 0) || (total < portMpLives()))
+                           )
                         {
-#ifndef TARGET_N64
                             /* port-mode pads respawn on the Use bind too, since
                              * their A is the use bind and never raises N64 A.
                              * The press is taken so it can't also use a door on
                              * respawn. */
-                            extern s32 portJoyPortUseMenuPressed(s32 pad);
                             if (joyGetButtons(get_cur_playernum(), 0xB000)
                                 || portJoyPortUseMenuPressed(get_cur_playernum()))
-#else
-                            if (joyGetButtons(get_cur_playernum(), 0xB000))
-#endif
                             {
                                 mp_respawn_handler();
                             }
@@ -12961,22 +14250,25 @@ blood_frame_held:;
 
     bondviewIntroCameraTextTick();
     gdl = hudmsgBottomRender(gdl);
+    if (portCoopActive()) portCoopTopLoad(get_cur_playernum());   /* this player's talk text */
     bondviewUpperTextWindowTimerTick();
     gdl = sub_GAME_7F08AAE8(gdl);
+    if (portCoopActive()) portCoopTopStore(get_cur_playernum());
     gunDrawSight(&gdl);
     gdl = generate_ammo_total_microcode(gdl);
     gdl = countdownTimerRender(gdl);
-    gdl = display_red_blue_on_radar(gdl);
-#ifndef TARGET_N64
+    {
+        /* PORT: radar.c has no header; undeclared, the Gfx * came back as implicit int */
+        extern Gfx *display_red_blue_on_radar(Gfx *DL);
+        gdl = display_red_blue_on_radar(gdl);
+    }
     gdl = portPillarOverlayDraw(gdl);
     gdl = portDrawFpsCounter(gdl); /* over the pillars and bars */
-#endif
 #ifdef GE_VIDEO
     if (g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0x5 || g_CurrentPlayer->watch_animation_state == WATCH_ANIMATION_0xc)
     {
         /* WATCH MOUSE crosshair, last thing in the frame so the damage gauge
          * and pillars don't cover it */
-        extern Gfx *portWatchMouseDraw(Gfx *gdl);
         gdl = portWatchMouseDraw(gdl);
     }
 #endif
@@ -13100,7 +14392,6 @@ s32 sub_GAME_7F0898E8(void)
 }
 
 
-#ifndef TARGET_N64
 extern s32 portArmorHud(void); /* video.c: midas.ini [display] armor_hud; weak 0 headless */
 
 /* Starts the health / armour arcs as damage does. If they are already up it
@@ -13119,7 +14410,6 @@ static void portHealthShowRestart(void)
         g_CurrentPlayer->healthshowtime = 0;
     }
 }
-#endif
 
 
 /**
@@ -13141,25 +14431,54 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
     s32 sp2C;
     s32 sp28;
 
-#ifndef TARGET_N64
+    if (portCoopActive())
+    {
+        /* CO-OP: a guard, an autogun or a hazard hits with playerid -1, which
+         * the multiplayer bookkeeping below indexes players with (and
+         * set_cur_player(-1)). Count it as the victim's own. */
+        if (playerid < 0 || playerid >= getPlayerCount())
+        {
+            playerid = get_cur_playernum();
+        }
+        /* a teammate's shot hurts only with Friendly Fire on (Gameplay
+         * Options; Murk: "Friendly Fire On does not damage players" - it
+         * never did, whatever the setting) */
+        else if (playerid != get_cur_playernum())
+        {
+            if (portMpFriendlyFireOff())
+            {
+                return;
+            }
+        }
+    }
     /* FRIENDLY FIRE off (Gameplay Options): a shot or blast from a player of
      * the same colour does nothing, in any mode - the teams set on Game
      * Limits, or in Flag Tag and the Golden Gun the holder (blue) against the
      * rest (red), as the radar shows them (front.c portMpColourSide).
      * Self-damage still counts, so suicides still score. */
     {
-        extern s32 portMpFriendlyFireOff(void);
-        extern s32 portMpColourSide(s32 player);
         s32 victim = get_cur_playernum();
 
-        if (portMpFriendlyFireOff() && getPlayerCount() >= 2
+        if (portMpFriendlyFireOff() && portMultiRegime()
             && playerid >= 0 && playerid < MAX_PLAYER_COUNT && playerid != victim
             && portMpColourSide(victim) >= 0 && portMpColourSide(playerid) == portMpColourSide(victim))
         {
-            return;
+            /* ...but only once someone HOLDS the flag / the gun (Wreck 2026-12-09, 2-player local:
+             * "I could not seem to hurt either player"): with nobody holding it everyone is "the
+             * rest", one side, and no shot counted until a pick-up */
+            s32 held = portMpTeamsOn();
+            s32 q;
+
+            for (q = 0; !held && q < getPlayerCount(); q++)
+            {
+                held = (g_playerPlayerData[q].have_token_or_goldengun != 0);
+            }
+            if (held)
+            {
+                return;
+            }
         }
     }
-#endif
 
     if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x0)
     {
@@ -13167,7 +14486,7 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
         hudMakeDamageSegments(g_CurrentPlayer->health_display_values, 0x2E, -1, currentPlayerGetHealth());
     }
 
-    if (getPlayerCount() < 2 || (g_stopPlayFlag == 0 && g_gameOverFlag == 0))
+    if (!portMultiRegime() || (g_stopPlayFlag == 0 && g_gameOverFlag == 0))
     {
         if (g_PlayerIsInTank == 1)
         {
@@ -13176,8 +14495,14 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
 
         if (g_CurrentPlayer->bonddead == FALSE && g_CurrentPlayer->cheatBondInvincible == FALSE)
         {
-            joyRumblePakStart(get_cur_playernum(), 0.25);
-#ifndef TARGET_N64
+            {   /* online pad N is not seat N: only this machine's seat, on its player 1 pad */
+                const s32 rp = portPlayerSettingsSlot(get_cur_playernum());
+
+                if (rp >= 0)
+                {
+                    joyRumblePakStart(rp, 0.25);
+                }
+            }
             /* the pad the player's second stick really comes from (a
              * "2.xp2" slot wherever it is plugged in), not always the fixed
              * port; none for a twin stick or past the last slot */
@@ -13185,23 +14510,11 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
             {
                 joyRumblePakStart(portSecondRumbleIndex(get_cur_playernum()), 0.25);
             }
-#else
-            if (cur_player_get_control_type() >= 4)
-            {
-                // rumble second controller in 2.x
-                joyRumblePakStart(get_cur_playernum() + getPlayerCount(), 0.25);
-            }
-#endif
         }
 
-#ifndef TARGET_N64
         /* LTK HEALTH (Multiplayer Options): Licence to Kill's one-hit kills
          * in any scenario (video.c portMpLtkHealthActive) */
-        extern s32 portMpLtkHealthActive(void);
-        if (getPlayerCount() >= 2 && (get_scenario() == SCENARIO_LTK || portMpLtkHealthActive()))
-#else
-        if (getPlayerCount() >= 2 && get_scenario() == SCENARIO_LTK)
-#endif
+        if (portMultiRegime() && (get_scenario() == SCENARIO_LTK || portMpLtkHealthActive()))
         {
             // the damage dealt is always equivalent to how much health and armor the player has
             // the result of this is to always kill the player regardless of how much damage he can sustain
@@ -13209,14 +14522,14 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
         }
 
         if (g_CurrentPlayer->cheatBondInvincible == FALSE && g_CurrentPlayer->bonddead == FALSE && g_PlayerInvincible == FALSE &&
-            (g_CurrentPlayer->damageshowtime < 0 || (getPlayerCount() >= 2 && g_CurrentPlayer->damageshowtime == 0)))
+            (g_CurrentPlayer->damageshowtime < 0 || (portMultiRegime() && g_CurrentPlayer->damageshowtime == 0)))
         {
             if (g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0x5 && g_CurrentPlayer->watch_animation_state != WATCH_ANIMATION_0xc)
             {
                 g_CurrentPlayer->oldhealth = g_CurrentPlayer->bondhealth;
                 g_CurrentPlayer->oldarmour = g_CurrentPlayer->bondarmour;
 
-                if (getPlayerCount() >= 2)
+                if (portMultiRegime())
                 {
                     cur_player_num = get_cur_playernum();
                     angle = g_playerPointers[cur_player_num]->vv_theta - (360.0f - ((atan2f(vectorx, vectorz) * 180.0f) / 3.1415927f));
@@ -13230,7 +14543,7 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
                     {
                         // This is an extra condition to avoid a possible future bug with gas in multiplayer
                         // playerid would be -1 in multiplayer
-                        if (playerid >= 0 && playerid < 4)
+                        if (playerid >= 0 && playerid < MAX_PLAYER_COUNT)
                         {
                             g_playerPlayerData[playerid].damage_to_backside++;
                         }
@@ -13240,13 +14553,10 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
                 if (affects_armor && damage_dealt <= g_CurrentPlayer->bondarmour * g_CurrentPlayer->actual_armor)
                 {
                     g_CurrentPlayer->bondarmour = g_CurrentPlayer->bondarmour - (damage_dealt / g_CurrentPlayer->actual_armor);
-#ifndef TARGET_N64
-                    if (getPlayerCount() >= 2)
+                    if (portMultiRegime())
                     {   /* MP stats: the armour that came off (port_mpstats.c) */
-                        extern void portMpStatsDamage(s32 victim, s32 attacker, f32 bars);
                         portMpStatsDamage(get_cur_playernum(), playerid, g_CurrentPlayer->oldarmour - g_CurrentPlayer->bondarmour);
                     }
-#endif
                 }
                 else
                 {
@@ -13258,19 +14568,28 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
                     }
 
                     g_CurrentPlayer->bondhealth = g_CurrentPlayer->bondhealth - (damage_dealt / g_CurrentPlayer->actual_health);
-#ifndef TARGET_N64
-                    if (getPlayerCount() >= 2)
+                    if (portMultiRegime())
                     {   /* MP stats: what came off - the armour that was left plus the health,
                          * never past empty (overkill on the last hit is not damage) */
-                        extern void portMpStatsDamage(s32 victim, s32 attacker, f32 bars);
                         const f32 hl = g_CurrentPlayer->oldhealth - ((g_CurrentPlayer->bondhealth > 0.0f) ? g_CurrentPlayer->bondhealth : 0.0f);
                         portMpStatsDamage(get_cur_playernum(), playerid, (g_CurrentPlayer->oldarmour - g_CurrentPlayer->bondarmour) + hl);
                     }
-#endif
 
                     if (g_CurrentPlayer->bondhealth <= 0.0f)
                     {
-                        if (getPlayerCount() >= 2)
+                        if (portCoopActive())
+                        {   /* no kill feed or suicide text against the guards:
+                             * the guns drop as in multiplayer, the mission items
+                             * stay held (bondinvCoopKeep), a death is counted */
+                            drop_inventory();
+                            increment_num_deaths();
+                            /* ...and spends a life: kill_counts is what the lives
+                             * read (respawn gate below, lv.c CO-OP LIVES) - the
+                             * player's own column, as an MP suicide is */
+                            g_playerPlayerData[get_cur_playernum()].kill_counts[get_cur_playernum()]++;
+                        }
+                        else
+                        if (portMultiRegime())
                         {
                             sp2C = get_cur_playernum();
                             sp28 = 0;
@@ -13282,6 +14601,13 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
 
                             // Ensure inventory is dropped on suicides. For this reason, it's not part of the next "if".
                             drop_inventory();
+                            if (playerid < 0 || playerid >= getPlayerCount())
+                            {   /* no attacker (a hazard; a netplay client deriving a
+                                 * death whose scoreboard delta it never saw): scored
+                                 * as a suicide - set_cur_player(-1) read the word
+                                 * before g_playerPointers and wrote through it */
+                                playerid = sp2C;
+                            }
 
                             if (sp2C != playerid)
                             {
@@ -13327,13 +14653,11 @@ void record_damage_kills(f32 damage_amount, f32 vectorx, f32 vectorz, s32 player
                 }
 
                 g_CurrentPlayer->damageshowtime = ZERO_7F08991C;
-#ifndef TARGET_N64
                 if (portArmorHud())
                 {   /* Armor Pickup HUD: a hit during a pickup's display must not blink it */
                     portHealthShowRestart();
                 }
                 else
-#endif
                 g_CurrentPlayer->healthshowtime = ZERO_7F08991C;
 
 #undef ZERO_7F08991C
@@ -13630,7 +14954,6 @@ void bondviewAddCurrentPlayerArmor(f32 arg0)
 {
     g_playerPerm->body_armor_pickups += arg0;
     g_CurrentPlayer->bondarmour = arg0;
-#ifndef TARGET_N64
     /* Armor Pickup HUD (XBLA): show this player's arcs with the new armor at
      * once. A hit's display still on its old values shows the new ones itself. */
     if (portArmorHud() && !g_CurrentPlayer->bonddead &&
@@ -13647,7 +14970,6 @@ void bondviewAddCurrentPlayerArmor(f32 arg0)
         g_CurrentPlayer->healthdamagetype = (type >= 8) ? 7 : ((type < 0) ? 0 : type);
         g_CurrentPlayer->healthshowtime = 1;
     }
-#endif
 }
 
 
@@ -13704,7 +15026,7 @@ void hudmsgBottomShow(char *string, s32 font, s32 arg2)
 {
     s32 abs_index;
     s32 index;
-    if (getPlayerCount() == 1)
+    if (portRegimeCount() == 1)
     {
         if (display_statusbar < 5)
         {
@@ -13734,11 +15056,9 @@ void hudmsgBottomShow(char *string, s32 font, s32 arg2)
 }
 
 #else
-#ifndef TARGET_N64
 /* 1 while lv.c switches Multiplayer Options' cheats on at a match start, so
  * their "PAINTBALL MODE ON" etc. popups don't greet every player */
 s32 g_PortHudMsgQuiet;
-#endif
 #ifdef DEBUG
 void hudmsgBottomShow(char *mess, void *font)
 #else
@@ -13751,13 +15071,11 @@ void hudmsgBottomShow(char *mess)
         assert(font);
         assert(strlen(mess)<=MAXMESSAGELEN);
     #endif
-#ifndef TARGET_N64
     if (g_PortHudMsgQuiet)
     {
         return;
     }
-#endif
-    if (getPlayerCount() == 1)
+    if (portRegimeCount() == 1)
     {
         if (display_statusbar < 5)
         {
@@ -13799,7 +15117,7 @@ void bondviewIntroCameraTextTick(void)
         {
             g_CurrentPlayer->bondmesscnt -= g_ClockTimer;
 
-            if (getPlayerCount() == 1)
+            if (portRegimeCount() == 1)
             {
                 if (g_CurrentPlayer->bondmesscnt < 0)
                 {
@@ -13813,7 +15131,7 @@ void bondviewIntroCameraTextTick(void)
             }
         }
 
-        if ((getPlayerCount() == 1) && (g_CurrentPlayer->bondmesscnt < 0) && (display_statusbar > 0))
+        if ((portRegimeCount() == 1) && (g_CurrentPlayer->bondmesscnt < 0) && (display_statusbar > 0))
         {
             if (display_statusbar >= 2)
             {
@@ -13844,7 +15162,7 @@ Gfx* hudmsgBottomRender(Gfx* arg0)
     if ((g_CurrentPlayer->hudmessoff == FALSE) && (g_CurrentPlayer->bondmesscnt >= 0) && (g_CurrentPlayer->mpmenuon == FALSE))
     {
         var_v1 = 0;
-        if (getPlayerCount() == 1)
+        if (portRegimeCount() == 1)
         {
             if ((u8) *stringbuffer_lowerleft[status_bar_text_buffer_index] != 0)
             {
@@ -13950,12 +15268,47 @@ Gfx* hudmsgBottomRender(Gfx* arg0)
 }
 
 
+static void portCoopTopReset(void);
+
+/* CO-OP HUD HIDE REASONS (docs/port/netplay-coop.md "Top text and countdown
+ * after a death"). Rare keeps ONE g_UpperTextDisplayFlag for the top text's
+ * hide reasons - the watch (LOCKCONTROLS), a control lock (NOCONTROL), the
+ * damage flash (NOTIMER) - which is right for one Bond. In Co-Op every
+ * player's pass sets and clears them, and a death sets NOTIMER in the flash
+ * that only clears for a LIVING player (bondviewPlayerTickDamageAndHealth):
+ * any teammate's death hid every player's top text on that machine until
+ * some player respawned there, for good once a player was out of lives (Murk:
+ * "When a player dies, the text boxes on top stop working"). In Co-Op the
+ * reasons are each player's own; GE_COOPHUDFLAGS=0 = the shared flag (A/B). */
+static s32 s_CoopUpperFlag[MAX_PLAYER_COUNT];
+static u32 s_PortTopDrawn[MAX_PLAYER_COUNT];   /* top text frames drawn per player (GE_HUDFLAGLOG) */
+
+s32 portCoopHudFlagsOn(void)
+{
+    static s32 on = -1;
+
+    portEnvNot0("GE_COOPHUDFLAGS", &on);
+    return on && portCoopActive();
+}
+
+/** the top text's hide reasons for the player being drawn / ticked */
+static s32 portUpperTextHidden(void)
+{
+    if (portCoopHudFlagsOn())
+    {
+        return g_UpperTextDisplayFlag | s_CoopUpperFlag[get_cur_playernum() & MAX_PLAYER_MASK];
+    }
+    return g_UpperTextDisplayFlag;
+}
+
 void bondviewResetUpperTextDisplay(void)
 {
     upper_text_window_timer = -1;
     display_upper_text_window = 0;
     upper_text_buffer_index = 0;
     g_UpperTextDisplayFlag = 0;
+    portCoopTopReset();
+    memset(s_CoopUpperFlag, 0, sizeof(s_CoopUpperFlag));
 }
 
 
@@ -13993,13 +15346,117 @@ void hudmsgTopShow(char* mess)
 #endif
 }
 
+/* CO-OP TALK TEXT (docs/port/coop.md). Each player has their own top text
+ * window, so a character's lines reach only the players near it (chr.c
+ * chrCoopTalkAudience). The globals hold the window of the player being drawn
+ * (portCoopTopLoad / portCoopTopStore around the HUD); between draws each
+ * window lives here. One shared window also ran its timer once per player
+ * each frame, so lines left early. */
+#if defined(LEFTOVERDEBUG)
+#define PORT_TOPBUF stringbuffer_top
+#else
+#define PORT_TOPBUF dword_CODE_bss_80079DC8
+#endif
+static char s_CoopTopBuf[MAX_PLAYER_COUNT][sizeof(PORT_TOPBUF)];
+static s32 s_CoopTopIndex[MAX_PLAYER_COUNT];
+static s32 s_CoopTopCount[MAX_PLAYER_COUNT];
+static s32 s_CoopTopTimer[MAX_PLAYER_COUNT] = {-1, -1, -1, -1,
+#if MAX_PLAYER_COUNT > 4
+    -1, -1, -1, -1
+#endif
+};
+
+void portCoopTopLoad(s32 p)
+{
+    memcpy(PORT_TOPBUF, s_CoopTopBuf[p], sizeof(PORT_TOPBUF));
+    upper_text_buffer_index = s_CoopTopIndex[p];
+    display_upper_text_window = s_CoopTopCount[p];
+    upper_text_window_timer = s_CoopTopTimer[p];
+}
+
+void portCoopTopStore(s32 p)
+{
+    memcpy(s_CoopTopBuf[p], PORT_TOPBUF, sizeof(PORT_TOPBUF));
+    s_CoopTopIndex[p] = upper_text_buffer_index;
+    s_CoopTopCount[p] = display_upper_text_window;
+    s_CoopTopTimer[p] = upper_text_window_timer;
+}
+
+/** Show a top text line to each player in the mask. */
+void hudmsgTopShowCoop(char *mess, u32 players)
+{
+    s32 p;
+
+    for (p = 0; p < MAX_PLAYER_COUNT; p++)
+    {
+        if (players & (1u << p))
+        {
+            portCoopTopLoad(p);
+            hudmsgTopShow(mess);
+            portCoopTopStore(p);
+        }
+    }
+}
+
+/** Show a bottom message to each player in the mask (each has its own line). */
+void hudmsgBottomShowCoop(char *mess, u32 players)
+{
+    const s32 self = get_cur_playernum();
+    s32 p;
+
+    for (p = 0; p < getPlayerCount(); p++)
+    {
+        if (players & (1u << p))
+        {
+            set_cur_player(p);
+            HUDMESSAGEBOTTOM(mess);
+        }
+    }
+    set_cur_player(self);
+}
+
+static void portCoopTopReset(void)
+{
+    s32 p;
+
+    for (p = 0; p < MAX_PLAYER_COUNT; p++)
+    {
+        memset(s_CoopTopBuf[p], 0, sizeof(s_CoopTopBuf[p]));
+        s_CoopTopIndex[p] = 0;
+        s_CoopTopCount[p] = 0;
+        s_CoopTopTimer[p] = -1;
+    }
+}
+
+/* GE_HUDFLAGLOG=1 (net.c, once a second in a soak): each player's HUD hide
+ * reasons on this machine - the bottom line's (hudmessoff), the top text's
+ * (shared | own), the countdown's - and how many frames its top text drew */
+void portHudFlagsLog(u32 t)
+{
+    s32 p;
+
+    for (p = 0; p < getPlayerCount() && p < MAX_PLAYER_COUNT; p++)
+    {
+        const struct player *pl = g_playerPointers[p];
+
+        if (pl == NULL)
+        {
+            continue;
+        }
+        fprintf(stderr, "ge: hudflags t=%u seat%d dead=%d hudoff=%x upper=%x/%x clock=%x cd=%.0f run=%d topq=%d topdrawn=%u\n",
+                (unsigned) t, (int) p, (int) pl->bonddead, (unsigned) pl->hudmessoff, (unsigned) g_UpperTextDisplayFlag,
+                (unsigned) s_CoopUpperFlag[p], (unsigned) portClockHiddenSeat(p), clock_time, (int) clock_enable,
+                (int) (portCoopActive() ? s_CoopTopCount[p] : display_upper_text_window), (unsigned) s_PortTopDrawn[p]);
+    }
+}
+
 
 /**
  * Address 0x7F08A9F8.
  */
 void bondviewUpperTextWindowTimerTick(void)
 {
-    if ((g_UpperTextDisplayFlag == FALSE) && (g_CurrentPlayer->mpmenuon == FALSE))
+    if ((portUpperTextHidden() == FALSE) && (g_CurrentPlayer->mpmenuon == FALSE))
     {
         if (upper_text_window_timer >= 0)
         {
@@ -14255,6 +15712,143 @@ Gfx *sub_GAME_7F08AAE8(Gfx *gdl)
 }
 
 
+/* REAL BODY HEIGHT. The body the other players see was stood on its tile's
+ * floor every tick (CHRFLAG_INIT below; chr.c sub_GAME_7F01FC10 puts an INIT
+ * chr on the ground), while the player itself is at field_70: its eye, its
+ * collision box (bondviewGetPropHeightRelatedValues) and the wire's y70 all
+ * read that. So a player who walked off a ledge fell on its own screen and was
+ * on the floor at once on everyone else's, and one climbing a ladder
+ * (stanHeight raised, field_70 easing up to it) stood at its foot until the
+ * tile changed. Shots were tested on that drawn body.
+ *
+ * playerTick now names the body it is placing, and chr.c asks here where its
+ * feet go: field_70 where that is above the floor, else the floor (field_70
+ * lags the floor up a slope: the feet never sink into it). The model root's
+ * own ground stays the floor, so the shadow stays on it. Drawing and the hit
+ * test on the drawn body only: nothing of the player's state changes, nothing
+ * on the wire. A tank's driver stays inside it, on the floor.
+ *
+ * Off unless the Body Height Fix is on (port_mpcheats.c portFixBodyHeight): in
+ * a multiplayer match Gameplay Options' row, which online is the host's (shots
+ * are judged on the drawn body, so every machine has to draw the same one); in
+ * Co-Op the Fixes page's, each machine's own. GE_BODYHEIGHT=0|1 forces it off /
+ * on for a test, on that machine only. */
+static const ChrRecord *s_PortBodyFeetChr;   /* the body playerTick is placing (NULL: none) */
+static f32 s_PortBodyFeetY;                  /* ...its player's field_70 */
+static f32 s_PortBodyLift;                   /* ...and how far above the floor chr.c put it */
+/* The lift stays in the root's height until the next placement (portModelRootLift) */
+static u32 s_PortBodyLifted;                        /* bit i: seat i's body root has a lift in it */
+static f32 s_PortBodyLastLift[MAX_PLAYER_COUNT];    /* ...this much */
+static f32 s_PortBodyLastY[MAX_PLAYER_COUNT];       /* ...and stands at this height (to know it is still that placement) */
+
+static s32 portBodyHeightOn(void)
+{
+    static s32 env = -2;
+
+    if (env == -2)
+    {
+        const char *e = getenv("GE_BODYHEIGHT");
+
+        env = (e != NULL && e[0] != '\0') ? (e[0] != '0') : -1;
+    }
+    return (env >= 0) ? env : portFixBodyHeight();
+}
+
+/* chr.c sub_GAME_7F01FC10, an INIT chr: the height its feet stand at, over
+ * `ground` (its tile's floor under it) */
+f32 portPlayerBodyGround(const ChrRecord *chr, f32 ground)
+{
+    if (chr == NULL || chr != s_PortBodyFeetChr || !(s_PortBodyFeetY > ground))
+    {
+        return ground;
+    }
+    s_PortBodyLift = s_PortBodyFeetY - ground;
+    return s_PortBodyFeetY;
+}
+
+/* portCoopWatchHoldRoot (model.c, right after the placement above): the lift
+ * of the body being placed, for a root it holds at its standing height */
+static f32 portBodyFeetLift(const Model *model)
+{
+    return (s_PortBodyFeetChr != NULL && model->chr == s_PortBodyFeetChr) ? s_PortBodyLift : 0.0f;
+}
+
+/* model.c modelSetAnimation2: a new anim starts from "the root's height above
+ * its ground", which for a lifted body is the anim's height plus the lift -
+ * and the next placement adds its lift again: the body a fall's height too
+ * high until the blend ran out. This is the part of `rooty` (the root's
+ * height now) that is such a lift: 0 for anything but a player's body still
+ * standing where playerTick last put it. */
+f32 portModelRootLift(const Model *model, f32 rooty)
+{
+    s32 i;
+
+    if (s_PortBodyLifted == 0)
+    {
+        return 0.0f;
+    }
+    for (i = 0; i < getPlayerCount() && i < MAX_PLAYER_COUNT; i++)
+    {
+        if (((s_PortBodyLifted >> i) & 1) && g_playerPointers[i] != NULL && g_playerPointers[i]->bodyModel == model
+            && s_PortBodyLastY[i] == rooty)
+        {
+            return s_PortBodyLastLift[i];
+        }
+    }
+    return 0.0f;
+}
+
+/* playerTick, around the chrTick that places seat `index`'s body */
+static void portBodyFeetBegin(s32 index, const ChrRecord *chr)
+{
+    struct portTankSeat tank;
+
+    s_PortBodyFeetChr = NULL;
+    s_PortBodyLift = 0.0f;
+    if (!portBodyHeightOn())
+    {
+        return;
+    }
+    portTankSeatRead(index, &tank);
+    if (tank.intank == 1)
+    {
+        return;   /* driving: stanHeight is the tank's top, the body sits inside */
+    }
+    s_PortBodyFeetChr = chr;
+    s_PortBodyFeetY = g_playerPointers[index]->field_70;
+}
+
+/* ...and after it: the lift that placement used (0 on the floor) */
+static f32 portBodyFeetEnd(void)
+{
+    const f32 lift = s_PortBodyLift;
+
+    s_PortBodyFeetChr = NULL;
+    s_PortBodyLift = 0.0f;
+    return lift;
+}
+
+/* ...and once the root has its height for this tick: what of it is the lift */
+static void portBodyFeetPlaced(s32 index, const ChrRecord *chr, f32 lift)
+{
+    if (index < 0 || index >= MAX_PLAYER_COUNT)
+    {
+        return;
+    }
+    if (lift > 0.0f)
+    {
+        const union ModelRwData *rw = modelGetNodeRwData(chr->model, chr->model->obj->RootNode);
+
+        s_PortBodyLifted |= 1u << index;
+        s_PortBodyLastLift[index] = lift;
+        s_PortBodyLastY[index] = rw->Header.pos.y;
+    }
+    else
+    {
+        s_PortBodyLifted &= ~(1u << index);
+    }
+}
+
 /**
  * Address: 0x7F08B0F0
  */
@@ -14289,6 +15883,7 @@ s32 playerTick(PropRecord *prop)
     struct WeaponObjRecord *rightobj;
     s32 setanim;
     struct player **ppointers;
+    f32 bodylift;
  
     index = getPlayerPointerIndex(prop);
     chr = prop->chr;
@@ -14345,9 +15940,11 @@ s32 playerTick(PropRecord *prop)
 
     if (get_cur_playernum() == index)
     {
-        goto clear_and_return;
+        {
+            goto clear_and_return;
+        }
     }
- 
+
     anim = 0;
     firingtable = NULL;
     local90 = -1.0f;
@@ -14698,6 +16295,7 @@ join_768:
     chrSetFiring(chr, GUNRIGHT, ppointers[index]->hands[GUNRIGHT].field_87D);
     chrSetFiring(chr, GUNLEFT, ppointers[index]->hands[GUNLEFT].field_87D);
  
+    portBodyFeetBegin(index, chr);   /* REAL BODY HEIGHT (above) */
     tailret = chrTick(prop);
  
     for (i = 0; i != 2; i++)

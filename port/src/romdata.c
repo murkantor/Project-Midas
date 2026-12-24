@@ -7,12 +7,13 @@
  * implementation notes and gotchas). Modelled on the Perfect Dark port's
  * romdata.c, and sits underneath ob.c rather than beside it.
  *
- * This file finds, validates and normalises the ROM, inflates its data segment
- * with the game's own 1172 inflater, parses the 727-entry file directory
- * (file_resource_table), and checks the ROM-segment table generated from
- * scripts/filelist.u.csv. Modded-ROM support lives on the mod-loader branch,
- * not here. GE_ROMDATA=0 skips the ROM entirely and uses the compiled-in
- * assets.
+ * PHASE A (this file's first landing): find, validate and normalise the
+ * ROM, inflate its data segment with the game's own 1172 inflater, parse
+ * the 727-entry file directory (file_resource_table, the "21990 file"),
+ * check the ROM-segment table generated from scripts/filelist.u.csv, and
+ * enumerate ./Mods. READ-ONLY: nothing in the game consumes any of it yet
+ * - the compiled-in assets still run the game. GE_ROMDATA=0 skips the ROM
+ * entirely (the knob and the compiled-in path both go in the last phase).
  *
  * ROM resolution order (first that loads wins, always logged):
  *   1. argv[1] not starting with '-'   (drag-and-drop onto ge.exe)
@@ -21,92 +22,35 @@
  *   4. midas.ini [data] rom=<path>         (relative = next to the exe)
  *   5. <exe dir>/Data/*                 (alphabetical, first valid file)
  *   6. <exe dir>/baserom.u.z64, <exe dir>/../baserom.u.z64  (dev tree)
+ *   7. a native file dialog (video.c portRomPickFile), saved as [data] rom=
  *
  * Formats: .z64 (80 37 12 40), .v64 byte-swapped (37 80 40 12) and .n64
  * word-swapped (40 12 37 80), detected from the first four bytes (never the
  * extension) and normalised to z64 order in memory.
  *
- * Stock cart only: the size must be at least a stock cart's, the header must
- * read GOLDENEYE / NGE (a renamed header only warns when the file was named
- * explicitly), the file table must parse, and the whole-image CRC32 must match
- * the retail (U) cart (B6330846). Modded ROMs, other regions and bad dumps are
- * rejected with a message saying so; the CIC-6102 CRC is only reported.
+ * Acceptance (mod-loader): size must be at least a stock cart, the magic
+ * must be one of the three, the header title/game-code must read
+ * GOLDENEYE / NGE (a renamed header only warns when the file was named
+ * explicitly), and the file table must parse. The whole-image CRC32 and
+ * the CIC-6102 CRC are reported only - a modded ROM (R3: relocated/resized
+ * files, expanded carts) is this branch's business; pc-port rejects it.
  *
  * WHERE THE BUFFER LIVES IS LOAD-BEARING: fast3d's seg_addr() treats any
  * word with top byte 1..15 that fails PORT_IS_HOST_ADDR() as a segment
  * reference, so a ROM mapped below 0x10000000 would break display lists that
  * point into it. portAllocHighDedicated (pcsched.c) maps it high.
  *
- * Knobs: [data] rom= (midas.ini), GE_ROM, GE_ROMDATA=0, GE_ROMDBG=1 (per-file and
- * per-segment lines; scripts/port/romtable_lint.py diffs them against
- * scripts/filelist.u.csv).
+ * Knobs: [data] rom= / mods= (midas.ini), GE_ROM, GE_ROMDATA=0, GE_ROMDBG=1
+ * (per-file + per-segment lines; scripts/port/romtable_lint.py diffs them
+ * against scripts/filelist.u.csv).
  */
-#ifndef _WIN32
-/* 32-bit ELF (linux/deck) on a filesystem with 64-bit inodes (WSL drvfs,
- * btrfs, NTFS mounts): plain stat() fails with EOVERFLOW and Data looked
- * missing AND empty in the first Linux smoke. Must precede every include. */
-#define _FILE_OFFSET_BITS 64
-#endif
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdint.h>
-#include <errno.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <dirent.h>
-#ifdef _WIN32
-#include <direct.h> /* _mkdir */
-#endif
-#include <ultra64.h>
-#include "decompress.h" /* decompressdata: the game's own 1172 inflater */
-#include "ob.h"         /* fileentry / resource_lookup_data_entry: the compiled file table */
-#include "image.h"      /* g_Textures / PORT_TEXTURES_MAX: the texture directory */
-#include "assets/obseg/file_resource_id_enums.h" /* OBJ_INDEX_MAX */
-#include "romdata.h"
-#include "../generated/romseg_list.h"
+#include "romdata_internal.h"
+#include "assets/oddtextures.h"
 
-/* port_console.c: same output as the fprintf(stderr, ...) this replaced,
- * plus a silent copy in the tilde console ring (spec section 7). */
-extern void portConLogf(const char *fmt, ...);
-
-/* include/PR/os.h #undef's errno (an OSMesg field carries that name);
- * this is libc's own expansion, brought back under a port name */
-#ifdef _WIN32
-#define port_errno (*_errno())
-#else
-#define port_errno (*__errno_location())
-#endif
-
-extern const char *portRootPath(const char *name); /* main.c: <exe dir>/name */
-extern FILE *portRootFopen(const char *name, const char *mode);
-extern void *portAllocHighDedicated(u32 size);      /* pcsched.c */
-extern void portRomdataSegsApply(void);             /* segments.c: point segment consumers at
-                                                     * the ROM */
-
-/* ---- the US cart, first-hand (docs/port/rom-asset-loading.md section 1) */
-#define ROMDATA_ROM_SIZE        0xC00000u   /* 12,582,912: a stock cart */
-#define ROMDATA_ROM_MAX         (64u << 20) /* sanity cap for a "ROM" */
-#define ROMDATA_CDATA_ROMOFS    0x21990u    /* _cdataSegmentRomStart, 1172 blob */
-#define ROMDATA_CDATA_SIZE      0x3C550u    /* inflates to 247,120 bytes */
-#define ROMDATA_CDATA_ALLOC     (1u << 20)  /* the inflater has no output bound */
-#define ROMDATA_CDATA_VADDR     0x80020D90u /* where the N64 loads it */
-#define ROMDATA_FILETABLE_OFS   0x252C4u    /* file_resource_table[] in cdata (RAM 0x80046054) */
-#define ROMDATA_FILEENTRY_SIZE  12          /* {s32 index; char *filename; u8 *hw_address;} BE */
-#define ROMDATA_MAX_FILES       2048        /* 727 + headroom for a larger directory */
-#define ROMDATA_STOCK_CRC1      0xDCBC50D1u /* GoldenEye 007 (U) header CRCs */
-#define ROMDATA_STOCK_CRC2      0x09FD1AA3u
-#define ROMDATA_STOCK_CRC32     0xB6330846u /* zlib crc32 of the whole stock (U) image */
-
-#ifdef _WIN32
-#define PATHSEP "\\"
-#else
-#define PATHSEP "/"
-#endif
-#define ROMDATA_DATA_DIR "Data"
-
-static u8 *sRom;            /* normalised z64 bytes, high address */
-static u32 sRomSize;
+u8 *sRom;            /* normalised z64 bytes, high address */
+u32 sRomSize;
+u32 sRomCrc32;       /* crc32 of the image as loaded (patched, normalised): the cart's online identity */
+static int sRomInHeap;      /* no high mapping was free: sRom is the heap copy */
 static char sRomPath[1200];
 static enum romsource sRomSource;
 static u8 *sCdata;          /* the inflated data segment: it IS the directory */
@@ -118,7 +62,6 @@ static int sDebug;          /* GE_ROMDBG */
 
 /* midas.ini [data] */
 static char sIniRom[1024];
-static int sArgLangJp;      /* --lang jp (romdataLanguageJp) */
 
 /* the non-file-table ROM regions, from scripts/filelist.u.csv */
 struct romseg {
@@ -128,13 +71,10 @@ struct romseg {
     const char *source;
 };
 #define ROMSEG(n, ofs, sz, src) { #n, ofs, sz, src },
-static const struct romseg sSegs[] = { ROMSEG_LIST() };
+/* not const: romdataAudioLocate re-homes the five audio banks to where
+ * THIS cart's boot code says they are (an expanded mod relocates them) */
+static struct romseg sSegs[] = { ROMSEG_LIST() };
 #undef ROMSEG
-
-static u32 be32(const u8 *p)
-{
-    return ((u32) p[0] << 24) | ((u32) p[1] << 16) | ((u32) p[2] << 8) | (u32) p[3];
-}
 
 static const char *romdataSourceName(enum romsource s)
 {
@@ -145,6 +85,7 @@ static const char *romdataSourceName(enum romsource s)
     case ROMSRC_INI:     return "midas.ini [data] rom=";
     case ROMSRC_DATADIR: return "./" ROMDATA_DATA_DIR " scan";
     case ROMSRC_LEGACY:  return "legacy repo baserom (dev)";
+    case ROMSRC_DIALOG:  return "file dialog";
     default:             return "none";
     }
 }
@@ -174,7 +115,7 @@ static void romdataResolve(char *out, size_t n, const char *rel)
 
 /* a stat failure that is not "no such file" is named (rate-limited): the
  * EOVERFLOW above was invisible as "Data is empty" */
-static int romdataStat(const char *path, struct stat *st)
+int romdataStat(const char *path, struct stat *st)
 {
     if (stat(path, st) == 0) {
         return 1;
@@ -195,7 +136,7 @@ static int romdataIsDir(const char *path)
     return romdataStat(path, &st) && S_ISDIR(st.st_mode);
 }
 
-static int romdataIsFile(const char *path)
+int romdataIsFile(const char *path)
 {
     struct stat st;
     return romdataStat(path, &st) && S_ISREG(st.st_mode);
@@ -203,7 +144,7 @@ static int romdataIsFile(const char *path)
 
 /* create <exe dir>/name when missing (for Data, a fresh install then shows
  * the user where the ROM goes) */
-static void romdataEnsureDir(const char *name)
+void romdataEnsureDir(const char *name)
 {
     const char *path = portRootPath(name);
     int rc;
@@ -230,13 +171,12 @@ static int romdataCmpStr(const void *a, const void *b)
 
 /* sorted names of a directory's entries (regular files when wantdirs=0,
  * directories otherwise); returns the count, names in a caller buffer */
-#define ROMDATA_LIST_MAX 256
-static int romdataListDir(const char *dirpath, int wantdirs, char names[][256], int max)
+int romdataListDir(const char *dirpath, int wantdirs, char names[][256], int max)
 {
     DIR *d = opendir(dirpath);
     struct dirent *de;
-    const char *ptrs[ROMDATA_LIST_MAX];
-    char tmp[ROMDATA_LIST_MAX][256];
+    static const char *ptrs[ROMDATA_LIST_MAX];   /* static: 256 KB is too much stack */
+    static char tmp[ROMDATA_LIST_MAX][256];
     int n = 0;
     int i;
 
@@ -282,7 +222,7 @@ static int romdataListDir(const char *dirpath, int wantdirs, char names[][256], 
     }
     closedir(d);
     /* readdir order is filesystem-dependent; alphabetical is what the
-     * doc promises */
+     * doc promises (and, for Mods, the future default load order) */
     qsort(ptrs, (size_t) n, sizeof(ptrs[0]), romdataCmpStr);
     for (i = 0; i < n; i++) {
         snprintf(names[i], 256, "%s", ptrs[i]);
@@ -292,7 +232,7 @@ static int romdataListDir(const char *dirpath, int wantdirs, char names[][256], 
 
 /* ==== midas.ini [data] ==================================================== */
 
-static char *romdataTrim(char *s)
+char *romdataTrim(char *s)
 {
     size_t len;
 
@@ -347,25 +287,10 @@ s32 romdataIsIniKey(const char *key)
     return strcmp(key, "rom") == 0;
 }
 
-/* Which of the ROM's two text bank sets (L*E or L*J) the game loads: the
- * command line's --lang jp (romdataInit), or GE_LANG=en|jp, which wins. Not a
- * midas.ini key yet (1.1 adds a menu row; docs/port/japanese-language.md).
- * boss.c reads it once, before langInit, into j_text_trigger. */
-s32 romdataLanguageJp(void)
-{
-    const char *e = getenv("GE_LANG");
-
-    if (e != NULL && e[0] != '\0') {
-        return e[0] == 'j' || e[0] == 'J';
-    }
-    return sArgLangJp;
-}
-
 /* ==== byte order ======================================================= */
 
-enum romorder { ORDER_UNKNOWN = 0, ORDER_Z64, ORDER_V64, ORDER_N64 };
 
-static enum romorder romdataDetectOrder(const u8 *p)
+enum romorder romdataDetectOrder(const u8 *p)
 {
     if (p[0] == 0x80 && p[1] == 0x37 && p[2] == 0x12 && p[3] == 0x40) return ORDER_Z64;
     if (p[0] == 0x37 && p[1] == 0x80 && p[2] == 0x40 && p[3] == 0x12) return ORDER_V64;
@@ -373,7 +298,7 @@ static enum romorder romdataDetectOrder(const u8 *p)
     return ORDER_UNKNOWN;
 }
 
-static void romdataNormalise(u8 *rom, u32 size, enum romorder order)
+void romdataNormalise(u8 *rom, u32 size, enum romorder order)
 {
     u32 i;
     if (order == ORDER_V64) {
@@ -404,7 +329,7 @@ static void romdataCrc6102(const u8 *rom, u32 *crc1, u32 *crc2)
     u32 i;
 
     for (i = 0x1000; i < 0x1000 + 0x100000; i += 4) {
-        u32 d = be32(rom + i);
+        u32 d = portBe32(rom + i);
         u32 r;
         if ((t6 + d) < t6) {
             t4++;
@@ -427,46 +352,151 @@ static void romdataCrc6102(const u8 *rom, u32 *crc1, u32 *crc2)
 /* zlib-compatible CRC-32 of the whole image: the "is this the stock
  * cart" answer (the CIC CRC above stops 1 MB in - a setup/model mod
  * leaves it intact). ~12 M table steps; a blink even in a Debug build. */
-static u32 romdataCrc32(const u8 *p, u32 n)
+u32 romdataCrc32(const u8 *p, u32 n)
 {
-    static u32 table[256];
+    /* slicing-by-8: table[k][b] is byte b's CRC seen k bytes further on, so
+     * eight bytes take eight lookups with no dependency between them. The
+     * same polynomial and result as the byte-at-a-time loop (table[0]). */
+    static u32 table[8][256];
     u32 c;
     u32 i;
 
-    if (table[1] == 0) {
+    if (table[0][1] == 0) {
         for (i = 0; i < 256; i++) {
             u32 k;
             c = i;
             for (k = 0; k < 8; k++) {
                 c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
             }
-            table[i] = c;
+            table[0][i] = c;
+        }
+        for (i = 0; i < 256; i++) {
+            u32 k;
+            c = table[0][i];
+            for (k = 1; k < 8; k++) {
+                c = table[0][c & 0xFF] ^ (c >> 8);
+                table[k][i] = c;
+            }
         }
     }
     c = 0xFFFFFFFFu;
-    for (i = 0; i < n; i++) {
-        c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    for (i = 0; i + 8 <= n; i += 8) {
+        const u32 lo = c ^ ((u32) p[i] | ((u32) p[i + 1] << 8) | ((u32) p[i + 2] << 16) | ((u32) p[i + 3] << 24));
+
+        c = table[7][lo & 0xFF] ^ table[6][(lo >> 8) & 0xFF] ^ table[5][(lo >> 16) & 0xFF] ^ table[4][lo >> 24]
+          ^ table[3][p[i + 4]] ^ table[2][p[i + 5]] ^ table[1][p[i + 6]] ^ table[0][p[i + 7]];
+    }
+    for (; i < n; i++) {
+        c = table[0][(c ^ p[i]) & 0xFF] ^ (c >> 8);
     }
     return c ^ 0xFFFFFFFFu;
 }
 
 /* ==== the directory ==================================================== */
 
+/* One of the boot segment's linker-symbol accessors (ROM 0x10BC..: `lui v0,hi
+ * ; jr ra ; addiu v0,v0,lo`, one per symbol): the value it returns on THIS
+ * cart, or 0 when the three words are not that shape. */
+static u32 romdataBootAccessor(const u8 *rom, u32 romsize, u32 ofs)
+{
+    u32 w1, w2, w3;
+
+    if (ofs + 12 > romsize) {
+        return 0;
+    }
+    w1 = portBe32(rom + ofs);
+    w2 = portBe32(rom + ofs + 4);
+    w3 = portBe32(rom + ofs + 8);
+    if ((w1 & 0xFFFF0000u) != 0x3C020000u || w2 != 0x03E00008u || (w3 & 0xFFFF0000u) != 0x24420000u) {
+        return 0;
+    }
+    return ((w1 & 0xFFFFu) << 16) + (u32) (s32) (s16) (w3 & 0xFFFFu);
+}
+
+/* the file table's offset in an inflated data segment: the stock place, else
+ * the first spot where entries 0..7 count up, name strings inside the segment,
+ * at ROM offsets that only grow (a relinked cart moved it) - 0 when none */
+#define ROMDATA_FTAB_PROBE 8
+static u32 romdataFindFileTable(const u8 *cd, u32 n, u32 vaddr)
+{
+    u32 o = ROMDATA_FILETABLE_OFS, i, last;
+    int scan = 0;
+
+    for (;;) {
+        if (o + ROMDATA_FTAB_PROBE * ROMDATA_FILEENTRY_SIZE <= n) {
+            for (i = 0, last = 0x1000u; i < ROMDATA_FTAB_PROBE; i++) {
+                const u8 *e = cd + o + i * ROMDATA_FILEENTRY_SIZE;
+                const u32 np = portBe32(e + 4), hw = portBe32(e + 8);
+                if (portBe32(e) != i) {
+                    break;
+                }
+                if (i > 0) {
+                    if (np < vaddr || np >= vaddr + n || hw < last) {
+                        break;
+                    }
+                    last = hw;
+                }
+            }
+            if (i == ROMDATA_FTAB_PROBE) {
+                return o;
+            }
+        } else if (scan) {
+            return 0;
+        }
+        o = scan ? o + 4 : 0;
+        scan = 1;
+    }
+}
+
 /* inflate cdata and walk file_resource_table into sFiles. 0 = not a
  * usable GoldenEye image (reason logged). */
 static int romdataParseTables(const u8 *rom, u32 romsize)
 {
-    const u8 *src = rom + ROMDATA_CDATA_ROMOFS;
-    u32 n;
+    const u8 *src;
+    u32 n, ftab;
     s32 i;
     s32 ncomp = 0;
     s32 nalias = 0;
+    /* the cart's own word for where its data segment and game code are: the
+     * boot accessors for _cdataSegmentRomStart (0x10C8), the segment's RAM
+     * address (0x10BC) and the game code's ROM start (0x10EC) - stock 0x21990,
+     * 80020D90, 0x34B30. A shape that does not decode keeps the stock place. */
+    u32 cdrom = romdataBootAccessor(rom, romsize, 0x10C8u);
+    u32 cdva = romdataBootAccessor(rom, romsize, 0x10BCu);
+    u32 gcrom = romdataBootAccessor(rom, romsize, 0x10ECu);
+    int bootsays = 1;
 
-    if (ROMDATA_CDATA_ROMOFS + 2 > romsize || src[0] != 0x11 || src[1] != 0x72) {
-        portConLogf("ge: romdata: no 1172 stream at 0x%X (found %02X %02X) - not a GoldenEye (U) image, or the code segment was moved\n",
-                ROMDATA_CDATA_ROMOFS, src[0], src[1]);
+    if (cdrom < 0x1000u || cdrom + 2 > romsize || cdva < 0x80000400u || cdva >= 0x80400000u || gcrom < 0x1000u || gcrom >= romsize) {
+        cdrom = ROMDATA_CDATA_ROMOFS;
+        cdva = ROMDATA_CDATA_VADDR;
+        gcrom = 0x34B30u;
+        bootsays = 0;
+    }
+    src = rom + cdrom;
+    if (cdrom + 2 > romsize || ((src[0] != 0x11 || src[1] != 0x72) && !bootsays)) {
+        portConLogf("ge: romdata: no 1172 stream at 0x%X (found %02X %02X) and no boot code that says where the data segment is - "
+                    "not a GoldenEye image\n", cdrom, src[0], src[1]);
         return 0;
     }
+    if (src[0] != 0x11 || src[1] != 0x72) {
+        /* the game's own inflater skips the two header bytes without looking
+         * (decompress.c computes header_check and drops it), so a cart may put
+         * anything there (Pheonarx's anti-tamper header) - inflate where the
+         * boot code points, as the N64 does */
+        portConLogf("ge: romdata: data segment at 0x%X starts %02X %02X, not 11 72 - the game's inflater ignores those two bytes; inflating as the cart's boot code does\n",
+                cdrom, src[0], src[1]);
+    }
+    if (cdrom != ROMDATA_CDATA_ROMOFS || cdva != ROMDATA_CDATA_VADDR || gcrom != 0x34B30u) {
+        /* A cart rebuilt from source (TankBond): every table, code site and
+         * segment (animation, images, audio) sits somewhere else, and nothing
+         * in the cart says where for most of them - refused by name of the
+         * cause instead of booting into the first stock-offset read. */
+        portConLogf("ge: romdata: this cart's boot code moves its segments: data segment ROM 0x%X at %08X, game code ROM 0x%X "
+                    "(stock 0x%X at %08X, 0x34B30) - a build relinked from source; its other segments cannot be located yet - not loaded\n",
+                cdrom, cdva, gcrom, ROMDATA_CDATA_ROMOFS, ROMDATA_CDATA_VADDR);
+        return 0;
+    }
+    free(sCdata);   /* the previous cart's (a soft reset into another cart re-parses) */
     sCdata = (u8 *) malloc(ROMDATA_CDATA_ALLOC);
     if (sCdata == NULL) {
         portConLogf("ge: romdata: out of memory for cdata\n");
@@ -480,28 +510,33 @@ static int romdataParseTables(const u8 *rom, u32 romsize)
         portConLogf("ge: romdata: cdata inflated to %u bytes, stock is %u - data segment layout differs (JP/EU cart, or a code mod)\n",
                 n, ROMDATA_CDATA_SIZE);
     }
-    if (n < ROMDATA_FILETABLE_OFS + 3 * ROMDATA_FILEENTRY_SIZE) {
-        portConLogf("ge: romdata: cdata too small to hold the file table\n");
+    ftab = romdataFindFileTable(sCdata, n, cdva);
+    if (ftab == 0) {
+        portConLogf("ge: romdata: no file table in the %u-byte data segment (stock %u), neither from the standard inflate nor from the cart's own boot - its stream is damaged, or the patch was made over another base\n",
+                n, ROMDATA_CDATA_SIZE);
         free(sCdata);
         sCdata = NULL;
         return 0;
+    }
+    if (ftab != ROMDATA_FILETABLE_OFS) {
+        portConLogf("ge: romdata: file table at cdata+0x%X (stock 0x%X)\n", ftab, ROMDATA_FILETABLE_OFS);
     }
 
     /* walk until the self-index stops counting (the table is followed
      * by zeros: entry "727" reads index 0 and stops the walk) */
     for (i = 0; i < ROMDATA_MAX_FILES; i++) {
-        const u8 *e = sCdata + ROMDATA_FILETABLE_OFS + (u32) i * ROMDATA_FILEENTRY_SIZE;
+        const u8 *e = sCdata + ftab + (u32) i * ROMDATA_FILEENTRY_SIZE;
         u32 idx, nameptr, hw;
-        if (ROMDATA_FILETABLE_OFS + (u32) (i + 1) * ROMDATA_FILEENTRY_SIZE > n) {
+        if (ftab + (u32) (i + 1) * ROMDATA_FILEENTRY_SIZE > n) {
             break;
         }
-        idx = be32(e);
-        nameptr = be32(e + 4);
-        hw = be32(e + 8);
+        idx = portBe32(e);
+        nameptr = portBe32(e + 4);
+        hw = portBe32(e + 8);
         if (idx != (u32) i) {
             break;
         }
-        if (nameptr < ROMDATA_CDATA_VADDR || nameptr >= ROMDATA_CDATA_VADDR + n) {
+        if (nameptr < cdva || nameptr >= cdva + n) {
             if (i == 0) {
                 sFiles[0].name = "";
             } else {
@@ -511,8 +546,8 @@ static int romdataParseTables(const u8 *rom, u32 romsize)
             /* the padded pool the table points at (there is a SECOND
              * copy of the strings in cdata - resolving against the wrong
              * one yields truncated names; this one is the pointer's) */
-            const char *name = (const char *) sCdata + (nameptr - ROMDATA_CDATA_VADDR);
-            if (memchr(name, '\0', n - (nameptr - ROMDATA_CDATA_VADDR)) == NULL) {
+            const char *name = (const char *) sCdata + (nameptr - cdva);
+            if (memchr(name, '\0', n - (nameptr - cdva)) == NULL) {
                 break; /* unterminated: not a string pool */
             }
             sFiles[i].name = name;
@@ -523,7 +558,7 @@ static int romdataParseTables(const u8 *rom, u32 romsize)
     }
     sFileCount = i;
     if (sFileCount < 3) {
-        portConLogf("ge: romdata: file table at cdata+0x%X did not parse (%d entries)\n", ROMDATA_FILETABLE_OFS, sFileCount);
+        portConLogf("ge: romdata: file table at cdata+0x%X did not parse (%d entries)\n", ftab, sFileCount);
         free(sCdata);
         sCdata = NULL;
         sFileCount = 0;
@@ -577,13 +612,485 @@ bad:
 }
 
 /* every ROMSEG must lie inside the image; a mod that shrank the cart
- * below a region would otherwise read past the buffer later */
+ * below a region would otherwise read past the buffer in Phase B */
+/* ==== audio bank locations: read from THIS cart's boot code ============== */
+
+/* The five audio banks (sfx.ctl/tbl, instruments.ctl/tbl, music.sbk) have
+ * no directory entry: music.c's musicSeqPlayerInit reaches them through
+ * the linker constants _sfxctlSegmentRomStart etc., which the compiler
+ * left as `lui rX, hi` / `addiu rY, rX, lo` pairs in the UNCOMPRESSED
+ * boot segment (ROM 0x1050, vaddr 0x70000450). An expanded mod (GEMod:
+ * instruments.ctl 0x3B4450 -> 0x4198E8, music.sbk 0x419790 -> 0x47EC28)
+ * relocates the banks and patches those immediates - both sites of each,
+ * or the N64 would not play either. So the cart itself says where its
+ * banks are: read both sites, demand they agree and decode as lui/addiu
+ * on the same register, sanity-check what they point at (ctl: 'B1' bank
+ * magic; sbk: a seqCount in 1..127; tbl: after its ctl), and re-home the
+ * romseg_list.h entries. Anything off keeps the stock offsets and the
+ * segments.c pre-flight then decides between ROM and compiled copy.
+ * Offsets are the stock (U) cart's, found by value search (the same code
+ * on GEMod decoded intact); an ASM hack that moves music.c's code is not
+ * followed. Sizes: ctl = tbl - ctl (music.c's own rule); tbl and sbk keep
+ * the stock size when it fits, else run to the end of the ROM. */
+/* A CONSTANT THE CART'S CODE HOLDS: the immediate of a `li rt, imm`
+ * (addiu rt, $zero, imm) at game-code address `vaddr` (uncompressed at ROM
+ * 0x34B30 + vaddr - 0x7F000000). A mod that re-points a constant patches the
+ * immediate in place (RickrollEye: solo_char_load's Bond heads 75/74 -> 78,
+ * because it turned those head slots into whole characters). Only taken
+ * while the word is still that instruction on that register and the value
+ * is in [lo, hi]; anything else - no ROM, moved code - is `fallback`. */
+s32 romdataCodeLi(u32 vaddr, u32 rt, s32 lo, s32 hi, s32 fallback)
+{
+    u32 ofs = 0x34B30u + (vaddr - 0x7F000000u), w;
+    s32 v;
+
+    if (!sLoaded || sRom == NULL || ofs + 4 > sRomSize) {
+        return fallback;
+    }
+    w = portBe32(sRom + ofs);
+    if ((w >> 26) != 0x09u || ((w >> 21) & 0x1Fu) != 0 || ((w >> 16) & 0x1Fu) != rt) {
+        return fallback;
+    }
+    v = (s32) (s16) (w & 0xFFFFu);
+    if (v < lo || v > hi) {
+        return fallback;
+    }
+    if (v != fallback && sDebug) {
+        portConLogf("ge: romdata: code constant at %08X: %d on this cart (compiled %d)\n", vaddr, v, fallback);
+    }
+    return v;
+}
+
+/* A TABLE OFFSET THE CART'S CODE HOLDS: the immediate of `lw rt, imm(rs)` at
+ * game-code `vaddr` - a record index compiled in as a field offset (the
+ * gunbarrel's PitemZ_entries[191] is `lw a0,0x8F4(s0)`; Dark Edition loads
+ * 0x99C = record 205). Only while the word is still that lw on those
+ * registers and the offset is >= 0; anything else is `fallback`. */
+s32 romdataCodeLwImm(u32 vaddr, u32 rt, u32 rs, s32 fallback)
+{
+    u32 ofs = 0x34B30u + (vaddr - 0x7F000000u), w;
+    s32 v;
+
+    if (!sLoaded || sRom == NULL || ofs + 4 > sRomSize) {
+        return fallback;
+    }
+    w = portBe32(sRom + ofs);
+    if ((w >> 26) != 0x23u || ((w >> 21) & 0x1Fu) != rs || ((w >> 16) & 0x1Fu) != rt) {
+        return fallback;
+    }
+    v = (s32) (s16) (w & 0xFFFFu);
+    return v >= 0 ? v : fallback;
+}
+
+/* A FLOAT CONSTANT THE CART'S CODE HOLDS: `lui rt, hi` at game-code `vaddr`
+ * builds the f32 hi << 16 (IDO's way to load 15.0f: lui at,0x4170 ; mtc1).
+ * K.I.L.L.E.R. Expanded makes MoveBond's tank-engine scale 15.0 -> 60.0.
+ * Only while the word is still `lui rt` and the value is finite and in
+ * [lo, hi]; else `fallback`. */
+f32 romdataCodeLuiF32(u32 vaddr, u32 rt, f32 lo, f32 hi, f32 fallback)
+{
+    u32 ofs = 0x34B30u + (vaddr - 0x7F000000u), w, bits;
+    f32 v;
+
+    if (!sLoaded || sRom == NULL || ofs + 4 > sRomSize) {
+        return fallback;
+    }
+    w = portBe32(sRom + ofs);
+    if ((w >> 26) != 0x0Fu || ((w >> 16) & 0x1Fu) != rt) {
+        return fallback;
+    }
+    bits = (w & 0xFFFFu) << 16;
+    memcpy(&v, &bits, sizeof(v));
+    if (!(v >= lo && v <= hi)) {   /* NaN fails too */
+        return fallback;
+    }
+    return v;
+}
+
+/* THE CART'S ALU-IMMEDIATE, APPLIED TO A VALUE. On the stock cart the word at
+ * game-code `vaddr` is `stockWord`, an addi/addiu/slti/sltiu/andi/ori/xori
+ * rt, rs, imm the native C mirrors as an expression of `x` (the value in rs).
+ * A mod that edits that instruction - another compare constant, or another
+ * operation on the same registers (15 carts turn MoveBond's
+ * `xori v1,v0,ITEM_TANKSHELLS` into `addi v1,v0,32`: the tank's turret
+ * never shows a firing flash) - is applied the cart's way; any other word
+ * (moved code, a jump) gives the stock instruction's result. */
+s32 romdataCodeAluImm(u32 vaddr, u32 stockWord, s32 x)
+{
+    u32 ofs = 0x34B30u + (vaddr - 0x7F000000u), w = stockWord, op;
+    s32 simm;
+    u32 zimm;
+
+    if (sLoaded && sRom != NULL && ofs + 4 <= sRomSize) {
+        u32 c = portBe32(sRom + ofs);
+        op = c >> 26;
+        if (op >= 0x08u && op <= 0x0Eu && ((c >> 16) & 0x1Fu) == ((stockWord >> 16) & 0x1Fu) &&
+            ((c >> 21) & 0x1Fu) == ((stockWord >> 21) & 0x1Fu)) {
+            w = c;
+        }
+    }
+    op = w >> 26;
+    simm = (s32) (s16) (w & 0xFFFFu);
+    zimm = w & 0xFFFFu;
+    switch (op) {
+    case 0x08u: /* addi */
+    case 0x09u: /* addiu */
+        return (s32) ((u32) x + (u32) simm);
+    case 0x0Au: /* slti */
+        return x < simm;
+    case 0x0Bu: /* sltiu */
+        return (u32) x < (u32) simm;
+    case 0x0Cu: /* andi */
+        return (s32) ((u32) x & zimm);
+    case 0x0Du: /* ori */
+        return (s32) ((u32) x | zimm);
+    case 0x0Eu: /* xori */
+        return (s32) ((u32) x ^ zimm);
+    default:
+        return x;
+    }
+}
+
+static u32 romdataReadLuiAddiu(u32 luiOfs, u32 addiuOfs, int *ok);
+
+/* The address a `lui r / addiu r,r` pair at game-code addresses (vaddr
+ * 0x7F000000.., uncompressed at ROM 0x34B30) builds on THIS cart; *ok = 0
+ * when the words are no longer that pair (the code was rewritten). */
+u32 romdataCodeLuiAddiu(u32 luiVaddr, u32 addiuVaddr, int *ok)
+{
+    *ok = sRom != NULL;
+    if (!*ok) {
+        return 0;
+    }
+    return romdataReadLuiAddiu(0x34B30u + (luiVaddr - 0x7F000000u), 0x34B30u + (addiuVaddr - 0x7F000000u), ok);
+}
+
+static u32 romdataReadLuiAddiu(u32 luiOfs, u32 addiuOfs, int *ok)
+{
+    u32 w1, w2;
+    s32 lo;
+
+    if (addiuOfs + 4 > sRomSize) {
+        *ok = 0;
+        return 0;
+    }
+    w1 = portBe32(sRom + luiOfs);
+    w2 = portBe32(sRom + addiuOfs);
+    if ((w1 >> 26) != 0x0Fu || (w2 >> 26) != 0x09u || ((w1 >> 16) & 0x1Fu) != ((w2 >> 21) & 0x1Fu)) {
+        *ok = 0;
+        return 0;
+    }
+    lo = (s32) (s16) (w2 & 0xFFFFu);
+    return (u32) (((w1 & 0xFFFFu) << 16) + lo);
+}
+
+static struct romseg *romdataSegByName(const char *name)
+{
+    size_t i;
+    for (i = 0; i < sizeof(sSegs) / sizeof(sSegs[0]); i++) {
+        if (strcmp(sSegs[i].name, name) == 0) {
+            return &sSegs[i];
+        }
+    }
+    return NULL;
+}
+
+static void romdataAudioLocate(void)
+{
+    static const struct {
+        const char *seg;
+        u32 lui[2], addiu[2]; /* two code sites each */
+    } sites[] = {
+        { "sfxctl",         { 0x7698, 0x76C4 }, { 0x769C, 0x76CC } },
+        { "sfxtbl",         { 0x7694, 0x76DC }, { 0x76A0, 0x76E0 } },
+        { "instrumentsctl", { 0x76F4, 0x772C }, { 0x76FC, 0x7734 } },
+        { "instrumentstbl", { 0x76F0, 0x7744 }, { 0x7700, 0x7748 } },
+        { "musicsampletbl", { 0x7784, 0x7800 }, { 0x778C, 0x7804 } },
+    };
+    u32 found[5];
+    size_t i;
+    int moved = 0;
+
+    for (i = 0; i < 5; i++) {
+        int ok1 = 1, ok2 = 1;
+        u32 a = romdataReadLuiAddiu(sites[i].lui[0], sites[i].addiu[0], &ok1);
+        u32 b = romdataReadLuiAddiu(sites[i].lui[1], sites[i].addiu[1], &ok2);
+        if (!ok1 || !ok2 || a != b || a > sRomSize || sRomSize - a < 4) {
+            portConLogf("ge: romdata: audio: %s: boot-code sites at 0x%X/0x%X do not decode to one address (%08X/%08X, ok %d/%d) - stock offsets kept\n",
+                        sites[i].seg, sites[i].lui[0], sites[i].lui[1], a, b, ok1, ok2);
+            return;
+        }
+        found[i] = a;
+    }
+    /* what they point at */
+    if (portBe16(sRom + found[0]) != 0x4231u || portBe16(sRom + found[2]) != 0x4231u) {
+        portConLogf("ge: romdata: audio: ctl banks at 0x%06X/0x%06X lack the 'B1' magic - stock offsets kept\n", found[0], found[2]);
+        return;
+    }
+    if (portBe16(sRom + found[4]) < 1 || portBe16(sRom + found[4]) > 127) {
+        portConLogf("ge: romdata: audio: sequence bank at 0x%06X has seqCount %u - stock offsets kept\n", found[4], portBe16(sRom + found[4]));
+        return;
+    }
+    if (found[1] <= found[0] || found[1] - found[0] > 0x100000u || found[3] <= found[2] || found[3] - found[2] > 0x100000u) {
+        portConLogf("ge: romdata: audio: a .tbl does not follow its .ctl (sfx 0x%06X/0x%06X, inst 0x%06X/0x%06X) - stock offsets kept\n",
+                    found[0], found[1], found[2], found[3]);
+        return;
+    }
+    for (i = 0; i < 5; i++) {
+        struct romseg *s = romdataSegByName(sites[i].seg);
+        if (s == NULL) {
+            continue;
+        }
+        if (s->romofs != found[i]) {
+            portConLogf("ge: romdata: audio: %-15s relocated 0x%06X -> 0x%06X (this cart's boot code)\n", sites[i].seg, s->romofs, found[i]);
+            moved++;
+        }
+        s->romofs = found[i];
+        if (i == 0 || i == 2) {
+            s->size = found[i + 1] - found[i]; /* ctl = tbl - ctl, music.c's rule */
+        } else if (s->romofs + s->size > sRomSize) {
+            s->size = sRomSize - s->romofs; /* tbl / sbk: stock size when it fits, else to the end */
+        }
+    }
+    portConLogf("ge: romdata: audio: 5 bank locations read from the boot code%s\n",
+                moved ? "" : " - all at the stock offsets");
+}
+
+/* ==== animation segments: read from THIS cart's game code ================ */
+
+/* Same idea as the audio banks, for an ASM mod that adds animations
+ * (MarioCharacters): alloc_load_expand_ani_table (game code 0x7F000AAC,
+ * UNCOMPRESSED at ROM 0x355DC..0x35680) holds the animation_data ROM start
+ * (romCopy's a1) and the two offset tables it expands (a0 of both
+ * expand_ani_table_entries calls), and expand_ani_table_entries the
+ * animation_entries ROM start (0x355A4/0x355A8). The mod rewrites that
+ * function inside the same bounds: data 0x28E980 -> 0x299450, tables
+ * 0x80029D6C/0x8002A04C -> 0x80023718/0x80023A04 (186 animations, every
+ * offset changed), and on an 8 MB console it copies 0x40000 of data.
+ * Sizes: the stock size at the stock start; a moved data segment runs to
+ * the cap (the mod's own copy length) and the entries up to the data. */
+static u32 sAnimTable1, sAnimTable2;
+
+void romdataAnimTables(u32 *table1, u32 *table2)
+{
+    *table1 = sAnimTable1;
+    *table2 = sAnimTable2;
+}
+
+/* the lui/addiu pair that last set `reg` before code word `k` (+ its delay
+ * slot) inside [lo, k+1]; 0 when there is none */
+static u32 romdataResolveReg(u32 lo, u32 k, u32 reg)
+{
+    u32 a, l;
+    for (a = k + 4; a >= lo + 4 && a + 12 >= k; a -= 4) {
+        u32 w = portBe32(sRom + a);
+        if ((w >> 26) == 0x09u && ((w >> 21) & 0x1Fu) == reg && ((w >> 16) & 0x1Fu) == reg) {
+            for (l = a - 4; l >= lo && l + 48 >= a; l -= 4) {
+                u32 x = portBe32(sRom + l);
+                if ((x >> 26) == 0x0Fu && ((x >> 16) & 0x1Fu) == reg) {
+                    return ((x & 0xFFFFu) << 16) + (u32) (s32) (s16) (w & 0xFFFFu);
+                }
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void romdataAnimLocate(void)
+{
+    const u32 fnLo = 0x355DC, fnHi = 0x35680;
+    const u32 jalRomCopy = 0x0C001707u, jalExpand = 0x0FC00280u;
+    struct romseg *data = romdataSegByName("animation_data");
+    struct romseg *ent = romdataSegByName("animation_entries");
+    u32 a, dataRom = 0, tables[2] = { 0, 0 }, entRom, cdLo = ROMDATA_CDATA_VADDR;
+    int ok = 1, nCopy = 0, nExp = 0;
+
+    if (data == NULL || ent == NULL || fnHi > sRomSize) {
+        return;
+    }
+    entRom = romdataReadLuiAddiu(0x355A4, 0x355A8, &ok);
+    for (a = fnLo; a < fnHi; a += 4) {
+        u32 w = portBe32(sRom + a);
+        if (w == jalRomCopy) {
+            dataRom = romdataResolveReg(fnLo, a, 5);
+            nCopy++;
+        } else if (w == jalExpand && nExp < 2) {
+            tables[nExp++] = romdataResolveReg(fnLo, a, 4);
+        }
+    }
+    if (!ok || nCopy != 1 || nExp != 2 || dataRom == 0 || entRom == 0 ||
+        dataRom >= sRomSize || entRom >= sRomSize ||
+        tables[0] < cdLo || tables[0] >= cdLo + sCdataSize || tables[1] < cdLo || tables[1] >= cdLo + sCdataSize) {
+        portConLogf("ge: romdata: anim: loader code does not decode (data %06X entries %06X tables %08X/%08X, %d romCopy %d expand) - stock layout kept\n",
+                    dataRom, entRom, tables[0], tables[1], nCopy, nExp);
+        return;
+    }
+    sAnimTable1 = tables[0];
+    sAnimTable2 = tables[1];
+    if (dataRom != data->romofs) {
+        /* up to the next segment (Globalimagetable, its start at 0x100B30
+         * in the image walker); else to the cap, the mod's own copy length */
+        int okNext = 1;
+        u32 next = romdataReadLuiAddiu(0x100B30, 0x100B38, &okNext);
+        data->size = sRomSize - dataRom < ROMDATA_ANIM_DATA_CAP ? sRomSize - dataRom : ROMDATA_ANIM_DATA_CAP;
+        if (okNext && next > dataRom && next - dataRom >= 0xE7E0u && next - dataRom < data->size) {
+            data->size = next - dataRom;
+        }
+        if (dataRom > entRom && dataRom - entRom > ent->size) {
+            ent->size = dataRom - entRom < ROMDATA_ANIM_ENTRIES_CAP ? dataRom - entRom : ROMDATA_ANIM_ENTRIES_CAP;
+        }
+    }
+    if (dataRom != data->romofs || entRom != ent->romofs || tables[0] != 0x80029D6Cu || tables[1] != 0x8002A04Cu) {
+        portConLogf("ge: romdata: anim: this cart's loader: data 0x%06X (+0x%X), entries 0x%06X (+0x%X), tables %08X/%08X (stock 0x%06X, 0x%06X, 80029D6C/8002A04C)\n",
+                    dataRom, data->size, entRom, ent->size, tables[0], tables[1], data->romofs, ent->romofs);
+    }
+    data->romofs = dataRom;
+    ent->romofs = entRom;
+}
+
+/* ==== the other moved segments: fonts, gunbarrel, attract demos ========== */
+
+/* A mod that grows an early segment shifts everything after it
+ * (MarioCharacters: +0xB720 from the fonts on) and patches every
+ * reference - so read them back. The fonts and gunbarrel have a lui/addiu
+ * pair in the UNCOMPRESSED game code (load_font_tables, the gunbarrel
+ * loader; offsets found by value search on the stock cart); the 14 attract
+ * demos are ramrom_table (ramromreplay.c) in the data segment, {rom, 0}
+ * pairs in romseg order. A site that does not decode, or points off the
+ * cart, keeps the stock offset.
+ * SIZES (docs/port/mod-table-indexes.md Round 5): a
+ * mod can grow a segment as well as move it, and the stock size then feeds
+ * the consumer a truncated copy (Goldfinger's gunbarrel RLE is 174006 bytes,
+ * stock 107890: the bottom of its image decoded leftover bytes).
+ *   gunbarrel  the RLE stream's own length (romdataRleStreamLen: header w,h,
+ *              then {count, value} pairs from +10 until w*h pixels), 64-byte
+ *              aligned like title.c's copy; the cart's own end constant
+ *              (lui/addiu 0x3D948/0x3D954) is logged beside it. Stock walks
+ *              to 107890 -> 0x1A580, the stock size.
+ *   fonts      End - Start, two lui/addiu pairs in load_font_tables; the
+ *              port's font buffers are fixed at the stock size, so a
+ *              different one is only reported (none of Murk's 347 carts).
+ *   demos      ramromreplay.c reads a demo through its own header, never by
+ *              the segment size; the stock size only bounds the check. */
+#define ROMDATA_GUNBARREL_PIXELS_MAX 0x40400u  /* title.c's decode buffer */
+#define ROMDATA_GUNBARREL_STREAM_CAP 0x80000u  /* sane bound on the walk */
+
+/* bytes an rle_expand_8bit stream at p occupies (header + pairs), or 0 when
+ * it does not end inside `avail` or its w*h does not fit the decode buffer */
+static u32 romdataRleStreamLen(const u8 *p, u32 avail, u32 *w, u32 *h)
+{
+    s32 remaining;
+    u32 i = 10;
+
+    *w = *h = 0;
+    if (avail < 12) {
+        return 0;
+    }
+    *w = portBe16(p);
+    *h = portBe16(p + 2);
+    if (*w == 0 || *h == 0 || *w * *h > ROMDATA_GUNBARREL_PIXELS_MAX) {
+        return 0;
+    }
+    remaining = (s32) (*w * *h);
+    while (remaining > 0) {
+        if (i + 2 > avail) {
+            return 0;
+        }
+        remaining -= p[i];
+        i += 2;
+    }
+    return i;
+}
+
+static void romdataSegsLocate(void)
+{
+    static const struct { const char *seg; u32 lui, addiu; } sites[] = {
+        { "fontbankgothic", 0xE1768, 0xE1780 },
+        { "fontzurichbold", 0xE17F4, 0xE180C },
+        { "gunbarrel",      0x3D928, 0x3D94C },
+    };
+    static const char *const ramrom[] = {
+        "ramrom_Dam_1", "ramrom_Dam_2", "ramrom_Facility_1", "ramrom_Facility_2", "ramrom_Facility_3",
+        "ramrom_Runway_1", "ramrom_Runway_2", "ramrom_BunkerI_1", "ramrom_BunkerI_2", "ramrom_Silo_1",
+        "ramrom_Silo_2", "ramrom_Frigate_1", "ramrom_Frigate_2", "ramrom_Train",
+    };
+    const u32 ramromTable = 0x800483F0u; /* ramrom_table: 14 x {u32 rom, u32 0} */
+    size_t i;
+
+    for (i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
+        struct romseg *s = romdataSegByName(sites[i].seg);
+        int ok = 1;
+        u32 a = romdataReadLuiAddiu(sites[i].lui, sites[i].addiu, &ok);
+        if (s == NULL || !ok || a > sRomSize || s->size > sRomSize - a) {   /* not a + size: that wraps */
+            portConLogf("ge: romdata: seg %s: code site 0x%X does not decode to a ROM span (%06X) - stock offset kept\n",
+                        sites[i].seg, sites[i].lui, a);
+            continue;
+        }
+        if (a != s->romofs) {
+            portConLogf("ge: romdata: seg %-15s relocated 0x%06X -> 0x%06X (this cart's game code)\n", s->name, s->romofs, a);
+            s->romofs = a;
+        }
+    }
+    /* the gunbarrel's size: its own RLE stream (see the SIZES note above) */
+    {
+        struct romseg *s = romdataSegByName("gunbarrel");
+        u32 w, h, len = 0, size, avail, end;
+        int okEnd = 1;
+        if (s != NULL && s->romofs < sRomSize) {
+            avail = sRomSize - s->romofs < ROMDATA_GUNBARREL_STREAM_CAP ? sRomSize - s->romofs : ROMDATA_GUNBARREL_STREAM_CAP;
+            len = romdataRleStreamLen(sRom + s->romofs, avail, &w, &h);
+            end = romdataReadLuiAddiu(0x3D948, 0x3D954, &okEnd);
+            size = (len + 0x3Fu) & ~0x3Fu;   /* title.c copies ALIGN64(end - start) */
+            if (len == 0 || size > sRomSize - s->romofs) {
+                portConLogf("ge: romdata: seg gunbarrel: the RLE stream at 0x%06X does not walk (%ux%u) - stock size 0x%X kept\n",
+                            s->romofs, w, h, s->size);
+            } else if (size != s->size) {
+                portConLogf("ge: romdata: seg gunbarrel: %ux%u RLE stream is %u bytes - size 0x%X (stock 0x%X; this cart's code end says 0x%X)\n",
+                            w, h, len, size, s->size, okEnd && end > s->romofs ? end - s->romofs : 0);
+                s->size = size;
+            }
+        }
+    }
+    /* the fonts' sizes: End - Start in load_font_tables (reported only) */
+    {
+        static const struct { const char *seg; u32 endLui, endAddiu, startLui, startAddiu; } fsz[] = {
+            { "fontbankgothic", 0xE171C, 0xE1730, 0xE1720, 0xE172C },
+            { "fontzurichbold", 0xE17BC, 0xE17C8, 0xE17C0, 0xE17C4 },
+        };
+        for (i = 0; i < sizeof(fsz) / sizeof(fsz[0]); i++) {
+            struct romseg *s = romdataSegByName(fsz[i].seg);
+            int ok1 = 1, ok2 = 1;
+            u32 e = romdataReadLuiAddiu(fsz[i].endLui, fsz[i].endAddiu, &ok1);
+            u32 b = romdataReadLuiAddiu(fsz[i].startLui, fsz[i].startAddiu, &ok2);
+            if (s != NULL && ok1 && ok2 && e - b != s->size) {
+                portConLogf("ge: romdata: seg %s: this cart's code sizes it 0x%X, the port's buffer is the stock 0x%X - stock size read\n",
+                            fsz[i].seg, e - b, s->size);
+            }
+        }
+    }
+    if (sCdata != NULL && ramromTable - ROMDATA_CDATA_VADDR + 14 * 8 <= sCdataSize) {
+        const u8 *t = sCdata + (ramromTable - ROMDATA_CDATA_VADDR);
+        for (i = 0; i < 14; i++) {
+            struct romseg *s = romdataSegByName(ramrom[i]);
+            u32 a = portBe32(t + i * 8);
+            if (s == NULL || a == 0 || a > sRomSize || s->size > sRomSize - a) {
+                continue;
+            }
+            if (a != s->romofs) {
+                portConLogf("ge: romdata: seg %-15s relocated 0x%06X -> 0x%06X (this cart's ramrom_table)\n", s->name, s->romofs, a);
+                s->romofs = a;
+            }
+        }
+    }
+}
+
 static int romdataCheckSegs(u32 romsize)
 {
     int bad = 0;
     size_t i;
     for (i = 0; i < sizeof(sSegs) / sizeof(sSegs[0]); i++) {
-        int ok = sSegs[i].romofs + sSegs[i].size <= romsize;
+        int ok = sSegs[i].romofs <= romsize && sSegs[i].size <= romsize - sSegs[i].romofs;
         if (!ok) {
             bad++;
         }
@@ -598,8 +1105,30 @@ static int romdataCheckSegs(u32 romsize)
 
 /* ==== loading one candidate ============================================ */
 
+
 /* strict: a ./Data scan candidate must pass the header check; an
  * explicitly named ROM only warns (a mod may have renamed the cart). */
+/* The first `want` bytes of a file (fewer when it is shorter) and, when `len`
+ * is not NULL, its length. Returns the count read; -1 = cannot open. */
+static int romdataPeekMagic(const char *path, u8 *magic, size_t want, long *len)
+{
+    FILE *f = fopen(path, "rb");
+    size_t n;
+
+    if (f == NULL) {
+        return -1;
+    }
+    if (len != NULL) {
+        fseek(f, 0, SEEK_END);
+        *len = ftell(f);
+        fseek(f, 0, SEEK_SET);
+    }
+    n = fread(magic, 1, want, f);
+    fclose(f);
+    return (int) n;
+}
+
+
 static int romdataTryLoad(const char *path, enum romsource source, int strict)
 {
     FILE *f;
@@ -674,42 +1203,73 @@ static int romdataTryLoad(const char *path, enum romsource source, int strict)
      * lacks the handling mods need and would fail later in confusing ways. An
      * explicitly named file is rejected too; only the header check above is
      * lenient. */
-    crc32 = romdataCrc32(buf, (u32) len);
-    if (crc32 != ROMDATA_STOCK_CRC32) {
-        portConLogf("ge: romdata: %s: image crc32 %08X is not the stock GoldenEye 007 (U) cart (%08X) - a modded ROM, another region, or a bad dump; this build loads the stock cart only (modded ROMs need the mod-loader build) - %s\n",
-                path, crc32, ROMDATA_STOCK_CRC32, strict ? "skipped" : "NOT loaded");
+    {   /* timed: it is the cart's online identity too (romdataCartCrc32) */
+        const clock_t c0 = clock();
+        crc32 = romdataCrc32(buf, (u32) len);
+        portConLogf("ge: romdata: image crc32 %08X over %ld bytes in %ld ms\n", crc32, len,
+                (long) ((clock() - c0) * 1000 / CLOCKS_PER_SEC));
+    }
+    if (crc32 != ROMDATA_STOCK_CRC32)
+    {
+        portConLogf("ge: romdata: %s: image crc32 %08X is not the stock cart's (%08X) - not loaded (%s)\n",
+                path, crc32, (u32) ROMDATA_STOCK_CRC32, romdataSourceName(source));
         free(buf);
         return 0;
     }
 
-    /* it is the stock GoldenEye image: move it high (see the file comment) */
+    /* A SOFT RESET INTO ANOTHER CART (romdataReload): the image this one
+     * replaces goes first - it passed every check above, so the old one is
+     * no longer the fallback - and its address range is free for this one.
+     * 32-bit: never hold two 16-64 MB carts at once. */
+    if (sRom != NULL) {
+        if (sRomInHeap) {
+            free(sRom);
+        } else {
+            portFreeHighDedicated(sRom, sRomSize);
+        }
+        sRom = NULL;
+    }
+
+    /* move it high (see the file comment) */
     high = (u8 *) portAllocHighDedicated((u32) len);
+    sRomInHeap = (high == NULL);
     if (high == NULL) {
+#if UINTPTR_MAX > 0xFFFFFFFFu
+        /* 64-bit: the heap copy is outside the DL window, so a segment word
+         * pointing into it would truncate; portAllocHighDedicated already
+         * said why, this is only the backstop */
+        portConLogf("ge: romdata: no address inside [0x10000000,0x80000000) for the %ld-byte ROM - cannot run\n", len);
+        exit(1);
+#endif
         portConLogf("ge: romdata: no high address for the %ld-byte ROM - keeping the heap copy (segment refs into it would misresolve in fast3d)\n", len);
         high = buf;
     } else {
         memcpy(high, buf, (size_t) len);
         free(buf);
+        /* always-on, like the arena lines: the ROM's mapping, for the log */
+        portConLogf("ge: romdata: ROM mapped at %p..%p (base 0x%08llX size 0x%lX)\n", (void *) high,
+                (void *) (high + len), (unsigned long long) (uintptr_t) high, (unsigned long) len);
     }
     sRom = high;
     sRomSize = (u32) len;
+    sRomCrc32 = crc32;
     sRomSource = source;
     snprintf(sRomPath, sizeof(sRomPath), "%s", path);
 
     /* always-on: which candidate won and what it was */
-    portConLogf("ge: romdata: ROM = %s (%s) %u bytes, %s\n", path, romdataSourceName(source), sRomSize,
+    portConLogf("ge: romdata: ROM = %s (%s) %u bytes at %p, %s\n", path, romdataSourceName(source), sRomSize, (void *) sRom,
             order == ORDER_Z64 ? "z64 order" : order == ORDER_V64 ? ".v64 byte-swapped, normalised" : ".n64 word-swapped, normalised");
-    hcrc1 = be32(sRom + 0x10);
-    hcrc2 = be32(sRom + 0x14);
+    hcrc1 = portBe32(sRom + 0x10);
+    hcrc2 = portBe32(sRom + 0x14);
     romdataCrc6102(sRom, &crc1, &crc2);
-    portConLogf("ge: romdata: header \"%s\" %.4s cic-crc %08X/%08X (computed %08X/%08X, %s), image crc32 %08X = stock GoldenEye 007 (U)\n",
+    portConLogf("ge: romdata: header \"%s\" %.4s cic-crc %08X/%08X (computed %08X/%08X, %s), image crc32 %08X = %s (informational)\n",
             title, (const char *) sRom + 0x3B, hcrc1, hcrc2, crc1, crc2,
             (crc1 == hcrc1 && crc2 == hcrc2) ? "consistent" : "STALE - emulators may refuse it; the port does not care",
-            crc32);
+            crc32, crc32 == ROMDATA_STOCK_CRC32 ? "stock GoldenEye 007 (U)" : "MODIFIED image (a mod, another region, or a bad dump - the file table decides)");
     return 1;
 }
 
-/* ==== file-table classes (text banks) =================================== */
+/* ==== file-table classes (Phase C: text banks) ========================== */
 
 extern fileentry file_resource_table[];                       /* ob.c (compiled, name + linked data) */
 extern resource_lookup_data_entry resource_lookup_data_array[]; /* ob.c (rom_size etc.) */
@@ -757,8 +1317,8 @@ static enum romfileclass romdataClassOf(const char *name)
     if (strncmp(name, "Usetup", 6) == 0 || strncmp(name, "Ump_setup", 9) == 0) {
         return CLASS_SETUP; /* Usetup<lvl>Z, Ump_setup<lvl>Z */
     }
-    if (strncmp(name, "Tbg_", 4) == 0) {
-        return CLASS_STAN; /* Tbg_<lvl>_all_p_stanZ */
+    if (strncmp(name, "Tbg", 3) == 0 && name[strlen(name) - 1] == 'Z') {
+        return CLASS_STAN; /* Tbg_<lvl>_all_p_stanZ; Tournament Edition renames them Tbg<x>Z */
     }
     if (strncmp(name, "bg/", 3) == 0) {
         return CLASS_BG; /* bg/bg_<lvl>_all_p.seg - converted in load_bg_file */
@@ -766,12 +1326,12 @@ static enum romfileclass romdataClassOf(const char *name)
     {
         size_t l = strlen(name);
         if (l > 2 && name[l - 1] == 'Z' && (name[0] == 'C' || name[0] == 'G' || name[0] == 'P') && strchr(name, '/') == NULL) {
-            /* the three inline-texture menu models embed segment-5 texture
-             * blobs (objecthandler_2.c portSwapInlineTextures) that the model
-             * converter does not yet handle - keep them compiled for now */
-            if (strcmp(name, "PlegalpageZ") == 0 || strcmp(name, "PnintendologoZ") == 0 || strcmp(name, "PgoldeneyelogoZ") == 0) {
-                return CLASS_NONE;
-            }
+            /* the three inline-texture menu models (PlegalpageZ, PnintendologoZ,
+             * PgoldeneyelogoZ) embed segment-5 texture blobs; a served file
+             * holds them as the N64 byte image, and objecthandler_2.c's
+             * portSwapInlineTextures fromRom arm converts 16/32-bit texels
+             * to the importer's native order (a mod's own GoldenEye logo
+             * imports, §12e) */
             return CLASS_MODEL; /* C<name>Z chr, G<name>Z gun, P<name>Z prop - converted in load_object_fill_header */
         }
     }
@@ -792,6 +1352,84 @@ void romdataFilesApply(void)
         return;
     }
     (void) e;
+
+    /* FILES A MOD REPLACED. Goldfinger keeps a 727-entry directory but swaps
+     * 441 files for its own (CboilerbondZ -> CbondsneakZ ...), mostly in
+     * place and 24 of them shuffled (CheadsogunZ sits where LsevE was; LsevE
+     * moved). The port loads files BY NAME, so what matters is that every
+     * cart name has a slot: each cart name the compiled table has never
+     * heard of takes a compiled slot whose name is gone from the cart - the
+     * same index when that slot is free, else the next free one. The slot
+     * adopts the cart's name and has NO compiled copy (the linked blob is a
+     * different file: never a fallback or a probe reference). */
+    {
+        static u8 freeSlot[OBJ_INDEX_MAX];
+        s32 renamed = 0, moved = 0, unplaced = 0, appended = 0, next = 1, r, pass;
+        s32 lim = file_entry_max < OBJ_INDEX_MAX ? file_entry_max : OBJ_INDEX_MAX;
+
+        for (i = 1; i < lim; i++) {
+            const char *nm = file_resource_table[i].filename;
+            freeSlot[i] = nm != NULL && romdataFileIndex(nm) < 0;
+        }
+        /* pass 0: names whose own index is free (in place); pass 1: the rest,
+         * into whatever slots are left - so a shuffled name never takes the
+         * slot a later in-place one needs */
+        for (pass = 0; pass < 2; pass++)
+        for (r = 1; r < sFileCount; r++) {
+            const char *newname = sFiles[r].name;
+            s32 k, known = 0, slot = -1;
+            if (newname == NULL || newname[0] == '\0' || sFiles[r].size == 0) {
+                continue;
+            }
+            for (k = 1; k < file_entry_max && k < OBJ_INDEX_MAX; k++) {
+                if (file_resource_table[k].filename != NULL && strcmp(file_resource_table[k].filename, newname) == 0) {
+                    known = 1;
+                    break;
+                }
+            }
+            if (known) {
+                continue;
+            }
+            if (r < lim && freeSlot[r]) {
+                slot = r;
+            } else if (pass == 0) {
+                continue;
+            } else {
+                while (next < lim && !freeSlot[next]) {
+                    next++;
+                }
+                if (next < lim) {
+                    slot = next;
+                    moved++;
+                } else if (file_entry_max < OBJ_INDEX_MAX - 1) {
+                    /* no compiled name is gone from this cart any more: it ADDS files (Tournament
+                     * Edition keeps Rare's directory and brings more arenas). A spare row at the
+                     * table's end, which every by-name search then covers (file_entry_max). */
+                    slot = file_entry_max++;
+                    freeSlot[slot] = 0;
+                    appended++;
+                    moved++;
+                }
+            }
+            if (slot < 0) {
+                unplaced++;
+                portConLogf("ge: romdata: file %s: no free slot left in the port's file table - not loadable\n", newname);
+                continue;
+            }
+            if (sDebug) {
+                portConLogf("ge: romdata: file slot %d: %s replaced on this cart by %s\n", slot, file_resource_table[slot].filename, newname);
+            }
+            freeSlot[slot] = 0;
+            file_resource_table[slot].filename = (char *) newname;
+            file_resource_table[slot].hw_address = NULL;
+            renamed++;
+        }
+        if (renamed || unplaced) {
+            portConLogf("ge: romdata: file table: %d file(s) replaced by this cart (%d in another slot, %d of those in a spare row; its names adopted, no compiled copy)%s\n",
+                        renamed, moved, appended, unplaced ? " - SOME had no slot" : "");
+        }
+    }
+
     for (i = 1; i < file_entry_max && i < OBJ_INDEX_MAX; i++) {
         const char *name = file_resource_table[i].filename;
         s32 r;
@@ -825,7 +1463,14 @@ void romdataFilesApply(void)
     e = getenv("GE_ROMPROBE");
     if (e != NULL && e[0] != '\0' && e[0] != '0') {
         u32 cap = 2u << 20;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+        /* 64-bit: the stan and setup converters refuse a buffer outside the
+         * DL window, and a 2 MB malloc may be mmapped outside it. Pinned, and
+         * kept (once at boot, 2 MB). */
+        u8 *scratch = (u8 *) portAllocHighDedicated(cap);
+#else
         u8 *scratch = (u8 *) malloc(cap);
+#endif
         s32 n = 0;
         if (scratch != NULL) {
             for (i = 1; i < file_entry_max && i < OBJ_INDEX_MAX; i++) {
@@ -840,7 +1485,9 @@ void romdataFilesApply(void)
                     n++;
                 }
             }
+#if UINTPTR_MAX <= 0xFFFFFFFFu
             free(scratch);
+#endif
         }
         portConLogf("ge: romdata: GE_ROMPROBE: %d served files loaded and probed\n", n);
     }
@@ -871,12 +1518,16 @@ static const struct {
     const char *bank;
     u32 slot;
     const char *text;
+    const char *was;   /* Rare's string: the slot is relabelled only while it still holds it. A cart that
+                        * reuses the slot keeps its own text - Tournament Edition's LoptionsE 24 / 34 / 35
+                        * are arena names (Colosseum, Storage Facility, STORAGE), which read "hud", "4:3"
+                        * and "wide" (Wreck 2026-12-09: "Storage Base: incorrect names") */
 } sTextPatches[] = {
-    { "LoptionsE", 24, "hud\n" },           /* was "ratio": Wide pushes the HUD to the window edges (options.h);
+    { "LoptionsE", 24, "hud\n", "ratio\n" },           /* was "ratio": Wide pushes the HUD to the window edges (options.h);
                                              * formerly "hud centering", before Health
                                              * got its own option */
-    { "LoptionsE", 34, "4:3\n" },           /* was "normal" */
-    { "LoptionsE", 35, "wide\n" },          /* was "16:9" */
+    { "LoptionsE", 34, "4:3\n", "normal\n" },
+    { "LoptionsE", 35, "wide\n", "16:9\n" },
 };
 
 static void romdataTextPreprocess(s32 index, u8 *data, u32 size)
@@ -896,7 +1547,7 @@ static void romdataTextPreprocess(s32 index, u8 *data, u32 size)
         return;
     }
     for (i = 0; i + 4 <= size; i += 4) {
-        u32 off = be32(data + i);
+        u32 off = portBe32(data + i);
         if (i >= first) {
             break; /* reached the string area */
         }
@@ -920,7 +1571,7 @@ static void romdataTextPreprocess(s32 index, u8 *data, u32 size)
     }
     n = first / 4;
     for (i = 0; i < n; i++) {
-        u32 off = be32(data + i * 4);
+        u32 off = portBe32(data + i * 4);
         u32 v = 0;
         if (off != 0) {
             if (off >= size) {
@@ -933,7 +1584,9 @@ static void romdataTextPreprocess(s32 index, u8 *data, u32 size)
         {
             size_t p;
             for (p = 0; p < sizeof(sTextPatches) / sizeof(sTextPatches[0]); p++) {
-                if (sTextPatches[p].slot == i && strcmp(sTextPatches[p].bank, bank) == 0) {
+                if (sTextPatches[p].slot == i && strcmp(sTextPatches[p].bank, bank) == 0
+                        && off != 0 && off < size
+                        && strncmp((const char *) (data + off), sTextPatches[p].was, size - off) == 0) {
                     v = (u32) (uintptr_t) sTextPatches[p].text;
                     patched++;
                 }
@@ -1001,7 +1654,12 @@ void romdataFilePreprocess(s32 index, u8 *data, u32 size)
         romfileSetupConvert(data, size, file_resource_table[index].filename, sCompiledData[index]);
         break;
     case CLASS_STAN:
-        romfileStanConvert(data, size, file_resource_table[index].filename, sCompiledData[index]);
+        /* bg/stan.c walks the converted tiles with no checks of its own, so a
+         * stan that did not convert (reason logged above) cannot be served */
+        if (!romfileStanConvert(data, size, file_resource_table[index].filename, sCompiledData[index])) {
+            portConLogf("ge: romdata: stan %s could not be converted - cannot run\n", file_resource_table[index].filename);
+            exit(1);
+        }
         break;
     case CLASS_MODEL:
         /* models are converted in load_object_fill_header (objecthandler_2.c),
@@ -1020,16 +1678,24 @@ void romdataFilePreprocess(s32 index, u8 *data, u32 size)
 
 /* ==== the texture directory (g_Textures) and the image bank base ========= */
 
-/* Load the texture table (g_Textures) and texture bank base from this cart:
- * walk the table, copy it over the compiled g_Textures before
- * image_entries_load sums the sizes, and take the bank base from the file
- * table. A table that doesn't reach its sentinel inside the ROM keeps the
- * compiled-in directory. */
-#define ROMDATA_IMAGETABLE_OFS    0x28570u
-#define ROMDATA_IMAGETABLE_STRIDE 8u
-#define ROMDATA_IMAGETABLE_MASK   0x00FFFFFFu
+/* The N64 keeps g_Textures (2699 x {hitSound:4 hitTexture:4 size:24}
+ * + flags word, RAM 0x80049300 = cdata+0x28570) in the data segment and
+ * finds the bank right after the last file (ob/ob_end.seg is 16 bytes).
+ * A mod that repacked the bank rewrites BOTH - and the setup editor's
+ * expanded-ROM mode also patches the walker (image_entries_load,
+ * ROM 0x35700..) to 4-BYTE entries with a 23-bit size, doubling the
+ * table's capacity. Read the stride and the size mask from that code,
+ * the way the cart itself does, then copy the table over the compiled
+ * g_Textures before boss.c's image_entries_load accumulates the sizes.
+ * (Murk's OopsAllAztec: bank moved 0x8F7DF0 -> 0x8E97EA, 4-byte table,
+ * mask 0x7FFFFF; the compiled table sent texInflateHuffman into garbage.) */
+#define ROMDATA_IMAGETABLE_OFS  0x28570u
+#define ROMDATA_CODE_LUI_MASK   0x3570Cu  /* lui $at, mask>>16   (stock 3c0100ff) */
+#define ROMDATA_CODE_ORI_MASK   0x35710u  /* ori $at, $at, mask  (stock 3421ffff) */
+#define ROMDATA_CODE_STRIDE     0x3576Cu  /* addiu $v0, $v0, stride (stock 24420008) */
 
 static u32 sImagesBase, sImagesSize; /* the bank, from the file table; 0 = static romseg_list entry */
+static u32 sTextureCount;            /* entries in this cart's texture table; 0 = compiled table */
 
 /* Dry-run walk of the texture table: report whether it looks valid (sentinel
  * found, >= 100 entries, bank fits in the ROM) and return its entry count and
@@ -1040,18 +1706,18 @@ static int romdataTexTableFits(u32 stride, u32 mask, u32 *outn, u32 *outtot)
     u32 o, n = 0, total = 0;
 
     for (o = ROMDATA_IMAGETABLE_OFS; o + stride <= sCdataSize && n < PORT_TEXTURES_MAX - 1; o += stride, n++) {
-        u32 size = be32(sCdata + o) & mask;
+        u32 size = portBe32(sCdata + o) & mask;
         if (size == 0xFFFFu) {
             *outn = n;
             *outtot = total;
             return n >= 100 && base + total <= sRomSize;
         }
         if (size > sRomSize) {
-            return 0; /* a single entry larger than the whole cart */
+            return 0; /* a single entry larger than the whole cart: wrong stride */
         }
         total += size;
         if (base + total > sRomSize) {
-            return 0; /* the bank ran off the end */
+            return 0; /* the bank ran off the end: wrong stride */
         }
     }
     return 0; /* no sentinel */
@@ -1060,22 +1726,48 @@ static int romdataTexTableFits(u32 stride, u32 mask, u32 *outn, u32 *outtot)
 static void romdataImageTableApply(void)
 {
     extern struct image_entry g_Textures[];
-    const u32 mask = ROMDATA_IMAGETABLE_MASK, stride = ROMDATA_IMAGETABLE_STRIDE;
+    u32 mask = 0x00FFFFFFu, stride = 8, w;
     u32 o, n = 0, total = 0, differ = 0, i;
-    u32 tn, tt;
+    u32 codeStride = 0, tn, tt;
 
+    sTextureCount = 0;   /* until this cart's table parses (a soft reset re-runs this) */
     if (sCdataSize < ROMDATA_IMAGETABLE_OFS + 8) {
         return;
     }
-    if (!romdataTexTableFits(stride, mask, &tn, &tt)) {
-        portConLogf("ge: romdata: texture table at cdata+0x%X does not fit the ROM (stock layout) - compiled-in table kept; textures may be wrong\n",
-                ROMDATA_IMAGETABLE_OFS);
+    /* the walker's constants, IF the code still sits where stock has it -
+     * used only as a hint and a log; the fit test below is authoritative */
+    w = portBe32(sRom + ROMDATA_CODE_LUI_MASK);
+    if ((w >> 16) == 0x3C01u && portBe32(sRom + ROMDATA_CODE_ORI_MASK) == 0x3421FFFFu) {
+        w = ((w & 0xFFFFu) << 16) | 0xFFFFu;
+        if (w == 0xFFFFFFu || w == 0x7FFFFFu) {
+            /* pair with the stride instruction */
+            u32 sw = portBe32(sRom + ROMDATA_CODE_STRIDE);
+            if ((sw >> 16) == 0x2442u && ((sw & 0xFFFFu) == 4 || (sw & 0xFFFFu) == 8)) {
+                codeStride = sw & 0xFFFFu;
+            }
+        }
+    }
+
+    /* Decide the format by what actually fits the ROM. Prefer the format
+     * the code hinted at when it fits; else try stock (8-byte, 24-bit)
+     * then the setup-editor expanded form (4-byte, 23-bit). */
+    if (codeStride == 4 && romdataTexTableFits(4, 0x7FFFFFu, &tn, &tt)) {
+        stride = 4; mask = 0x7FFFFFu;
+    } else if (codeStride == 8 && romdataTexTableFits(8, 0x00FFFFFFu, &tn, &tt)) {
+        stride = 8; mask = 0x00FFFFFFu;
+    } else if (romdataTexTableFits(8, 0x00FFFFFFu, &tn, &tt)) {
+        stride = 8; mask = 0x00FFFFFFu;
+    } else if (romdataTexTableFits(4, 0x7FFFFFu, &tn, &tt)) {
+        stride = 4; mask = 0x7FFFFFu;
+    } else {
+        portConLogf("ge: romdata: texture table at cdata+0x%X does not fit the ROM at either stride (code hint %u) - compiled-in table kept; textures may be wrong\n",
+                ROMDATA_IMAGETABLE_OFS, codeStride);
         return;
     }
 
     for (o = ROMDATA_IMAGETABLE_OFS; o + stride <= sCdataSize && n < PORT_TEXTURES_MAX - 1; o += stride, n++) {
-        u32 w0 = be32(sCdata + o);
-        u32 w1 = be32(sCdata + o + 4);
+        u32 w0 = portBe32(sCdata + o);
+        u32 w1 = (stride == 8) ? portBe32(sCdata + o + 4) : 0;
         u32 size = w0 & mask;
         if (size == 0xFFFFu) {
             break; /* the sentinel */
@@ -1093,10 +1785,11 @@ static void romdataImageTableApply(void)
         total += size;
     }
     if (n < 100 || o + stride > sCdataSize) {
-        portConLogf("ge: romdata: texture table at cdata+0x%X did not parse (%u entries) - compiled-in table kept\n",
-                ROMDATA_IMAGETABLE_OFS, n);
+        portConLogf("ge: romdata: texture table at cdata+0x%X did not parse (%u entries, stride %u) - compiled-in table kept\n",
+                ROMDATA_IMAGETABLE_OFS, n, stride);
         return;
     }
+    sTextureCount = n;
     /* the sentinel, and anything past it */
     for (i = n; i < PORT_TEXTURES_MAX; i++) {
         g_Textures[i].hitSound = 0;
@@ -1112,9 +1805,10 @@ static void romdataImageTableApply(void)
         portConLogf("ge: romdata: image bank 0x%X + %u bytes runs past the %u-byte image - textures will be garbage\n",
                 sImagesBase, total, sRomSize);
     }
-    portConLogf("ge: romdata: texture table: %u entries, %s the compiled-in table; image bank at 0x%X, %u bytes%s\n",
-            n, differ ? "DIFFERS from" : "identical to", sImagesBase, total,
-            sImagesBase == 0x8F7DF0u && total == 0x2EEF18u ? " (stock)" : " (non-stock layout)");
+    portConLogf("ge: romdata: texture table: %u entries (%u-byte, size mask 0x%X, code hint %s), %s the compiled-in table; image bank at 0x%X, %u bytes%s\n",
+            n, stride, mask, codeStride == stride ? "agrees" : (codeStride ? "DISAGREES - code moved?" : "none"),
+            differ ? "DIFFERS from" : "identical to", sImagesBase, total,
+            sImagesBase == 0x8F7DF0u && total == 0x2EEF18u ? " (stock)" : " (mod layout - the compiled-in image bank is NOT usable for this ROM)");
 }
 
 /* ==== accessors ======================================================== */
@@ -1122,6 +1816,15 @@ static void romdataImageTableApply(void)
 s32 romdataLoaded(void)
 {
     return sLoaded;
+}
+
+/* how many texture numbers this cart's table has (stock 3001 = NUM_TEXTURES;
+ * Tournament Edition 3418): texSelect takes an index below it for a texture
+ * NUMBER to load, anything else for an already-loaded pointer. 0 = the
+ * compiled table is in use (the caller keeps NUM_TEXTURES). */
+u32 romdataTextureCount(void)
+{
+    return sTextureCount;
 }
 
 /* the inflated data segment ("21990 cdata"): compiled tables the ROM carries
@@ -1139,6 +1842,7 @@ u32 romdataCdataVaddr(void)
 {
     return ROMDATA_CDATA_VADDR;
 }
+
 
 const u8 *romdataRom(u32 *size)
 {
@@ -1180,10 +1884,10 @@ const u8 *romdataSeg(const char *name, u32 *size)
         if (size != NULL) {
             *size = sImagesSize;
         }
-        return sImagesBase + sImagesSize <= sRomSize ? sRom + sImagesBase : NULL;
+        return (sImagesBase <= sRomSize && sImagesSize <= sRomSize - sImagesBase) ? sRom + sImagesBase : NULL;
     }
     for (i = 0; i < sizeof(sSegs) / sizeof(sSegs[0]); i++) {
-        if (strcmp(sSegs[i].name, name) == 0 && sSegs[i].romofs + sSegs[i].size <= sRomSize) {
+        if (strcmp(sSegs[i].name, name) == 0 && sSegs[i].romofs <= sRomSize && sSegs[i].size <= sRomSize - sSegs[i].romofs) {
             if (size != NULL) {
                 *size = sSegs[i].size;
             }
@@ -1203,21 +1907,12 @@ static int sRefusedArchives; /* a .zip/.7z/.rar/.gz: the ROM was never extracted
 
 static void romdataNoteRefusal(const char *path)
 {
-    FILE *f = fopen(path, "rb");
     u8 m[4];
-    long len;
+    long len = 0;
 
-    if (f == NULL) {
+    if (romdataPeekMagic(path, m, 4, &len) != 4) {
         return;
     }
-    fseek(f, 0, SEEK_END);
-    len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fread(m, 1, 4, f) != 4) {
-        fclose(f);
-        return;
-    }
-    fclose(f);
     if ((m[0] == 0x50 && m[1] == 0x4B && m[2] == 0x03 && m[3] == 0x04)     /* zip */
         || (m[0] == 0x37 && m[1] == 0x7A && m[2] == 0xBC && m[3] == 0xAF)  /* 7z */
         || (m[0] == 0x52 && m[1] == 0x61 && m[2] == 0x72 && m[3] == 0x21)  /* rar */
@@ -1228,9 +1923,51 @@ static void romdataNoteRefusal(const char *path)
     }
 }
 
+static void romdataServe(void);
+static int romdataLoadCart(void);
+static void romdataFinishLoad(void);
+/* video.c: the no-ROM file dialog (1 = a path in out). This weak default is the
+ * headless build's: no dialog, the plain exit below. */
+__attribute__((weak)) s32 portRomPickFile(char *out, s32 outlen)
+{
+    (void) out;
+    (void) outlen;
+    return 0;
+}
+
+/* a pick made before midas.ini existed: video.c writes it once the fresh ini is
+ * created (writing it here would make videoLoadConfig miss the fresh install) */
+static char sPendingIniRom[1200];
+
+const char *romdataPendingIniRom(void)
+{
+    return sPendingIniRom[0] != '\0' ? sPendingIniRom : NULL;
+}
+
+/* a picked ROM loaded: remember it as [data] rom= so the next boot finds it there */
+static void romdataRememberPick(const char *path)
+{
+    const char *keys[1] = { "rom" };
+    const char *vals[1];
+    FILE *f = portRootFopen("midas.ini", "r");
+
+    if (f == NULL) {
+        snprintf(sPendingIniRom, sizeof(sPendingIniRom), "%s", path);
+        portConLogf("ge: romdata: no midas.ini yet - [data] rom=%s is written with the fresh ini\n", path);
+        return;
+    }
+    fclose(f);
+    vals[0] = path;
+    if (portIniWriteStrs("[data]", keys, vals, 1)) {
+        snprintf(sIniRom, sizeof(sIniRom), "%s", path);
+        portConLogf("ge: romdata: remembered as midas.ini [data] rom=%s\n", path);
+    } else {
+        portConLogf("ge: romdata: midas.ini not written (GE_WINDOW/GE_NOINISAVE or no ini) - the pick is for this run only\n");
+    }
+}
+
 s32 romdataInit(int argc, char **argv)
 {
-    extern void portShowErrorBox(const char *title, const char *text); /* video.c; weak no-op headless */
     const char *e;
     const char *argvrom = NULL;
     const char *flagrom = NULL;
@@ -1238,6 +1975,9 @@ s32 romdataInit(int argc, char **argv)
 
     e = getenv("GE_ROMDBG");
     sDebug = (e != NULL && e[0] != '\0' && e[0] != '0');
+#ifdef _WIN32
+    portExitArm(); /* first atexit handler = the last to run */
+#endif
 
     romdataEnsureDir(ROMDATA_DATA_DIR);
     romdataReadIni();
@@ -1257,11 +1997,6 @@ s32 romdataInit(int argc, char **argv)
             flagrom = argv[++i];
         } else if (strncmp(argv[i], "--rom-file=", 11) == 0) {
             flagrom = argv[i] + 11;
-        } else if (strcmp(argv[i], "--lang") == 0 && i + 1 < argc) {
-            const char *v = argv[++i];
-            sArgLangJp = (v[0] == 'j' || v[0] == 'J');
-        } else if (strncmp(argv[i], "--lang=", 7) == 0) {
-            sArgLangJp = (argv[i][7] == 'j' || argv[i][7] == 'J');
         } else if (i == 1 && argv[i][0] != '-') {
             argvrom = argv[i]; /* Explorer drop: the dropped file's full path */
         }
@@ -1280,38 +2015,24 @@ s32 romdataInit(int argc, char **argv)
         if (romdataTryLoad(e, ROMSRC_ENV, 0)) goto done;
         romdataNoteRefusal(e);
     }
-    if (sIniRom[0] != '\0') {
-        char p[1200];
-        romdataResolve(p, sizeof(p), sIniRom);
-        if (romdataTryLoad(p, ROMSRC_INI, 0)) goto done;
-        romdataNoteRefusal(p);
-    }
-    {
-        static char names[ROMDATA_LIST_MAX][256];
-        char datadir[1200];
-        int n;
-        snprintf(datadir, sizeof(datadir), "%s", portRootPath(ROMDATA_DATA_DIR));
-        n = romdataListDir(datadir, 0, names, ROMDATA_LIST_MAX);
-        for (i = 0; i < n; i++) {
-            char p[1500];
-            snprintf(p, sizeof(p), "%s" PATHSEP "%s", datadir, names[i]);
-            if (romdataTryLoad(p, ROMSRC_DATADIR, 1)) goto done;
-            romdataNoteRefusal(p); /* an EMPTY folder, a packed ROM and the
-                                    * WRONG rom are different mistakes and get
-                                    * different words */
-        }
-        if (n == 0) {
-            portConLogf("ge: romdata: %s is empty\n", datadir);
-        }
-    }
-    {
-        char p[1200];
-        snprintf(p, sizeof(p), "%s", portRootPath("baserom.u.z64"));
-        if (romdataIsFile(p) && romdataTryLoad(p, ROMSRC_LEGACY, 0)) goto done;
-        snprintf(p, sizeof(p), "%s", portRootPath(".." PATHSEP "baserom.u.z64"));
-        if (romdataIsFile(p) && romdataTryLoad(p, ROMSRC_LEGACY, 0)) goto done;
-    }
+    if (romdataLoadCart()) goto done;
 
+    {   /* nothing found: let the player pick the cart in a native file dialog
+         * (video.c; never under the harness, GE_NOINPUT or without a display).
+         * A refused pick says why and asks again; cancel is the exit below. */
+        char p[1200];
+        while (portRomPickFile(p, (s32) sizeof(p))) {
+            if (romdataTryLoad(p, ROMSRC_DIALOG, 0)) {
+                romdataRememberPick(p);
+                goto done;
+            }
+            romdataNoteRefusal(p);
+            portShowErrorBox("GoldenEye 007",
+                             "That file is not a stock GoldenEye 007 (U) cart image "
+                             "(a modded ROM, another region, a bad dump, or not a ROM).\n\n"
+                             "Pick a .z64, .v64 or .n64 file of the US cart, or cancel to quit.");
+        }
+    }
     portConLogf("ge: romdata: NO ROM - tried argv[1], --rom-file, GE_ROM, midas.ini [data] rom=, %s, baserom.u.z64\n",
             portRootPath(ROMDATA_DATA_DIR));
 #ifdef GE_ROMDATA_FALLBACK
@@ -1359,10 +2080,84 @@ s32 romdataInit(int argc, char **argv)
 #endif
 
 done:
+    romdataFinishLoad();
+    return 1;
+}
+
+/* The stock cart, from [data] rom=, ./Data or the dev baserom. Boot tries argv[1] /
+ * --rom-file / GE_ROM before this. */
+static int romdataLoadCart(void)
+{
+    int i;
+
+    if (sIniRom[0] != '\0') {
+        char p[1200];
+        romdataResolve(p, sizeof(p), sIniRom);
+        if (romdataTryLoad(p, ROMSRC_INI, 0)) return 1;
+        romdataNoteRefusal(p);
+    }
+    {
+        static char names[ROMDATA_LIST_MAX][256];
+        char datadir[1200];
+        int n;
+        snprintf(datadir, sizeof(datadir), "%s", portRootPath(ROMDATA_DATA_DIR));
+        n = romdataListDir(datadir, 0, names, ROMDATA_LIST_MAX);
+        for (i = 0; i < n; i++) {
+            char p[1500];
+            snprintf(p, sizeof(p), "%s" PATHSEP "%s", datadir, names[i]);
+            if (romdataTryLoad(p, ROMSRC_DATADIR, 1)) return 1;
+            romdataNoteRefusal(p); /* an EMPTY folder, a packed ROM and the
+                                    * WRONG rom are different mistakes and get
+                                    * different words */
+        }
+        if (n == 0) {
+            portConLogf("ge: romdata: %s is empty\n", datadir);
+        }
+    }
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s", portRootPath("baserom.u.z64"));
+        if (romdataIsFile(p) && romdataTryLoad(p, ROMSRC_LEGACY, 0)) return 1;
+        snprintf(p, sizeof(p), "%s", portRootPath(".." PATHSEP "baserom.u.z64"));
+        if (romdataIsFile(p) && romdataTryLoad(p, ROMSRC_LEGACY, 0)) return 1;
+    }
+    return 0;
+}
+
+/* After the cart loaded: locate its segments, and serve it into the game's globals. */
+static void romdataFinishLoad(void)
+{
+    romdataAudioLocate();
+    romdataAnimLocate();
+    romdataSegsLocate();
     romdataCheckSegs(sRomSize);
     sLoaded = 1;
-    /* the texture directory + bank base from THIS cart, before the images
-     * consumer is pointed at the bank */
+    romdataServe();
+#ifdef GE_ROMDATA_FALLBACK
+    portConLogf("ge: romdata: loaded; all asset classes served from the ROM (Phases A-F); compiled-in copies kept for the GE_ROMDATA=0 fallback\n");
+#else
+    portConLogf("ge: romdata: loaded; all asset classes served from the ROM (Phases A-F); no compiled-in copies (GE_ROMDATA_FALLBACK=OFF)\n");
+#endif
+}
+
+/* SOFT RESET, same cart (docs/port/soft-reset.md): the game globals were just
+ * put back to their boot values, which un-serves everything romdataServe
+ * wrote into them; the cart itself (sRom, cdata, the located segments) is
+ * romdata's own and still loaded, so serve it again. */
+void romdataReserve(void)
+{
+    if (sLoaded) {
+        romdataServe();
+    }
+}
+
+/* Everything that copies THIS cart into the game's compiled-in globals. Run
+ * once by romdataInit and again by every soft reset - so nothing in here may
+ * be once-only or convert a buffer in place. */
+static void romdataServe(void)
+{
+    /* the texture directory + bank base from THIS cart (mods move both),
+     * before Phase B points the images consumer at the bank */
     romdataImageTableApply();
     /* images, music, ramrom and gunbarrel are read from the cart */
     portRomdataSegsApply();
@@ -1374,14 +2169,47 @@ done:
         extern void portFogServeFromRom(void);
         portFogServeFromRom();
     }
-    /* animation + fonts are filled from the ROM by their own
+    /* the weapon tables (gun.c: 45 WeaponStats, gun records, ammo limits)
+     * - the same kind of cdata table, through the generic field-map
+     * server in romdata_cdata.c (§12e); more tables hang off that */
+    {
+        extern void portGunServeFromRom(void);
+        portGunServeFromRom();
+    }
+    /* the cast parade's character list (front.c): body/head/text INDEXES,
+     * so a cart that renumbered its records needs its own copy
+     * (docs/port/mod-table-indexes.md) */
+    {
+        extern void portIntroTableServeFromRom(void);
+        portIntroTableServeFromRom();
+    }
+    /* every other listed cdata table (MP weapon sets, level info, damage /
+     * explosion types, ...): romdata_tables.c walks the generated list */
+    {
+        extern void portCdataTablesServeFromRom(void);
+        portCdataTablesServeFromRom();
+    }
+    {
+        extern void portCheatLayoutFromCart(void);
+        extern void portMoveBondFromCart(void);
+        portCheatLayoutFromCart();   /* front.c: Rare's cheat list as this cart's code lays it out (its constant edits) */
+        portMoveBondFromCart();      /* bondview2.c: MoveBond's constant edits (logged; read at their sites) */
+    }
+    /* the monitor screens' scripts (propobj.c): this cart's, from its data
+     * segment, wherever its monitorSetImageByNum says they are */
+    {
+        extern void portMonAnimServeFromRom(void);
+        portMonAnimServeFromRom();
+    }
+    /* constants and small dispatch tables this cart's code holds, read off
+     * its code words (cartconst.c, docs/port/cart-code.md Part 3) */
+    {
+        extern void portCartConstServe(void);
+        portCartConstServe();
+    }
+    /* Phase C: animation + fonts are filled from the ROM by their own
      * builders (animdata.c, segments.c portFontBuildSegments) when they
      * run; text banks are served through the file table (romdataFilesApply
      * from obInit, later in boot) */
-#ifdef GE_ROMDATA_FALLBACK
-    portConLogf("ge: romdata: loaded; all asset classes served from the ROM (Phases A-F); compiled-in copies kept for the GE_ROMDATA=0 fallback\n");
-#else
-    portConLogf("ge: romdata: loaded; all asset classes served from the ROM (Phases A-F); no compiled-in copies (GE_ROMDATA_FALLBACK=OFF)\n");
-#endif
-    return 1;
 }
+

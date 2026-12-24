@@ -3,6 +3,9 @@
 #include "initanitable.h"
 #include "objecthandler.h"
 #include "bondgame.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "ramrom.h"
+#include "port_game.h"
 
 //bss
 
@@ -24,7 +27,12 @@ struct bondstruct_unk_animation_related D_80029D60 = {
     &animations_frame_buffer
 };
 
-s32 animation_table_ptrs1[] = {
+/* room for a cart that adds animations: animdata.c appends THIS cart's
+ * extra ones (MarioCharacters: 186 + terminator); spare slots stay 0 */
+#define ANIM_TABLE1_SLOTS 256
+#define ANIM_TABLE2_SLOTS 16
+
+s32 animation_table_ptrs1[ANIM_TABLE1_SLOTS] = {
     PTR_ANIM_idle,
     PTR_ANIM_fire_standing,
     PTR_ANIM_fire_standing_fast,
@@ -211,7 +219,7 @@ s32 animation_table_ptrs1[] = {
     0
 };
 
-struct ModelAnimation *animation_table_ptrs2[] = {
+s32 animation_table_ptrs2[ANIM_TABLE2_SLOTS] = {
     PTR_ANIM_helicopter_cradle,
     PTR_ANIM_plane_runway,
     PTR_ANIM_helicopter_takeoff,
@@ -230,23 +238,27 @@ struct anim_entry
     s32 unk10;
 };
 
-void expand_ani_table_entries(s32** arg0)
+const u32 g_PortAnimTableSlots[2] = { ANIM_TABLE1_SLOTS, ANIM_TABLE2_SLOTS };
+
+/* Both tables are s32 words (offsets, then pinned 32-bit pointers), so the
+ * walk is 4 bytes wide on every host; see docs/port/sdl3-x64-migration.md 1.4. */
+void expand_ani_table_entries(s32* arg0)
 {
-    s32** var_v0;
+    s32* var_v0;
 
     var_v0 = arg0;
     while (*var_v0 != 0) {
-        if (*var_v0 != (s32*)1) {
-            *var_v0 = (s32)((s32)*var_v0 + (s32)(&ptr_animation_table->data));
-            ((struct anim_entry *)*var_v0)->unk08 += (s32)&ptr_animation_table->data;
-            ((struct anim_entry *)*var_v0)->unk10 += (s32)&ptr_animation_table->data;
+        if (*var_v0 != 1) {
+            *var_v0 = (s32)((s32)*var_v0 + (s32)(uintptr_t)(&ptr_animation_table->data));
+            ((struct anim_entry *)(uintptr_t)(u32)*var_v0)->unk08 += (s32)(uintptr_t)&ptr_animation_table->data;
+            ((struct anim_entry *)(uintptr_t)(u32)*var_v0)->unk10 += (s32)(uintptr_t)&ptr_animation_table->data;
         }
         var_v0++;
     }
 
     for (var_v0 = arg0; *var_v0 != 0; var_v0++) {
-        if (*var_v0 != (s32*)1) {
-            **var_v0 += (s32)&_animation_entriesSegmentRomStart;
+        if (*var_v0 != 1) {
+            *(s32 *)(uintptr_t)(u32)*var_v0 += (s32)(uintptr_t)&_animation_entriesSegmentRomStart;
         }
     }
 }
@@ -259,10 +271,19 @@ void alloc_load_expand_ani_table(void)
     initAnimationsBuffer(&D_80029D60, &animMsgQ, &dword_CODE_bss_80069458);
     
     animsDataSegmentSize = (s32)&_animation_dataSegmentEnd - (s32)&_animation_dataSegmentStart;
+    {
+        animsDataSegmentSize = portAnimDataSize(); /* this cart's, not the stock End-Start */
+    }
     
+    {
+        /* a cart that adds animations: its loader puts the table OUTSIDE
+         * memp too (0x807C0000 on 8 MB) - the permanent bank cannot hold it */
+        ptr_animation_table = portAnimDataHome();
+    }
+    if (ptr_animation_table == NULL)
     ptr_animation_table = mempAllocBytesInBank(animsDataSegmentSize, MEMPOOL_PERMANENT);
 
     romCopy(ptr_animation_table, &_animation_dataSegmentRomStart, animsDataSegmentSize);
-    expand_ani_table_entries((s32*)&animation_table_ptrs1);
-    expand_ani_table_entries((s32*)&animation_table_ptrs2);
+    expand_ani_table_entries(animation_table_ptrs1);
+    expand_ani_table_entries(animation_table_ptrs2);
 }

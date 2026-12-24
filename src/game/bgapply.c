@@ -84,15 +84,11 @@ void bgApplyDynamicCCRMLUT(Gfx *start, Gfx *end, enum CCRMLUT lutIndex)
     curGfx = start;
 
     /* Loop until end pointer or sentinel G_ENDDL (when end==NULL) */
-#ifdef TARGET_N64
-    while (((end != NULL) && (curGfx < end)) || ((end == NULL) && (((s8*)curGfx)[0] != (s8)G_ENDDL)))
-#else
     /* Read the opcode from the native word: byte 0 is only the opcode on
      * big-endian, so on PC the end sentinel never matched. The walker then ran
      * off the end of the display list (same issue as texLoadFromDisplayList). */
     while (((end != NULL) && (curGfx < end)) ||
            ((end == NULL) && (curGfx->words.w0 >> 24) != (u8)G_ENDDL))
-#endif
     {
         for (lutPair = ptrDynamic_CC_RM_LUT[(s32)lutIndex]; lutPair->words.w0 != 0; lutPair += 2)
         {

@@ -4,6 +4,7 @@
 #include "initobjects.h"
 #include "chrai.h"
 #include "propobj.h"
+#include "port_game.h"
 //this file may very well be a few different sub files
 
 MonitorRecord g_InitialMonitorAnimController = {&monAnim00Bond, 0, 0xFFFF, 0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1.0, 0.0};
@@ -114,6 +115,10 @@ void reinit_between_menus(void)
     clock_drawn_flag = 1;
     clock_enable = 0;
     clock_time = 0.0f;
+    {
+
+        portClockSeatReset();
+    }
     g_RemoteMineOwnerTriggerFlag = 0;
 
     for (i = 0; i < MAX_WEAPON_SLOTS; i++)
@@ -188,7 +193,10 @@ void initSetLevelLoadPropLockDoor(struct LockDoorRecord *arg0)
 */
 void initSetLevelLoadPropSafeItem(struct ObjectRecord *arg0)
 {
-    arg0->prop = g_LevelLoadPropSafeItem;
+    /* PORT: the record is a SafeObjectRecord; its next link shares ObjectRecord.prop's
+     * offset (0x10) on N64 only, so on 64-bit this wrote over safe and the list
+     * kept one item (Bunker 2's other safe items could be taken through the door) */
+    ((SafeObjectRecord *) arg0)->next = (SafeObjectRecord *) g_LevelLoadPropSafeItem;
     g_LevelLoadPropSafeItem = arg0;
 }
 

@@ -6,9 +6,8 @@
 #include <PR/R4300.h>
 #include "ramrom.h"
 #include "decompress.h"
-#ifndef TARGET_N64
+#include "port_game.h"
 #include "frametiming.h" /* tickhz=hw texture decode price */
-#endif
 
 
 #define TEX_ALPHA_WEIGHT 961
@@ -24,25 +23,13 @@
 #define TEX32(v) ((u32)(v))
 
 // bss
-#ifdef TARGET_N64
-//8008C720
-struct texpool *ptr_texture_alloc_start;
-//8008C724
-s32 ptr_texture_alloc_end;
-//8008C728
-s32 ptr_next_available_space;
-//8008C72C
-s32 ptr_last_entry_facemapping;
-#else
 /* On N64 the four loose globals above are laid out back to back and are cast to struct texpool*
  * (texLoad, texLoadFromGdl, texInitPool); GCC does not keep them adjacent, so
  * PC uses a real struct. image.h aliases the legacy name onto it. */
 struct texpool g_PortGlobalTexPool;
-#endif
 //8008C730
 struct texcacheitem g_TexCacheItems[150];
 
-#ifndef TARGET_N64
 /* PORT: g_TexCacheItems is reset every stage, but textures in the persistent portModelTexPool
  * survive across stages and are then skipped by texLoad, so their per-LOD sizes
  * were missing and texGetWidthAtLod/texGetHeightAtLod returned 1 (corrupted
@@ -91,7 +78,6 @@ s32 portTexLodLookup(s32 texturenum, s32 lod, s32 wantheight)
 
     return 0;
 }
-#endif
 //8008D090
 s32 g_TexCacheCount;
 //8008D094
@@ -174,14 +160,13 @@ s32 D_800492E4[] =
 
 //D:80049300
 //need way to calculate size at compile time from external data
-#ifdef TARGET_N64
-struct image_entry g_Textures[] = {
-#else
-/* The user's ROM carries this table (romdataImageTableApply in
- * port/src/romdata.c) and it is copied over the compiled-in contents, so the
- * array has extra headroom before image_entries_load accumulates the sizes. */
+/* ROM loading (port/src/romdata.c romdataImageTableApply): the user's ROM
+ * carries this table in its data segment (cdata+0x28570) and a mod that
+ * repacked the image bank rewrites it - with MORE entries when the mod
+ * tool switched the N64 walker to 4-byte entries. The compiled-in table
+ * stays as the initial contents; the array is sized so the ROM's can be
+ * copied over it before image_entries_load accumulates the sizes. */
 struct image_entry g_Textures[PORT_TEXTURES_MAX] = {
-#endif
     #include <assets/images.def>
     {HIT_DEFAULT, HIT_DEFAULT,0xFFFF,0,0,0,0}
 };
@@ -283,9 +268,7 @@ s32 texInflateZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct texpoo
 
         if (j == 0)
         {
-#ifndef TARGET_N64
             portHwTexInfo(format, width, height, 0xff, numcolours, numimages); /* tickhz=hw decode price */
-#endif
             arg4->rightpos->width = width;
             arg4->rightpos->height = height;
             arg4->rightpos->unk0a = numcolours - 1;
@@ -318,9 +301,7 @@ s32 texInflateZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct texpoo
     if (writetocache)
     {
         g_TexCacheItems[g_TexCacheCount].texturenum = arg4->rightpos->texturenum;
-#ifndef TARGET_N64
         portTexLodRemember(&g_TexCacheItems[g_TexCacheCount]);
-#endif
 
         g_TexCacheCount++;
 
@@ -376,15 +357,10 @@ s32 texInflateZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct texpoo
     for (i = 0; i < numcolours; i++)
     {
         if ((!totalbytesout) && (!totalbytesout));
-#ifdef TARGET_N64
-        dst[totalbytesout + 0] = palette[i] >> 8;
-        dst[totalbytesout + 1] = palette[i] & 0xff;
-#else
         /* native texel convention (see TEX16 note): the TLUT reader
          * consumes native u16s, so store the palette natively too */
         dst[totalbytesout + 0] = palette[i] & 0xff;
         dst[totalbytesout + 1] = palette[i] >> 8;
-#endif
         totalbytesout += 2;
     }
 
@@ -959,16 +935,6 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
         height = texReadBits(8);
         compmethod = texReadBits(4);
 
-#ifndef TARGET_N64
-        { /* bring-up (GE_DUMP_BOND): name the image whose decode runs away */
-            extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-            f32 v[6];
-            v[0] = (f32)g_TexNumToLoad; v[1] = (f32)i; v[2] = (f32)format;
-            v[3] = (f32)width; v[4] = (f32)height; v[5] = (f32)compmethod;
-            ge_dbg_vec("texinf num/lod/fmt/w/h/method", v, 6);
-        }
-#endif
-
         if (i == 0)
         {
             arg4->rightpos->width = width;
@@ -1082,7 +1048,6 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
                 };
         }
 
-#ifndef TARGET_N64
         if (i == 0)
         {
             /* tickhz=hw decode price; value is the colour count, set by the lookup methods only */
@@ -1090,7 +1055,6 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
                           (compmethod == TEXCOMPMETHOD_LOOKUP || compmethod == TEXCOMPMETHOD_HUFFMANLOOKUP
                            || compmethod == TEXCOMPMETHOD_RLELOOKUP) ? value : 0, numimages);
         }
-#endif
         if (arg2 == 1 && forcenumimages > 0)
         {
             texSwapAltRowBytes(&dst[totalbytesout], width, height, format);
@@ -1112,9 +1076,7 @@ s32 texInflateNonZlib(u8 *src, u8 *dst, s32 arg2, s32 forcenumimages, struct tex
     if (writetocache)
     {
         g_TexCacheItems[g_TexCacheCount].texturenum = arg4->rightpos->texturenum;
-#ifndef TARGET_N64
         portTexLodRemember(&g_TexCacheItems[g_TexCacheCount]);
-#endif
 
         g_TexCacheCount++;
 
@@ -2282,13 +2244,11 @@ void texSwapAltRowBytes(u8 *dst, s32 width, s32 height, s32 format)
 	u32 *row = (u32 *)dst;
 	s32 tmp;
 
-#ifndef TARGET_N64
 	/* PORT: this pre-swaps ODD TEXTURE ROWS to counter the N64 TMEM
 	 * odd-row word swizzle. fast3d reads textures linearly - no TMEM - so the
 	 * pre-swap garbles every second line (the gunbarrel-swirl "missing
 	 * alternate lines" artifact). No-op on PC. */
 	return;
-#endif
 
 	switch (format) {
 	case TEXFORMAT_RGBA32:
@@ -2391,19 +2351,209 @@ void texBlur(u8 *pixels, s32 width, s32 height, s32 method, s32 chansize)
 }
 
 
+/* STAGE TEXTURE POOL AUDIT (docs/port/texpool-audit.md; online world-texture
+ * garbage + texSelect dead-icon crash, 2026-11). texLoad never frees, so a
+ * loaded texture's bytes and its 8-byte number header must never change
+ * again. Every texture's checksum is taken as it loads, and the pool's free
+ * gap is filled with a canary byte; portTexAudit (lvlRender, each world
+ * render) re-verifies all of it every n-th render and names what changed:
+ *   bad header #num  - the u16 before the texels (texSelect looks a texture
+ *                      up by it: the dead-icon crash)
+ *   bad data #num    - the texels / palette (garbage on the world)
+ *   gap +off len     - the free gap was written (the NEXT texture to load
+ *                      there is born broken)
+ * with the first 16 bytes found there, to fingerprint the writer.
+ * Default: every 600th render, silent unless something is wrong.
+ * GE_TEXAUDIT=n: every n-th render, and a status line each time;
+ * GE_TEXAUDIT=0: off. */
+#define PORT_TEXAUDIT_MAX 4096
+#define PORT_TEXAUDIT_CANARY 0xEB
+#define PORT_TEXAUDIT_REFILL 0x4000   /* bytes past leftpos re-canaried after a load (decoder slack) */
+static u32 s_TexAuditSum[PORT_TEXAUDIT_MAX];
+static u32 s_TexAuditLen[PORT_TEXAUDIT_MAX];
+static u8 s_TexAuditBad[PORT_TEXAUDIT_MAX];   /* already reported this stage */
+static s32 s_TexAuditOom;
+static s32 s_TexAuditMinFree = 0x7fffffff;
+static s32 s_TexAuditGapSaid;
+static s32 s_TexAuditLines;
+
+static u32 texAuditHash(const u8 *p, u32 n)
+{
+    u32 h = 2166136261u;
+
+    while (n-- != 0)
+    {
+        h = (h ^ *p++) * 16777619u;
+    }
+    return h;
+}
+
+static void texAuditCanary(struct texpool *pool, u8 *from, u32 maxlen)
+{
+    extern void *memset(void *, int, size_t);
+    u8 *to = (u8 *) pool->rightpos;
+
+    if (from < to)
+    {
+        memset(from, PORT_TEXAUDIT_CANARY, ((u32) (to - from) < maxlen) ? (u32) (to - from) : maxlen);
+    }
+}
+
+static void texAuditNote(struct texpool *pool, struct tex *tex, u32 len)
+{
+    s32 k;
+
+    if (pool != &ptr_texture_alloc_start)
+    {
+        return;
+    }
+    k = (s32) (pool->end - tex) - 1;
+    if (k >= 0 && k < PORT_TEXAUDIT_MAX)
+    {
+        s_TexAuditLen[k] = len;
+        s_TexAuditSum[k] = texAuditHash(tex->data, len);
+        s_TexAuditBad[k] = 0;
+    }
+    /* the decoder may have used bytes past its output: canary them again */
+    texAuditCanary(pool, tex->data + len, PORT_TEXAUDIT_REFILL);
+    if (texFreeBytesInBuffer(pool) < s_TexAuditMinFree)
+    {
+        s_TexAuditMinFree = texFreeBytesInBuffer(pool);
+    }
+}
+
+static void texAuditBytes(char *out, const u8 *p)
+{
+    s32 i;
+
+    for (i = 0; i < 16; i++)
+    {
+        sprintf(out + i * 2, "%02x", p[i]);
+    }
+}
+
+/** `force`: audit now (texSelect's lookup just failed) */
+void portTexAuditRun(s32 force, const char *why)
+{
+    extern int fflush(void *);
+    static s32 every = -1;
+    static s32 verbose;
+    static s32 calls;
+    struct texpool *pool = &ptr_texture_alloc_start;
+    struct tex *cur;
+    u8 *gap;
+    s32 n = 0;
+    s32 badhdr = 0;
+    s32 badsum = 0;
+    char hex[40];
+
+    if (every < 0)
+    {
+        const char *e = getenv("GE_TEXAUDIT");
+        every = (e != NULL) ? atoi(e) : 600;
+        verbose = (e != NULL);
+    }
+    if (pool->start == NULL || (!force && (every <= 0 || ++calls % every != 0)))
+    {
+        return;
+    }
+    for (cur = pool->rightpos; cur < pool->end; cur++)
+    {
+        const s32 k = (s32) (pool->end - cur) - 1;
+        s32 hdr;
+        s32 bad = 0;
+
+        n++;
+        if (cur->data < pool->start + 8 || cur->data >= (u8 *) pool->rightpos)
+        {
+            continue;
+        }
+        hdr = *(u16 *) (cur->data - 8);
+        if (hdr != cur->texturenum)
+        {
+            badhdr++;
+            bad = 1;
+        }
+        if (k < PORT_TEXAUDIT_MAX && s_TexAuditLen[k] != 0 &&
+            texAuditHash(cur->data, s_TexAuditLen[k]) != s_TexAuditSum[k])
+        {
+            badsum++;
+            bad |= 2;
+        }
+        if (bad && k < PORT_TEXAUDIT_MAX && !s_TexAuditBad[k] && s_TexAuditLines < 40)
+        {
+            s_TexAuditBad[k] = 1;
+            s_TexAuditLines++;
+            texAuditBytes(hex, cur->data - 8);
+            printf("ge: texaudit: BAD%s%s #%d at %p (pool +0x%x, %u bytes) tick %d [%s] - header+texels now %s\n",
+                   (bad & 1) ? " header" : "", (bad & 2) ? " data" : "", cur->texturenum, (void *) cur->data,
+                   (u32) (cur->data - pool->start), (k < PORT_TEXAUDIT_MAX) ? s_TexAuditLen[k] : 0,
+                   g_GlobalTickCount, why, hex);
+        }
+    }
+    /* the free gap: from the end of the last texture's canaried slack */
+    for (gap = pool->leftpos; gap < (u8 *) pool->rightpos; gap++)
+    {
+        if (*gap != PORT_TEXAUDIT_CANARY)
+        {
+            u8 *run = gap;
+
+            while (run < (u8 *) pool->rightpos && *run != PORT_TEXAUDIT_CANARY)
+            {
+                run++;
+            }
+            if (!s_TexAuditGapSaid && s_TexAuditLines < 40)
+            {
+                s_TexAuditGapSaid = 1;
+                s_TexAuditLines++;
+                texAuditBytes(hex, gap);
+                printf("ge: texaudit: BAD gap at %p (pool +0x%x, leftpos +0x%x), %d bytes written, tick %d [%s] - %s\n",
+                       (void *) gap, (u32) (gap - pool->start), (u32) (gap - pool->leftpos),
+                       (s32) (run - gap), g_GlobalTickCount, why, hex);
+            }
+            break;
+        }
+    }
+    if (verbose || force)
+    {
+        printf("ge: texaudit: stage pool %p, %d textures, %d bytes free (min %d) of %d, texoom %d, bad headers %d, bad data %d [%s]\n",
+               (void *) pool->start, n, texFreeBytesInBuffer(pool), s_TexAuditMinFree,
+               (s32) ((u8 *) pool->end - pool->start), s_TexAuditOom, badhdr, badsum, why);
+    }
+    fflush(NULL);
+}
+
+void portTexAudit(void)
+{
+    portTexAuditRun(0, "periodic");
+}
+
+
 void texInitPool(struct texpool *pool, u8 *start, s32 len)
 {
-#ifndef TARGET_N64
     { /* the old entries stay in memory: crosshair_color must stop trusting them */
-        extern void portTexCrosshairForget(const void *lo, const void *hi);
 
         portTexCrosshairForget(start, start + len);
     }
-#endif
     pool->start    = start;
     pool->end      = (struct tex *)(start + len);
     pool->leftpos  = start;
     pool->rightpos = (struct tex *)(start + len);
+    if (pool == &ptr_texture_alloc_start)
+    {   /* the audit (portTexAuditRun): a fresh stage pool, its gap canaried */
+        s32 k;
+
+        for (k = 0; k < PORT_TEXAUDIT_MAX; k++)
+        {
+            s_TexAuditLen[k] = 0;
+            s_TexAuditBad[k] = 0;
+        }
+        s_TexAuditMinFree = len;
+        s_TexAuditOom = 0;
+        s_TexAuditGapSaid = 0;
+        s_TexAuditLines = 0;
+        texAuditCanary(pool, start, (u32) len);
+    }
 }
 
 
@@ -2443,20 +2593,6 @@ s32 texFreeBytesInBuffer(struct texpool *arg0)
 
 void texLoadFromDisplayList(Gfx *gdl, struct texpool *arg1)
 {
-#ifdef TARGET_N64
-    u8 *bytes = (u8 *)gdl;
-
-    while (bytes[0] != (u8)G_ENDDL)
-    {
-        // Look for GBI sequence: fd...... abcd....
-        if (bytes[0] == G_SETTIMG && bytes[4] == 0xab && bytes[5] == 0xcd)
-        {
-            texLoad((u32 *)((s32)bytes + 4), arg1);
-        }
-
-        bytes += 8;
-    }
-#else
     /* The byte positions above assume the N64 big-endian word layout, but the
      * compiled-in display lists (oddtextures.c globalDL_*) hold native words.
      * Reading words natively instead keeps IMAGESEG SETTIMG commands from
@@ -2473,19 +2609,14 @@ void texLoadFromDisplayList(Gfx *gdl, struct texpool *arg1)
 
         cmd++;
     }
-#endif
 }
 
 
-#ifdef TARGET_N64
-extern u8 _imagesSegmentRomStart;
-#else
 /* PORT (ROM loading Phase B, port/src/segments.c): a POINTER VARIABLE -
  * the compiled-in blob until romdata.c repoints it at the user's cart;
  * `&_imagesSegmentRomStart` below = `&(*port_...)` = the pointer value. */
 extern u8 *port_imagesSegmentRomStart;
 #define _imagesSegmentRomStart (*port_imagesSegmentRomStart)
-#endif
 
 /**
  * Load and decompress a texture from ROM.
@@ -2546,12 +2677,8 @@ void texLoad(s32 *updateword, struct texpool *pool)
 
     if (tex == NULL)
     {
-#ifndef TARGET_N64
-        extern unsigned long long portProfNow(void);
-        extern void portHitchNote(int cat, unsigned long long us);
         const unsigned long long hitchT0 = portProfNow(); /* hitchlog.c */
-#endif
-        alignedcompbuffer = (u8 *) (((u32)compbuffer + 0xF) >> 4 << 4);
+        alignedcompbuffer = (u8 *) (((uintptr_t)compbuffer + 0xF) >> 4 << 4); /* stack: not pinned, keep the full width */
 
         if (alignedcompbuffer);
         if (tex);
@@ -2559,45 +2686,57 @@ void texLoad(s32 *updateword, struct texpool *pool)
         osWritebackDCacheAll();
         osInvalDCache(alignedcompbuffer, DCACHE_SIZE);
 
-#ifdef TARGET_N64
-        thisoffset = *((s32*)&g_Textures[g_TexNumToLoad]) & 0xFFFFFF;
-        nextoffset = (*((s32 *) (&g_Textures[g_TexNumToLoad + 1]))) & ((unsigned long) 0xFFFFFF);
-#else
         /* The original raw-word read relies on IDO's MSB-first bitfield
          * packing, which GCC does not use, so use the layout-independent
          * bitfield accessor. The images segment is embedded byte-exact
          * (port/src/segments.c), so the decompressors below run unmodified. */
-        thisoffset = g_Textures[g_TexNumToLoad].dataoffset;
-        nextoffset = g_Textures[g_TexNumToLoad + 1].dataoffset;
-#endif
-
-#ifndef TARGET_N64
-        { /* bring-up (GE_DUMP_BOND): the file-select walletbond load dies in
-           * texInflateNonZlib with a runaway source - which texture number and
-           * offsets feed it? */
-            extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-            f32 v[4];
-            v[0] = (f32)g_TexNumToLoad;
-            v[1] = (f32)thisoffset;
-            v[2] = (f32)nextoffset;
-            v[3] = (f32)(nextoffset - thisoffset);
-            ge_dbg_vec("texload num/this/next/size", v, 4);
+        if ((u32) g_TexNumToLoad + 1u >= (u32) PORT_TEXTURES_MAX)
+        {
+            /* a number past the directory (a 16-bit id; the table holds
+             * PORT_TEXTURES_MAX): nothing to load - the span check below
+             * then takes the not-loaded exit */
+            thisoffset = 1;
+            nextoffset = 0;
         }
-#endif
+        else
+        {
+            thisoffset = g_Textures[g_TexNumToLoad].dataoffset;
+            nextoffset = g_Textures[g_TexNumToLoad + 1].dataoffset;
+        }
 
         if (TRUE)
         {
             // Copy the compressed texture to RAM
-            romCopy(alignedcompbuffer,
-                    (u32) &_imagesSegmentRomStart + (thisoffset & 0xfffffff8),
-                    ((u32) (nextoffset - thisoffset) + 0x1f) >> 4 << 4);
-#ifndef TARGET_N64
+            {
+                /* PORT: the copy goes into the 4000-byte stack buffer above,
+                 * sized from two table entries. A span that does not fit is
+                 * a broken directory, never a texture (the decoder was built
+                 * around this buffer): copying it overruns the main stack - a
+                 * WRITE AV at the stack top with every return address gone
+                 * (Tomorrow Never Dies, when a script poke had clobbered
+                 * g_Textures[1798]: a 1 MB span). Refuse it like the N64's
+                 * out-of-memory path: the texture points at the pool start. */
+                const u32 room = (u32) ((compbuffer + sizeof(compbuffer)) - alignedcompbuffer) & ~0xFu;
+                const u32 len = ((u32) (nextoffset - thisoffset) + 0x1f) >> 4 << 4;
+
+                if (nextoffset < thisoffset || len > room)
+                {
+                    static s32 warned;
+                    if (warned < 8)
+                    {
+                        warned++;
+                        portConLogf("ge: texload: texture %d spans %d bytes in the image bank - more than the %u-byte decode buffer; not loaded (the texture directory is broken)\n",
+                                    (int) g_TexNumToLoad, (int) (nextoffset - thisoffset), (unsigned) room);
+                    }
+                    *updateword = osVirtualToPhysical(pool->start);
+                    return;
+                }
+                romCopy(alignedcompbuffer, (u32) &_imagesSegmentRomStart + (thisoffset & 0xfffffff8), len);
+            }
             { /* tickhz=hw load hitch: the texture's cart read; its decode is priced
                * after the decoder runs (portHwTexDecoded, frametiming.c) */
-                extern void portHwNoteLoad(u32 romBytes, s32 compressed);
                 portHwNoteLoad((u32) (nextoffset - thisoffset), 0);
             }
-#endif
 
             compptr = (u8 *) alignedcompbuffer + (thisoffset & 7);
             thisoffset = 0;
@@ -2611,12 +2750,15 @@ void texLoad(s32 *updateword, struct texpool *pool)
             // crash. GBI commands hold texture IDs that must be replaced with
             // pointers.
             if ((!iszlib && (texFreeBytesInBuffer(pool) < 0x10CC)) || (iszlib && texFreeBytesInBuffer(pool) < 0xA28)) {
-#ifndef TARGET_N64
                 /* This garbage-texture path is silent on N64, so on PC log
                  * (rate limited) which pool and texture did not fit and how
                  * much room was left. */
                 {
                     static s32 warned;
+                    if (pool == &ptr_texture_alloc_start)
+                    {
+                        s_TexAuditOom++;
+                    }
                     if (warned < 12)
                     {
                         warned++;
@@ -2624,7 +2766,6 @@ void texLoad(s32 *updateword, struct texpool *pool)
                                (s32) g_TexNumToLoad, (void *) pool, texFreeBytesInBuffer(pool));
                     }
                 }
-#endif
                 *updateword = osVirtualToPhysical(pool->start);
                 return;
             }
@@ -2646,20 +2787,15 @@ void texLoad(s32 *updateword, struct texpool *pool)
             } else {
                 bytesout = texInflateNonZlib(compptr, pool->leftpos, sp14a8, lod, pool);
             }
-#ifndef TARGET_N64
             portHwTexDecoded(g_TexNumToLoad, iszlib, lod, sp14a8); /* tickhz=hw: the console's decode time */
-#endif
 
-#ifndef TARGET_N64
             { /* diagnostic (GE_TEXDUMP=num): write one texture's decoded
                * pool bytes + record fields to tex_<num>.bin - offline decode
                * splits loader-vs-renderer for corrupt textures (F2.5 blue Depot
                * floor hunt). */
-                extern char *getenv(const char *);
                 extern void *portRootFopen(const char *name, const char *mode);
                 extern u32 fwrite(const void *, u32, u32, void *);
                 extern s32 fclose(void *);
-                extern int sprintf(char *, const char *, ...);
                 static s32 wantnum = -2;
                 if (wantnum == -2)
                 {
@@ -2697,27 +2833,22 @@ void texLoad(s32 *updateword, struct texpool *pool)
                            (s32) tex->unk0a + 1, (void *) tex->data);
                 }
             }
-#endif
 
-#ifndef TARGET_N64
             { /* EXTERNAL TEXTURES BY NUMBER: a
                * Data/Textures/Base/t<num>.bmp rewrites the bytes just inflated,
                * in place, same layout - port_textures.c */
-                extern s32 portTexReplaceRom(struct tex *t, u8 *data, s32 bytes);
-                extern void portTexCrosshairLoaded(struct tex *t, u8 *data, s32 bytes);
 
-                portTexReplaceRom(tex, pool->leftpos, bytesout);
+
+                (void) portTexReplaceRom(tex, pool->leftpos, bytesout);
                 portTexCrosshairLoaded(tex, pool->leftpos, bytesout);   /* crosshair_color, shading kept */
             }
-#endif
 
+            texAuditNote(pool, tex, bytesout);
             pool->leftpos += bytesout;
         }
 
         texFreeBytesInBuffer(pool);
-#ifndef TARGET_N64
         portHitchNote(2 /* tex */, portProfNow() - hitchT0);
-#endif
     }
 
     *updateword = osVirtualToPhysical(tex->data);
@@ -2733,15 +2864,11 @@ void texLoadFromModelFileHeader(ModelFileHeader* arg0, struct texpool* arg1)
 
     for (i = 0; i < arg0->numtextures; i++)
     {
-#ifdef TARGET_N64
-        if ((s32)textures[i].TextureID < (s32)MAX_TEXTURES)
-#else
         /* PORT: texLoad overwrites TextureID with the data address, and the
          * original signed compare guards against already-converted entries. A
          * host pointer can be >= 0x80000000 (negative as s32), so use an
          * unsigned compare to reject converted values on both platforms. */
         if (textures[i].TextureID < (u32)MAX_TEXTURES)
-#endif
         {
             texLoad(&textures[i], arg1);
         }
@@ -2749,7 +2876,6 @@ void texLoadFromModelFileHeader(ModelFileHeader* arg0, struct texpool* arg1)
 }
 
 
-#ifndef TARGET_N64
 /* tickhz=hw load hitches (frametiming.c): one texture's span in the images
  * segment, 0 for a number outside the table */
 u32 portTexRomBytes(s32 texnum)
@@ -2763,7 +2889,28 @@ u32 portTexRomBytes(s32 texnum)
     span = (s32) g_Textures[texnum + 1].dataoffset - (s32) g_Textures[texnum].dataoffset;
     return (span > 0 && span < 0x10000) ? (u32) span : 0; /* past the table's end the entries are 0 */
 }
-#endif
+
+
+/** FNV-1a of a texture's bytes in the playing cart's image bank, 0 = none: what a texture IS,
+ * whatever cart numbers it (lightfixture.c) */
+u32 portTexRomHash(s32 texnum)
+{
+    u8 raw[4096 + 32] __attribute__((aligned(16)));
+    const u32 len = portTexRomBytes(texnum);
+    u32 from, h = 2166136261u, i;
+
+    if (len == 0 || len > 4096)
+    {
+        return 0;
+    }
+    from = g_Textures[texnum].dataoffset;
+    romCopy(raw, (u32) &_imagesSegmentRomStart + (from & ~7u), (len + (from & 7) + 15) & ~15u);
+    for (i = 0; i < len; i++)
+    {
+        h = (h ^ raw[(from & 7) + i]) * 16777619u;
+    }
+    return h;
+}
 
 
 void texLoadFromTextureNum(s32 texturenum, struct texpool *arg1)
@@ -2772,3 +2919,4 @@ void texLoadFromTextureNum(s32 texturenum, struct texpool *arg1)
     texturenumcopy = texturenum;
     texLoad(&texturenumcopy, arg1);
 }
+

@@ -49,6 +49,8 @@ import re
 import sys
 from pathlib import Path
 
+from _binutils import open_if_changed
+
 REPO = Path(__file__).resolve().parents[2]
 TABLE = REPO / "assets" / "obseg" / "file_resource_table.inc.c"
 OUT = REPO / "port" / "generated" / "asset_manifest.cmake"
@@ -134,7 +136,7 @@ def main():
         # not an asset-data symbol this generator owns
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    with OUT.open("w", newline="\n") as f:
+    with open_if_changed(OUT, newline="\n") as f:
         f.write(
             "# GENERATED FILE -- do not edit by hand.\n"
             "# Produced by scripts/port/gen_asset_aliases.py from\n"

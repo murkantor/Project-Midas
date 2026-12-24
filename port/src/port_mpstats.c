@@ -45,17 +45,17 @@ static const char *const sKey[PORT_MPSTAT_COUNT] = {
 };
 
 /* this match's damage, per seat, in bars (portMpStatsDamage) */
-static f32 sDealt[4];
-static f32 sTaken[4];
+static f32 sDealt[MAX_PLAYER_COUNT];
+static f32 sTaken[MAX_PLAYER_COUNT];
 
 void portMpStatsDamage(s32 victim, s32 attacker, f32 bars)
 {
-    if (bars <= 0.0f || victim < 0 || victim >= 4)
+    if (bars <= 0.0f || victim < 0 || victim >= MAX_PLAYER_COUNT)
     {
         return;
     }
     sTaken[victim] += bars;
-    if (attacker >= 0 && attacker < 4 && attacker != victim)
+    if (attacker >= 0 && attacker < MAX_PLAYER_COUNT && attacker != victim)
     {
         sDealt[attacker] += bars;
     }
@@ -70,7 +70,7 @@ void portMpStatsStageStart(void)
 
     sRecorded = 0;
     sAbandoned = 0;
-    for (k = 0; k < 4; k++)
+    for (k = 0; k < MAX_PLAYER_COUNT; k++)
     {
         sDealt[k] = 0.0f;
         sTaken[k] = 0.0f;
@@ -161,10 +161,14 @@ void portMpStatsRecord(const struct PortMpMatchLine *lines, s32 count, s32 secon
         return;
     }
     sRecorded = 1;
-    for (seat = 0; seat < count && seat < 4; seat++)
+    for (seat = 0; seat < count && seat < MAX_PLAYER_COUNT; seat++)
     {
         const struct PortMpMatchLine *m = &lines[seat];
-        const char *name = portProfileActive(seat);
+        /* online only this machine's seat is its own player 1's (options.c
+         * portPlayerSettingsSlot): never the host's line into our player 2's file */
+        extern s32 portPlayerSettingsSlot(s32 pn);
+        const s32 slot = portPlayerSettingsSlot(seat);
+        const char *name = (slot >= 0) ? portProfileActive(slot) : "";
         s32 v[PORT_MPSTAT_COUNT];
 
         if (name[0] == '\0')

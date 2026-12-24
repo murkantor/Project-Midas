@@ -238,11 +238,9 @@ typedef struct OSTimer_s {
  * Structure for controllers
  */
 
-#ifndef TARGET_N64
 /* MinGW defines errno as the macro (*_errno()); GE's field name predates
  * that. The port never uses libc errno by name after this header. */
 #undef errno
-#endif
 
 typedef struct {
 	u16     type;                   /* Controller Type */
@@ -265,7 +263,7 @@ typedef struct {
 	u8	errno;
 } OSContRamIo;
 
-#if !defined(TARGET_N64) && defined(__GLIBC__) && defined(__cplusplus)
+#if defined(__GLIBC__) && defined(__cplusplus)
 /* Restore the glibc errno macro for hosted C++ TUs (libstdc++'s
  * atomic_wait uses it; the undef above only exists so the struct fields
  * can be DECLARED). The only C++ TUs are fast3d, which never touch the
@@ -859,13 +857,6 @@ extern void		osSetTLBASID(s32);
 extern u32		 osVirtualToPhysical(void *);
 extern void *		 osPhysicalToVirtual(u32);
 
-#ifdef TARGET_N64
-#define	OS_K0_TO_PHYSICAL(x)	(u32)(((char *)(x)-0x80000000))
-#define	OS_K1_TO_PHYSICAL(x)	(u32)(((char *)(x)-0xa0000000))
-
-#define	OS_PHYSICAL_TO_K0(x)	(void *)(((u32)(x)+0x80000000))
-#define	OS_PHYSICAL_TO_K1(x)	(void *)(((u32)(x)+0xa0000000))
-#else
 /* PC port: no KSEG mapping - host pointers pass through unchanged, matching
  * the identity osVirtualToPhysical shim. The N64 arithmetic wrapped host
  * pointers into wild addresses (first-frame viewport crash). */
@@ -874,7 +865,6 @@ extern void *		 osPhysicalToVirtual(u32);
 
 #define	OS_PHYSICAL_TO_K0(x)	((void *)(x))
 #define	OS_PHYSICAL_TO_K1(x)	((void *)(x))
-#endif
 
 /* I/O operations */
 
@@ -1005,7 +995,7 @@ extern void		osAckRamromWrite(void);
 
 /* byte string operations */
 
-#if defined(__GLIBC__) && !defined(TARGET_N64)
+#if defined(__GLIBC__)
 /* Linux port builds: SDL.h drags in <strings.h>, whose size_t prototypes
  * conflict with the N64 int forms below. Take the host's declarations
  * everywhere on glibc so TUs that include both agree. */

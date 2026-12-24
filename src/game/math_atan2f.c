@@ -8,7 +8,15 @@
 #include "math_asinfacosf.h"
 #include "math_atan2f.h"
 
-f32 atan2f(f32 y, f32 x)
+/* PORT: not exported, see PORT_NOEXPORT in src/str.c (this atan2f
+ * replaced libm's for every shared library in the process) */
+#if defined(__ELF__)
+#define PORT_NOEXPORT __attribute__((visibility("hidden")))
+#else
+#define PORT_NOEXPORT
+#endif
+
+PORT_NOEXPORT f32 atan2f(f32 y, f32 x)
 {
     f32 angle;
     if (y == 0.0f) {

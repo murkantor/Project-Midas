@@ -80,7 +80,6 @@ void                 alarmActivate(void);
 void                 weaponSetGunfireVisible(PropRecord *prop, s32 firing);
 s32                  weaponIsGunfireVisible(PropRecord *);
 s32                  sub_GAME_7F0539E4(coord3d *pos); //getVolume?
-#ifndef TARGET_N64
 /* STEREO PANNING of positional sfx, solo only (propobj.c, beside the
  * distance-volume helpers). portSndSetListener is called once a frame from
  * bondview.c; portSndApplyPan sits beside every positional volume post.
@@ -94,7 +93,6 @@ void                 portSndPanTick(void); /* per-field re-pan; lv.c calls it */
  * the void instead of letting them run the full PROJECTILE_LIFETIME_FRAMES. */
 s32                  portProjectileBelowWorld(ObjectRecord *obj);
 s32                  portStereoPan(void);
-#endif
 ObjectRecord        *create_new_item_instance_of_model(PROP modelnum, s32 weaponid);
 void                 objApplyDamage(ObjectRecord *obj, f32 damage, coord3d *pos, ITEM_IDS, s32 playernum);
 void                 chrobjMaybeDetonateObjectIfFlags(ObjectRecord *arg0, f32 arg1, coord3d *arg2, ITEM_IDS item, s32 arg4);
@@ -176,5 +174,18 @@ s32                  objDrop(PropRecord *prop);
 void                 sub_GAME_7F050DE8(Model* model);
 PropRecord          *something_with_generating_object(ChrRecord *self, s32 propid, ITEM_IDS itemid, s32 flags, WeaponObjRecord *weapon, ItemModelFileRecord *prop_header);
 Gfx                 *countdownTimerRender(Gfx *DL);
+
+/* PORT: prototypes for propobj.c / chrprop.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+Gfx *process_monitor_animation_microcode(Model *model, ModelNode *node, MonitorRecord *screen, Gfx *gdl, s32 arg4, s32 arg5);
+bool propobjFindHit(Model *model, ModelNode *startNode, coord3d *rayPos, coord3d *rayDir, struct HitThing *hitthing, s32 *dstmtxindex, ModelNode **dstnode);
+bool objTestForInteract(PropRecord *prop);
+bool objGetOnscreenRenderBounds(PropRecord *prop, coord3d *arg1, struct coord2d *arg2, struct coord2d *arg3);
+PropRecord *hatCreateForChr(ChrRecord *chr, s32 modelnum, u32 flags);
+PropRecord *doorInit(DoorRecord *door, coord3d *pos, Mtxf *mtx, StandTile *stan, coord3d *coord, coord3d *centre);
+bool doorIsClosed(DoorRecord *door);
+bool doorTestForInteract(PropRecord *prop);
+bool is_clock_drawn_onscreen(void);
+/* chrprop.c */
+bool doorIsPadlockFree(DoorRecord *door);
 
 #endif

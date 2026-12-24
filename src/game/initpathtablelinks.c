@@ -135,15 +135,11 @@ void init_path_table_links(void)
             s32 groupNeighbourIndex;
             s32 reverseIndex;
             s32 waypointNum;
-#ifdef TARGET_N64
-            waygroup *validationGroupCursors[1];
-#else
             /* PORT: the original code indexes this 1-element array at [-3] (an
              * IDO stack-layout hack), which smashes the stack frame on PC, so
              * give it real backing storage where [-3] lands in slots[0]. */
             waygroup *validationGroupCursorSlots[4];
 #define validationGroupCursors (validationGroupCursorSlots + 3)
-#endif
 
             validationGroupIndex = 0;
             validationGroup = groups;

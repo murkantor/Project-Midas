@@ -1,4 +1,4 @@
-struct ChrModelFileRecord c_item_entries[] = {
+struct ChrModelFileRecord c_item_entries[PORT_CHR_RECORDS_CAP] = {
     #include <assets/obseg/chr/camguard/chrModelFileRecord.inc.c>
     #include <assets/obseg/chr/greyguard/chrModelFileRecord.inc.c>
     #include <assets/obseg/chr/oliveguard/chrModelFileRecord.inc.c>

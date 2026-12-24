@@ -76,16 +76,37 @@ struct mp_stage_setup {
     s32 max_player;
 };
 
-#ifndef TARGET_N64
-/* mp_chr_setup's length on the port: Rare's 64 plus six more outfits */
-#define PORT_MP_CHAR_COUNT 70
+/* mp_chr_setup on the port. The STOCK table is Rare's 64 rows plus six more
+ * outfits (70). A cart with its own table brings its own rows and count
+ * (Tournament Edition: 74) and the port's outfits step aside - so a
+ * character number is checked against portMpCharCount(), never against 70
+ * (front.c portMpCharsAfterServe; docs/port/mod-table-indexes.md). */
+#define PORT_MP_CHAR_STOCK 64    /* Rare's rows */
+#define PORT_MP_CHAR_COUNT 70    /* ... plus the port's outfits: the compiled table */
+#define PORT_MP_CHAR_CAP   128   /* the array: the most rows a cart's table is read to */
 char *portMpCharName(s32 c);
+s32 portMpCharCount(void);       /* the characters this cart has: valid numbers are 0..count-1 */
+/* a head of the player's own (front.c "A HEAD OF THE PLAYER'S OWN"): 0 = the character's, else the owning row + 1 */
+s32 portMpHeadP1(s32 player);
+s32 portMpHeadFromRowPick(s32 v);   /* a pick written before PROTO 110 (row + 1) as the record's */
+void portMpHeadP1Set(s32 player, s32 headp1);   /* for the character the player has now: after player_char[] */
+s32 portMpSunglasses(s32 player);               /* bit 7 of the head pick: the head wears its sunglasses */
+s32 portMpHeadStep(s32 chr, s32 headp1, s32 dir);
+void portMpSelHeadOpen(s32 i);                  /* the carousels: open, tick, confirm, the line under the name */
+s32 portMpSelHead(s32 i);
+s32 portMpSelShades(s32 i);
+s32 portMpSelHeadInput(s32 i);                  /* 1 = the head row took the tick's left / right */
+s32 portMpSelHeadRowOn(s32 i);                  /* the head row shows (in the title's place) */
+s32 portMpSelHeadFocus(s32 i);                  /* the cursor is on it */
+Gfx *portMpSelHeadRowDraw(Gfx *DL, s32 i, s32 cx, s32 cy);
+void portMpSelHeadCommit(s32 i);
+const char *portMpSelNameText(s32 i);          /* the name line: the character, "+ <head>" while it is not its own */
+s32 portMpCharIsStock(s32 c);    /* 1 = row c is the one the port's own name / label / fix was written for */
 s32 portMpLives(void);          /* lives each player has, 0 = unlimited (YOLT: 2) */
 s32 portMpTeamScenario(void);   /* Rare's 2v2, 3v1 or 2v1 (demos, GE_MPSCENARIO) */
 s32 portMpTeamsOn(void);        /* teams in force, any scenario (Limits' Teams row) */
 s32 portMpTeamOf(s32 player);   /* 0 red, 1 blue */
 s32 portMpColourSide(s32 player); /* radar / scores colour: the team, else the flag / gun holder, -1 = none */
-#endif
 
 struct MP_selectable_chars {
     u16 text_preset;
@@ -192,15 +213,15 @@ extern u8 g_CheatActivated[];
 
 
 //CODE.bss:800696F0
-extern s32 array_favweapon[4][2];
+extern s32 array_favweapon[MAX_PLAYER_COUNT][2];
 //CODE.bss:80069710
-extern s32 mp_char_cur_select_player[4];
+extern s32 mp_char_cur_select_player[MAX_PLAYER_COUNT];
 
 //CODE.bss:80069720
-extern s32 mp_char_prev_select_player[4];
+extern s32 mp_char_prev_select_player[MAX_PLAYER_COUNT];
 
 //CODE.bss:80069730
-extern s32 mp_char_select_scroll_offset[4];
+extern s32 mp_char_select_scroll_offset[MAX_PLAYER_COUNT];
 
 //CODE.bss:80069740
 extern s32 player_has_selected_char[];
@@ -216,6 +237,8 @@ extern char* g_textPtrTAB2;
 extern char* g_textPtrTAB3;
 //CODE.bss:8006977C
 extern s32 current_mp_stage_highlighted;
+#define PORT_MP_STAGES_CAP 128   /* multi_stage_setups' PC length (a cart's longer list) */
+extern s32 port_mp_stage_count;
 //CODE.bss:80069780
 extern s32 dword_CODE_bss_80069780;
 //CODE.bss:80069784
@@ -357,5 +380,9 @@ Gfx * menu_jump_constructor_handler(Gfx *DL);
 void unlock_all_mp_chars(void);
 u8 get_player_mp_char_gender(int player);
 s32 pull_and_display_text_for_folder_a0(s32 arg0);
+
+/* PORT: prototypes for front.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+u16 get_player_mp_char_head(s32 player);
+u16 get_player_mp_char_body(s32 player);
 
 #endif

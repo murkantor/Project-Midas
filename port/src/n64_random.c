@@ -23,6 +23,15 @@ u64 g_randomSeed       = 0xAB8D9F7781280783;
 u64 g_tlbRandomSeed    = 0xAB8D9F7781280783;
 u64 g_chrObjRandomSeed = 0xAB8D9F7781280783;
 
+/* SOFT RESET: these are the game's seeds living in a port file, so the
+ * snapshot does not cover them - a reset puts them back like a power-on */
+void portRandomSoftReset(void)
+{
+    g_randomSeed       = 0xAB8D9F7781280783;
+    g_tlbRandomSeed    = 0xAB8D9F7781280783;
+    g_chrObjRandomSeed = 0xAB8D9F7781280783;
+}
+
 static u64 n64RandMix(u64 seed)
 {
     u64 t = ((seed << 63) >> 31) | ((seed << 31) >> 32);
@@ -62,7 +71,6 @@ u32 randomGetNext(void)
  */
 void randomSetSeed(u32 param_1)
 {
-#ifndef TARGET_N64
     /* GE_SEED=n: pin the boot seed so two headless runs replay the same
      * random stream (pixel A/B of renderer toggles on e.g. one explosion,
      * whose part positions/rotations are all RNG draws). */
@@ -75,7 +83,6 @@ void randomSetSeed(u32 param_1)
             param_1 = (u32) atol(e);
         }
     }
-#endif
     g_randomSeed = (u64) ((s64) (s32) param_1 + 1);
 }
 

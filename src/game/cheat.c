@@ -18,6 +18,11 @@
 #include "player.h"
 #include "assets/obseg/text/LmiscE.h"
 #include "model.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "lv.h"
+#include "port_game.h"
+#include "cartconst.h" /* CART_K: constants this cart's code holds (cartconst.c) */
+#include <string.h> /* memcpy: a float read off the cart */
 
 //#include "chraicommands.h" /* needed for ai list commands, remove when moving global ai lists to chraicommands/chrai */
 // bss
@@ -953,6 +958,11 @@ bool cheatCheckIfMPCheat(CHEAT_ID cheat_id)
 /**
  * Address 0x7F091AAC.
  */
+/* lv.c sets this for its Multiplayer Cheats pass: a cheat without the MP
+ * mask, or with a one-player check below, applies per player as well */
+s32 g_PortMpCheatPass;
+#define CHEAT_MP_PASS g_PortMpCheatPass
+
 void cheatButtonTurnOnCheatForPlayers(CHEAT_ID cheatindex)
 {
     u32 cheat_mask;
@@ -964,13 +974,13 @@ void cheatButtonTurnOnCheatForPlayers(CHEAT_ID cheatindex)
     starting_player_number = get_cur_playernum();
     numplayers = getPlayerCount();
 
-    if (numplayers == 1)
+    if (portRegimeCount() == 1)
     {
         cheatButtonHandleCheatsTurnedOn(cheatindex);
     }
     else
     {
-        if (cheat_mask & CHEAT_MASK_MPGAME)
+        if ((cheat_mask & CHEAT_MASK_MPGAME) || CHEAT_MP_PASS)
         {
             if (cheat_mask & CHEAT_MASK_GLOBAL)
             {
@@ -993,6 +1003,211 @@ void cheatButtonTurnOnCheatForPlayers(CHEAT_ID cheatindex)
 }
 
 
+
+/* THE CART'S OWN CHEAT CASES. A mod that reuses Rare's cheat slots for its own
+ * options re-points the two jump tables below (Tournament Edition: slot 33,
+ * 2x Hunting Knives, is "Surface Nighttime"). romdata_tables.c
+ * cdataCheatCases reads them per cart: -1 = the compiled case, 0 = nothing
+ * (the cart sends it to the function's end), n = Rare's case for cheat n.
+ * [0] turned on, [1] turned off. A soft reset puts -1 back before the next
+ * cart is served. */
+s8 port_cheat_case[2][128] = { { [0 ... 127] = -1 }, { [0 ... 127] = -1 } };
+
+/* 1 = this cart re-pointed its cheat cases: the cheat slots are ITS options,
+ * read by its scripts as bytes of g_CheatActivated. Then (a) the Multiplayer
+ * Cheats page's choices are put in g_CheatActivated at stage load, where the
+ * cart's scripts look for them (the page keeps its own list otherwise, and
+ * the scripts never saw it), and (b) the port's True Enemy Rockets, which
+ * hangs off slot 28, stands down - on Tournament Edition that slot is "Pad
+ * Intentions". */
+s32 port_cheat_cart_owns;
+
+extern s32 portMpCheatOn(s32 id);   /* port_mpcheats.c: the Multiplayer Cheats page */
+extern s32 portMultiRegime(void);
+
+/** lv.c, at stage load: the Cheats page's choices where a cart's scripts read
+ * them. Offline it only sets: an option chosen in the cart's own cheat menu
+ * stays on, and stage end clears them all as ever (cheatDisableAllCheats).
+ * In a netgame the page IS the host's (the manifest's two cheat words), so the
+ * bytes are made equal to it: what this machine ticked in the cart's menu
+ * before joining would run its scripts differently from everyone else's. */
+/* THE PAGE'S TICKS AS THIS CART'S SLOTS (Murk 2026-12-08: "revert the cheats
+ * menu to the vanilla ROM one"). The Cheats page lists Rare's cheats whatever
+ * cart the match plays on, so a tick is a MEANING, not a slot: on a cart that
+ * owns its cheat slots (port_cheat_cart_owns: Tournament Edition) it goes to
+ * the slot the cart lists under that name - Rare's Invisibility is slot 10,
+ * TE's is 17, and Rare's 17 (Magnum) must not turn TE's Invisibility on.
+ *   - a cheat with a name here: the slot the cart always lists under a name
+ *     that starts with it; else its own slot when that still carries the name;
+ *     else nothing (this cart has no such option);
+ *   - a cheat with no name (Rare's unnamed 2x Health .., the port's own): its
+ *     own slot, unless the cart lists that slot as an option of its own.
+ * The three cart options that are rows of other screens (port_mpcheats.c
+ * mpcheat_cart_*: Gameplay Options, Game Limits) are names only.
+ * On any other cart a tick is its own slot, as it always was. */
+static const struct { s16 id; const char *name; } kPageCheatName[] = {
+    { CHEAT_INVINCIBILITY, "Invincib" },     { CHEAT_ALLGUNS, "All Guns" },
+    { CHEAT_LINEMODE, "Line Mode" },         { CHEAT_INVISIBILITY, "Invisib" },
+    { CHEAT_INFINITE_AMMO, "Infinite Ammo" }, { CHEAT_DK_MODE, "DK Mode" },
+    { CHEAT_TINY_BOND, "Tiny" },             { CHEAT_PAINTBALL, "Paintball" },
+    { CHEAT_MAGNUM, "Magnum" },              { CHEAT_LASER, "Laser" },
+    { CHEAT_GOLDEN_GUN, "Golden Gun" },      { CHEAT_SILVER_PP7, "Silver PP7" },
+    { CHEAT_GOLD_PP7, "Gold PP7" },          { CHEAT_NO_RADAR_MP, "No Radar" },
+    { CHEAT_TURBO_MODE, "Turbo" },           { CHEAT_FAST_ANIMATION, "Fast Anim" },
+    { CHEAT_SLOW_ANIMATION, "Slow Anim" },   { CHEAT_ENEMY_ROCKETS, "Enemy Rocket" },
+    { CHEAT_2X_ROCKET_LAUNCHER, "2x Rocket" }, { CHEAT_2X_GRENADE_LAUNCHER, "2x Grenade" },
+    { CHEAT_2X_RCP90, "2x RC-P90" },         { CHEAT_2X_THROWING_KNIFE, "2x Throwing" },
+    { CHEAT_2X_HUNTING_KNIFE, "2x Hunting" }, { CHEAT_2X_LASER, "2x Laser" },
+};
+static u8 sPageSlot[128];   /* slot -> the page has it on for this stage */
+static u8 sPageOwns[128];   /* slot -> one of the page's named options lives there, on or off */
+
+static s32 cheatNameStarts(const char *text, const char *name)
+{
+    if (text == NULL)
+    {
+        return 0;
+    }
+    for (; *name != '\0'; text++, name++)
+    {
+        const char a = (*text >= 'A' && *text <= 'Z') ? (char) (*text + 32) : *text;
+        const char b = (*name >= 'A' && *name <= 'Z') ? (char) (*name + 32) : *name;
+
+        if (a != b)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static s32 cheatSlotText(s32 slot, const char *name)
+{
+    return g_CheatInfo[slot - 1].text_bank_id != 0 && cheatNameStarts(cheatGetMenuTextPointer((CHEAT_ID) slot), name);
+}
+
+
+/** lv.c, at stage load, before anything reads a cheat: sPageSlot for this stage */
+static void portCheatPageResolve(void)
+{
+    extern s8 port_cheat_unlock_rule[128];   /* front.c: 1 = this cart always lists the slot */
+    char log[256];
+    s32 len = 0;
+    s32 i, k, s;
+
+    memset(sPageSlot, 0, sizeof(sPageSlot));
+    memset(sPageOwns, 0, sizeof(sPageOwns));
+    if (getenv("GE_CHEATNAMES") != NULL)
+    {   /* the harness: this cart's cheat slots by name */
+        for (i = 1; i < CHEAT_INVALID && i < 128; i++)
+        {
+            if (g_CheatInfo[i - 1].text_bank_id != 0)
+            {
+                portConLogf("ge: cheats: slot %d rule %d = %s\n", (int) i, (int) port_cheat_unlock_rule[i], (const char *) cheatGetMenuTextPointer((CHEAT_ID) i));
+            }
+        }
+    }
+    if (!port_cheat_cart_owns)
+    {   /* Rare's slots: a tick is its slot */
+        for (i = 1; i < CHEAT_INVALID && i < 128; i++)
+        {
+            sPageSlot[i] = portMpCheatOn(i) ? 1 : 0;
+        }
+        return;
+    }
+    log[0] = '\0';
+    for (i = 1; i < CHEAT_INVALID && i < 128; i++)
+    {   /* the cheats with no name */
+        s32 named = 0;
+
+        for (k = 0; k < (s32) ARRAYCOUNT(kPageCheatName); k++)
+        {
+            named |= (kPageCheatName[k].id == i);
+        }
+        if (!named && portMpCheatOn(i) && port_cheat_unlock_rule[i] != 1)
+        {
+            sPageSlot[i] = 1;
+        }
+    }
+    for (k = 0; k < (s32) ARRAYCOUNT(kPageCheatName); k++)
+    {
+        const s32 id = kPageCheatName[k].id;
+        s32 slot = 0;
+
+        for (s = 1; s < CHEAT_INVALID && s < 128 && slot == 0; s++)
+        {
+            if (port_cheat_unlock_rule[s] == 1 && cheatSlotText(s, kPageCheatName[k].name))
+            {
+                slot = s;
+            }
+        }
+        if (slot == 0 && id < CHEAT_INVALID && cheatSlotText(id, kPageCheatName[k].name))
+        {
+            slot = id;
+        }
+        if (slot != 0)
+        {
+            sPageOwns[slot] = 1;
+        }
+        if (!portMpCheatOn(id))
+        {
+            continue;
+        }
+        if (slot != 0)
+        {
+            sPageSlot[slot] = 1;
+        }
+        if (len < (s32) sizeof(log) - 40)
+        {
+            len += snprintf(log + len, sizeof(log) - len, "%s%s -> %d", (len > 0) ? ", " : "", kPageCheatName[k].name, (int) slot);
+        }
+    }
+    if (len > 0)
+    {
+        printf("ge: mp: the Cheats page on this cart's slots (0 = it has no such option): %s\n", log);
+    }
+}
+
+/** 1 = the Cheats page (and the cart options on Gameplay Options / Game Limits)
+ * has this cart's cheat slot on for the stage (lv.c applies these) */
+s32 portCheatPageSlotOn(s32 slot)
+{
+    return slot > 0 && slot < 128 && sPageSlot[slot];
+}
+
+void portCheatPageToCart(void)
+{
+    s32 i;
+
+    portCheatPageResolve();
+    if (!port_cheat_cart_owns || !portMultiRegime())
+    {
+        return;
+    }
+    for (i = 1; i < CHEAT_INVALID; i++)
+    {
+        if (portCheatPageSlotOn(i))
+        {
+            g_CheatActivated[i] = TRUE;
+        }
+        else if (i < 128 && sPageOwns[i])
+        {   /* an option the page names and has OFF (Wreck 2026-12-09: "Complex ... wanted to keep
+             * the bridge", "I chose Night first, then it kept going to night sky even choosing
+             * Day"): the cart's byte was only ever set, so a version picked once stayed for every
+             * later match offline */
+            g_CheatActivated[i] = FALSE;
+        }
+    }
+}
+
+static CHEAT_ID portCheatCase(s32 off, CHEAT_ID id)
+{
+    if ((u32) id < 128 && port_cheat_case[off][id] >= 0)
+    {
+        return (CHEAT_ID) port_cheat_case[off][id];
+    }
+    return id;
+}
 
 /**
  * Address 0x7F091B64 (VERSION_US)
@@ -1021,7 +1236,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
         }
     }
 
-    switch (cheat_id)
+    switch (portCheatCase(0, cheat_id))   /* the cart's jump table decides which case runs */
     {
         case CHEAT_EXTRA_MP_CHARS:
             unlock_all_mp_chars();
@@ -1092,7 +1307,13 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             {
                 HUDMESSAGEBOTTOM((char *)langGet(getStringID(LMISC, MISC_STR_12_SUPER2XHEALTH_LF)));
                 g_CurrentPlayer->bondhealth = 1.0f;
-                g_CurrentPlayer->actual_health = 2.0f;
+                {   /* this cart's value (a `lui` float - cartconst.c) */
+                    u32 bits = (u32) CART_K(CK_CHEAT_2XHEALTH_HI, 0x40000000);
+                    f32 f;
+
+                    memcpy(&f, &bits, sizeof(f));
+                    g_CurrentPlayer->actual_health = f;
+                }
             }
             return;
 
@@ -1107,7 +1328,13 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
                 }
 #endif
                 g_CurrentPlayer->bondarmour = 1.0f;
-                g_CurrentPlayer->actual_armor = 2.0f;
+                {   /* this cart's value (a `lui` float - cartconst.c) */
+                    u32 bits = (u32) CART_K(CK_CHEAT_2XARMOR_HI, 0x40000000);
+                    f32 f;
+
+                    memcpy(&f, &bits, sizeof(f));
+                    g_CurrentPlayer->actual_armor = f;
+                }
             }
             return;
 
@@ -1133,7 +1360,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_EXTRA_WEAPONS:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
                 s32 vvv;
 
@@ -1156,27 +1383,32 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_TINY_BOND:
-#ifndef TARGET_N64
             /* MP heights are the character's own pov (lv.c), so "== 1.0"
              * skipped Tiny Players when the current player was e.g. Jaws or
              * Natalya. In MP the guard is "not halved yet" instead; solo keeps
-             * 1.0. */
-            if ((player_count == 1)
+             * 1.0. portRegimeCount, not player_count (docs/port/netplay-oneseat.md):
+             * a one-seat online deathmatch counts 1 and took the solo arm -
+             * its own height 0.5, its radius and the other seats untouched -
+             * while a joiner's machine (count 2) halved every seat and radius. */
+            if ((portRegimeCount() == 1)
                     ? (g_playerPerm->player_perspective_height == 1.0f)
                     : (g_playerPerm->player_perspective_height == get_player_mp_char_height(get_cur_playernum())))
-#else
-            if (g_playerPerm->player_perspective_height == 1.0f)
-#endif
             {
                 HUDMESSAGEBOTTOM((char *)langGet(getStringID(LMISC, MISC_STR_19_TINYBONDON_LF)));
 
-                if (player_count == 1)
+                if (portRegimeCount() == 1)
                 {
-                    g_playerPerm->player_perspective_height = 0.5f;
+                    f32 tiny = 0.5f;
+                    {   /* this cart's factor (a `lui` float - cartconst.c) */
+                        u32 bits = (u32) CART_K(CK_CHEAT_TINYBOND_HI, 0x3F000000);
+
+                        memcpy(&tiny, &bits, sizeof(tiny));
+                    }
+                    g_playerPerm->player_perspective_height = tiny;
 
                     if (g_CurrentPlayer->bodyModel != NULL)
                     {
-                        modelSetScale((struct Model *)g_CurrentPlayer->bodyModel, ((struct Model *)g_CurrentPlayer->bodyModel)->scale * 0.5f);
+                        modelSetScale((struct Model *)g_CurrentPlayer->bodyModel, ((struct Model *)g_CurrentPlayer->bodyModel)->scale * tiny);
                     }
                 }
                 else
@@ -1184,16 +1416,12 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
                     s32 i;
                     ChrRecord *guard = g_ChrSlots;
 
-                    for (i = 0; i < 4; i++)
+                    for (i = 0; i < MAX_PLAYER_COUNT; i++)
                     {
-#ifndef TARGET_N64
                         /* halve each player's own height, as the models are
                          * halved from their own scale below - flattening all
                          * to 0.5 put Jaws's eye line below his head */
                         g_playerPlayerData[i].player_perspective_height *= 0.5f;
-#else
-                        g_playerPlayerData[i].player_perspective_height = 0.5f;
-#endif
 
                         // Make radius smaller in multiplayer so that slappers can hit players
                         if (g_playerPointers[i] != 0)
@@ -1237,7 +1465,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_MAGNUM:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
                 bondinvAddInvItem(ITEM_RUGER);
                 give_cur_player_ammo(AMMO_MAGNUM, get_max_ammo_for_type(AMMO_MAGNUM));
@@ -1246,7 +1474,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_LASER:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
                 bondinvAddInvItem(ITEM_LASER);
                 return;
@@ -1254,7 +1482,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_GOLDEN_GUN:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
                 bondinvAddInvItem(ITEM_GOLDENGUN);
                 give_cur_player_ammo(AMMO_GGUN, get_max_ammo_for_type(AMMO_GGUN));
@@ -1263,7 +1491,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_SILVER_PP7:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
                 bondinvAddInvItem(ITEM_SILVERWPPK);
                 give_cur_player_ammo(AMMO_9MM, get_max_ammo_for_type(AMMO_9MM));
@@ -1272,7 +1500,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_GOLD_PP7:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
                 bondinvAddInvItem(ITEM_GOLDWPPK);
                 give_cur_player_ammo(AMMO_9MM, get_max_ammo_for_type(AMMO_9MM));
@@ -1324,7 +1552,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_2X_ROCKET_LAUNCHER:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
 #if defined(BUGFIX_R1)
                 bondinvAddInvItem(ITEM_ROCKETLAUNCH);
@@ -1336,7 +1564,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_2X_GRENADE_LAUNCHER:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
 #if defined(BUGFIX_R1)
                 bondinvAddInvItem(ITEM_GRENADELAUNCH);
@@ -1348,7 +1576,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_2X_RCP90:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
 #if defined(BUGFIX_R1)
                 bondinvAddInvItem(ITEM_FNP90);
@@ -1360,7 +1588,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_2X_THROWING_KNIFE:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
 #if defined(BUGFIX_R1)
                 bondinvAddInvItem(ITEM_THROWKNIFE);
@@ -1372,7 +1600,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_2X_HUNTING_KNIFE:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
 #if defined(BUGFIX_R1)
                 if (j_text_trigger)
@@ -1392,7 +1620,7 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_2X_LASER:
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
 #if defined(BUGFIX_R1)
                 bondinvAddInvItem(ITEM_LASER);
@@ -1402,13 +1630,12 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
             }
             return;
 
-#ifndef TARGET_N64
         case CHEAT_PORT_SNIPER_ROCKET:
             /* CHEAT_2X_HUNTING_KNIFE's j_text_trigger branch above, line for
              * line (the US build compiles it out). The JP ammo call passes
              * ITEM_THROWKNIFE as the ammo type: that is 3, AMMO_RIFLE, the
              * sniper's own, so it is written as such here. */
-            if (player_count == 1)
+            if (player_count == 1 || CHEAT_MP_PASS)
             {
                 bondinvAddInvItem(ITEM_ROCKETLAUNCH);
                 bondinvAddInvItem(ITEM_SNIPERRIFLE);
@@ -1426,7 +1653,6 @@ void cheatButtonHandleCheatsTurnedOn(CHEAT_ID cheat_id)
         case CHEAT_PORT_UNLOCK_DOORS:
             /* nothing to do: propdoorInteract asks cheatIsActive per use */
             return;
-#endif
 
         case CHEAT_UNLOCK_PAINTBALL: /* fall through */
         case CHEAT_UNLOCK_INVINCIBLE:
@@ -1539,7 +1765,7 @@ void cheatButtonHandleCheatsTurnedOff(CHEAT_ID cheat_id)
         }
     }
 
-    switch (cheat_id)
+    switch (portCheatCase(1, cheat_id))
     {
         case CHEAT_INVINCIBILITY:
             if (get_bondata_invincible_flag())
@@ -1582,7 +1808,7 @@ void cheatButtonHandleCheatsTurnedOff(CHEAT_ID cheat_id)
             return;
 
         case CHEAT_TINY_BOND:
-            if ((player_count == 1) && (g_playerPerm->player_perspective_height != 1.0f))
+            if ((portRegimeCount() == 1) && (g_playerPerm->player_perspective_height != 1.0f))
             {
                 HUDMESSAGEBOTTOM((char *)langGet(getStringID(LMISC, MISC_STR_24_TINYBONDOFF_LF)));
                 g_playerPerm->player_perspective_height = 1.0f;
@@ -1815,3 +2041,4 @@ void cheatResetPlayerDisplay()
     g_CurrentPlayer->can_display_cheat_text = 0;
 }
 #endif
+

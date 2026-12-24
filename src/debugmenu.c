@@ -2,6 +2,10 @@
 #include "debugmenu.h"
 #include "vi.h"
 #include "game/dyn.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "fr.h"
+#include "random.h"
+#include "port_game.h"
 
 
 #ifdef LEFTOVERDEBUG
@@ -41,6 +45,13 @@ s32 g_DebugMenuTextStartX = 5;
 s32 g_DebugMenuTextStartY = 1;
 s32 g_DebugMenuTextCurrentX = 24;
 s32 g_DebugMenuTextCurrentY = 16;
+/* 64-bit: the texture address cannot sit in a u32 initializer; the word is
+ * filled by portStaticDlFixup before first use (assets/font_dl.c) */
+#if IS_64_BIT
+#define PORT_DLPTR(p) ((void *) 0)
+#else
+#define PORT_DLPTR(p) (p)
+#endif
 Gfx g_DebugMenuTextureDisplayList[] = {
     gsDPPipeSync(),
     gsDPSetCycleType(G_CYC_1CYCLE),
@@ -50,7 +61,7 @@ Gfx g_DebugMenuTextureDisplayList[] = {
     gsDPSetTexturePersp(G_TP_NONE),
     //gsDPSetTextureLUT(G_TT_NONE),
     gsDPSetAlphaCompare(G_AC_NONE),
-    gsDPLoadTextureBlock(&g_DebugMenuTexture, G_IM_FMT_IA, G_IM_SIZ_8b, 128, 21, 0, (G_TX_NOMIRROR | G_TX_WRAP), (G_TX_NOMIRROR | G_TX_WRAP), G_TX_NOMASK, G_TX_NOMASK, G_TX_NOLOD, G_TX_NOLOD),
+    gsDPLoadTextureBlock(PORT_DLPTR(&g_DebugMenuTexture), G_IM_FMT_IA, G_IM_SIZ_8b, 128, 21, 0, (G_TX_NOMIRROR | G_TX_WRAP), (G_TX_NOMIRROR | G_TX_WRAP), G_TX_NOMASK, G_TX_NOMASK, G_TX_NOLOD, G_TX_NOLOD),
     gsDPLoadSync(),
     gsSPEndDisplayList()
 };
@@ -387,6 +398,15 @@ Gfx *debmenuDraw(Gfx *gdl)
 			g_DebugMenuPercentage = 256;
 		}
 
+		{
+			static s32 fixed;
+			if (!fixed)
+			{
+				void *const ptrs[] = { g_DebugMenuTexture };
+				portStaticDlFixup(g_DebugMenuTextureDisplayList, ptrs, 1, "debugmenu");
+				fixed = 1;
+			}
+		}
 		gSPDisplayList(gdl++, g_DebugMenuTextureDisplayList);
 
         // Build the display list for real this time.

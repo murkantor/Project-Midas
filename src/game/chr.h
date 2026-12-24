@@ -213,6 +213,10 @@ extern s32 show_patrols_flag;
 extern s32 player1_guardID;
 extern ChrRecord *g_ChrSlots;
 extern s32 g_NumChrSlots;
+extern s32 g_PortChrForceSlot;
+#define PORT_CHR_SHADES_SLOTS 256
+extern s32 g_PortChrShadesNext;
+extern u8 g_PortChrShades[PORT_CHR_SHADES_SLOTS];
 extern ModelRenderData D_8002CC6C;
 extern coord3d D_8002CCAC;
 extern rgba_u8 gBloodColour;
@@ -245,6 +249,32 @@ extern u32 num_female_heads;
 extern s32 list_of_bodies[];
 extern s32 random_male_heads[];
 extern s32 random_female_heads[];
+
+/* Head pools derived from the character table when the cart's own index list
+ * does not point at heads - docs/port/mod-table-indexes.md. */
+void portHeadPoolBuild(void);
+s32 portHeadPoolIsActive(void);
+const s32 *portHeadPool(s32 isMale, u32 *count);
+void portHeadPoolMarkBad(s32 id);
+s32 portHeadPoolPickOther(s32 isMale, s32 avoid);
+s32 portHeadPoolContains(s32 id);
+s32 portHeadPoolIsBad(s32 id);
+
+/* One check for every character id the port resolves (compiled, read from
+ * the cart's code, served, from a setup) - docs/port/mod-table-indexes.md.
+ * kind: PORT_CHRID_BODY or PORT_CHRID_HEAD, | PORT_CHRID_NAMED when the cart
+ * itself chose the id (only what would fault is refused then). */
+#define PORT_CHRID_BODY  0
+#define PORT_CHRID_HEAD  1
+#define PORT_CHRID_NAMED 2
+s32 portChrRecordCount(void);
+s32 portChrIdValid(s32 id, s32 kind, s32 body);
+s32 portChrIdCheck(s32 id, s32 kind, s32 body, const char *list);
+s32 portChrCodeLi(u32 vaddr, u32 rt, s32 compiled, s32 *named);
+s32 portChrCodeCmp(u32 vaddr, s32 compiled);
+void portBodyPoolBuild(void);
+s32 portBodyPoolEntry(u32 i);
+
 extern u32 current_random_body;
 extern u32 current_random_male_head;
 extern u32 current_random_female_head;
@@ -302,5 +332,18 @@ void        sub_GAME_7F03E134(PropRecord* p);
 #ifdef BUGFIX_R1
 bool chrCanUseDKModeScaling(s32 bodynum, s32 headnum);
 #endif
+
+/* Co-Op targeting (chr.c, docs/port/coop.md) */
+void chrCoopStageReset(void);
+void chrCoopStimulus(ChrRecord *chr);
+s32 chrCoopTargetPlayer(ChrRecord *chr);
+s32 chrCoopPeekTarget(ChrRecord *chr);
+void chrCoopNoteAiRan(ChrRecord *chr);
+void chrCoopSlotFresh(ChrRecord *chr);
+void chrCoopNoteGadgetUse(ObjectRecord *obj);
+s32 chrCoopGadgetUser(ObjectRecord *obj);
+u32 chrCoopTalkAudience(ChrRecord *chr);
+extern s32 g_PortCoopRenderPlayer;
+s32 portChrMtxPlayer(ChrRecord *chr);   /* the player whose pass last built chr's matrices, -1 none */
 
 #endif

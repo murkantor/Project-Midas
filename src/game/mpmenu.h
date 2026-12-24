@@ -8,7 +8,11 @@ typedef enum TEXTCOLORS {
     RED_NORMAL,
     RED_HIGHLIGHT,
     BLUE_NORMAL,
-    BLUE_HIGHLIGHT
+    BLUE_HIGHLIGHT,
+    TEAMGREEN_NORMAL,  /* PORT: four teams (GREEN_ is the no-teams look) */
+    TEAMGREEN_HIGHLIGHT,
+    GOLD_NORMAL,
+    GOLD_HIGHLIGHT
 } TEXTCOLORS;
 
 struct AwardMetrics {
@@ -42,5 +46,9 @@ void mpwatchSetStopPlayFlag(void);
 Gfx * mp_watch_menu_display(Gfx *arg0);
 s32 disablePlayerActionsWhenPausedOrInMpMenu(void);
 s32 mpwatchShouldDisplayGauges(void);
+extern f32 g_portCoopWatchArm[MAX_PLAYER_COUNT];   /* CO-OP WATCH ARM: each body's bond_watch frame */
+#define PORT_COOP_ARM_TOP 20.0f      /* ...0 down, this when the wrist is up */
+s32 portCoopWatchUp(void);
+void portCoopWatchOpen(f32 *sx, f32 *sy);
 
 #endif

@@ -3,6 +3,11 @@
 #include "textrelated.h"
 #include "bondtypes.h"
 #include "game/language.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "fr.h"
+#include "ramrom.h"
+#include "port_game.h"
+#include "port_fonts.h"
 
 #define SPACE_WIDTH 5
 
@@ -93,7 +98,6 @@ extern u8 _fontzurichboldSegmentRomStart;
 extern u8 _fontzurichboldSegmentStart;
 extern u8 _fontbankgothicSegmentStart;
 
-#ifndef TARGET_N64
 /* Rare pads every glyph row by repeating its last column, which made the port's
  * half-texel glyph filtering sample stray ink (an "i" grew a second stem), so
  * the padding is cleared once per load; nothing else reads these columns. */
@@ -105,7 +109,7 @@ static void portFontClearPadding(struct fontchar *chars, s32 count)
     {
         const s32 stride = (chars[i].width + 7) & 0xF8;
 
-        if (chars[i].pixeldata == NULL || chars[i].width <= 0 || chars[i].height <= 0)
+        if (chars[i].pixeldata == 0 || chars[i].width <= 0 || chars[i].height <= 0)
         {
             continue;
         }
@@ -113,11 +117,43 @@ static void portFontClearPadding(struct fontchar *chars, s32 count)
         {
             for (c = chars[i].width; c < stride; c++)
             {
-                chars[i].pixeldata[r * stride + c] = 0;
+                ((u8 *)(uintptr_t)chars[i].pixeldata)[r * stride + c] = 0;
             }
         }
     }
 }
+
+#ifdef GE_VIDEO
+/* PORT: the player's own fonts (port_fonts.c, Data/Textures/Base/Font): the glyph set standing
+ * in for each cart font, 0 = none. The tag names the picture of the NEXT glyph
+ * texture (set << 16 | character << 8); the renderer uploads it instead of the
+ * cart's pixels. Nothing about the layout changes. */
+static s32 port_font_set[PORT_FONT_COUNT];
+static s32 port_font_outline;   /* PORT_FONT_OUTLINE while the outline pictures are drawn */
+
+/* the glyph set drawing this font now, 0 = the cart's letters ([display] hd_font off, or no file) */
+static s32 portFontOwn(const struct font *font)
+{
+    extern int portVideoHdFont(void);   /* video.c */
+
+    return portVideoHdFont() ? port_font_set[(font == ptrFontZurichBold) ? PORT_FONT_ZURICH : PORT_FONT_GOTHIC] : 0;
+}
+
+static Gfx *portFontTag(Gfx *gdl, const struct font *font, const struct fontchar *curchar)
+{
+    const s32 zurich = (font == ptrFontZurichBold);
+    const s32 set = portFontOwn(font);
+    const s32 ch = (0x21 + (s32) (curchar - (zurich ? ptrFontZurichBoldChars : ptrFontBankGothicChars))) | port_font_outline;
+
+    if (set != 0)
+    {
+        gDPNoOpTag(gdl++, 0x47000001u | (portFontHas(set, ch) ? ((u32) set << 16) | ((u32) ch << 8) : 0u));
+    }
+    return gdl;
+}
+#define PORT_FONT_TAG(gdl, font, curchar) ((gdl) = portFontTag((gdl), (font), (curchar)))
+#else
+#define PORT_FONT_TAG(gdl, font, curchar) ((void) 0)
 #endif
 
 void load_font_tables(void)
@@ -125,10 +161,8 @@ void load_font_tables(void)
     u32 len;
 	s32 i;
 
-#ifndef TARGET_N64
     { /* Build the font segment images from the typed asset arrays once
        * (until then the segments.c placeholders are zero and no text draws). */
-        extern void portFontBuildSegments(void);
         static s32 built;
 
         if (!built) {
@@ -136,7 +170,6 @@ void load_font_tables(void)
             portFontBuildSegments();
         }
     }
-#endif
 
     text_spacing = 0;
     text_orientation = 0;
@@ -156,14 +189,10 @@ void load_font_tables(void)
 
     // Convert pointers
 	for (i = 0; i < 94; i++) {
-#ifdef TARGET_N64
-		ptrFontBankGothicChars[i].pixeldata += (uintptr_t)ptrFontBankGothic;
-#else
 		/* stored value is a segment offset, not a pointer - relocate in
 		 * integer domain (pointer arithmetic on the raw offset is UB) */
-		ptrFontBankGothicChars[i].pixeldata = (u8 *)
+		ptrFontBankGothicChars[i].pixeldata = (u32)
 			((uintptr_t)ptrFontBankGothicChars[i].pixeldata + (uintptr_t)ptrFontBankGothic);
-#endif
 	}
 
     len = (romptr_t)&_fontzurichboldSegmentEnd - (romptr_t)&_fontzurichboldSegmentStart;
@@ -174,16 +203,14 @@ void load_font_tables(void)
 
     // Convert pointers
 	for (i = 0; i < 94; i++) {
-#ifdef TARGET_N64
-		ptrFontZurichBoldChars[i].pixeldata += (uintptr_t)ptrFontZurichBold;
-#else
-		ptrFontZurichBoldChars[i].pixeldata = (u8 *)
+		ptrFontZurichBoldChars[i].pixeldata = (u32)
 			((uintptr_t)ptrFontZurichBoldChars[i].pixeldata + (uintptr_t)ptrFontZurichBold);
-#endif
 	}
-#ifndef TARGET_N64
 	portFontClearPadding(ptrFontBankGothicChars, 94);
 	portFontClearPadding(ptrFontZurichBoldChars, 94);
+#ifdef GE_VIDEO
+	port_font_set[PORT_FONT_GOTHIC] = portFontFit(PORT_FONT_GOTHIC, ptrFontBankGothicChars);
+	port_font_set[PORT_FONT_ZURICH] = portFontFit(PORT_FONT_ZURICH, ptrFontZurichBoldChars);
 #endif
 }
 
@@ -250,7 +277,6 @@ Gfx * microcode_constructor_related_to_menus(Gfx *gdl, s32 ulx, s32 uly, s32 lrx
 /**
  * Render a single character with no outline.
  */
-#ifndef TARGET_N64
 /* PORT: glyph scale (see textrelated.h), applied to the plain glyph path and
  * textMeasure; the glyph is loaded at full size and only the rect shrinks while
  * the texel step grows. */
@@ -280,7 +306,6 @@ static s32 portTextScaledAdvance(s32 width)
 {
     return ((s32) (width * 4 * port_text_scale) + 3) >> 2;
 }
-#endif
 
 Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct fontchar *prevchar,
 		struct font *font, s32 clipX, s32 clipY, s32 clipWidth, s32 clipHeight, s32 yOffset)
@@ -292,11 +317,7 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
 
 	drawY = *y + yOffset;
 	kerningOffset = font->kerning[prevchar->kerningindex * 13 + curchar->kerningindex] + text_spacing;
-#ifndef TARGET_N64
     *x -= portTextScaledGap(kerningOffset - 1);
-#else
-    *x -= (kerningOffset - 1);
-#endif
 
     if (text_orientation || (*x > 0 && *x <= viGetX() && drawY + curchar->baseline <= viGetY()))
     {
@@ -308,11 +329,8 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
             if (curchar->index < 0x80)
             {
                 gDPSetTextureLUT(gdl++, G_TT_NONE);
-#ifndef TARGET_N64
                 { /* GE_GLYPHDUMP=1: dump the raw rows (padding included, " | "
                    * marks the glyph width) of the first few distinct glyphs. */
-                    extern char *getenv(const char *);
-                    extern int printf(const char *, ...);
                     static s32 on = -1;
                     static u32 seen[8];
                     static s32 n;
@@ -322,7 +340,6 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
                     if (on < 0)
                     {
                         const char *e = getenv("GE_GLYPHDUMP");
-                        extern int atoi(const char *);
 
                         on = e != NULL;
                         only = (e != NULL && atoi(e) > 1) ? atoi(e) : -1;
@@ -343,13 +360,12 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
                             printf("ge: glyph   ");
                             for (c = 0; c < stride; c++)
                             {
-                                printf("%02x%s", curchar->pixeldata[r * stride + c], (c == curchar->width - 1) ? " | " : " ");
+                                printf("%02x%s", ((u8 *)(uintptr_t)curchar->pixeldata)[r * stride + c], (c == curchar->width - 1) ? " | " : " ");
                             }
                             printf("\n");
                         }
                     }
                 }
-#endif
 
                 /*
                 gDPSetTextureImage(gdl++, G_IM_FMT_I, G_IM_SIZ_16b, 1, curchar->pixeldata);
@@ -392,7 +408,7 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
                 //
                 // is this a call to gDPLoadTextureBlock ???
                 
-                gDPSetTextureImage(gdl++, G_IM_FMT_CI, G_IM_SIZ_16b, 1,  osVirtualToPhysical((void *) curchar->pixeldata));
+                gDPSetTextureImage(gdl++, G_IM_FMT_CI, G_IM_SIZ_16b, 1,  osVirtualToPhysical((void *)(uintptr_t) curchar->pixeldata));
                 gDPSetTile(gdl++, G_IM_FMT_CI, G_IM_SIZ_16b, 0, 0x0000, G_TX_LOADTILE, 0, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOLOD, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOLOD);
                 gDPLoadSync(gdl++);
                 gDPLoadBlock(gdl++, G_TX_LOADTILE, 0, 0, (curchar->height << 2) - 1, 0x800);
@@ -428,7 +444,6 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
                             // E4000000 --------:
                             // B4000000 --------:
                             // B3000000 04000400:
-#ifndef TARGET_N64
                             if (port_text_scale != 1.0f)
                             {   /* PORT: scaled glyph - the rect shrinks, the texel step grows */
                                 s32 sw = (s32) (curchar->width * 4 * port_text_scale);
@@ -443,7 +458,6 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
                                     G_TX_RENDERTILE, text_s, text_t, step, step);
                             }
                             else
-#endif
                             gSPTextureRectangle(gdl++,
                                 /* xl */ ((*x * 4) + text_x),
                                 /* yl */ ((drawY + curchar->baseline) * 4) + text_y,
@@ -497,11 +511,7 @@ Gfx *textRenderGlyph(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar, struct 
         }
     }
     
-#ifndef TARGET_N64
     *x += portTextScaledAdvance(curchar->width);
-#else
-    *x += curchar->width;
-#endif
     return gdl;
 }
 
@@ -522,9 +532,7 @@ Gfx *textRender(Gfx *gdl, s32 *x, s32 *y, char *text,
     //s32 stack5;
     
     g_JpnTextTlutNeedsLoad = 1;
-#ifndef TARGET_N64
     PORT_TEXT_GLYPHS(gdl, 1);   /* every texrect until the matching 0 is a font glyph */
-#endif
 
     savedx = *x;
 	savedy = *y;
@@ -544,17 +552,11 @@ Gfx *textRender(Gfx *gdl, s32 *x, s32 *y, char *text,
     while (*text != '\0')
     {
 		if (*text == ' '
-#ifndef TARGET_N64
 		    || (*text < 0x21 && *text != '\n') || *text == 0x7F /* no glyph for this char (chars[] is
 		                                                         * 0x21..0x7E): draw a space, never index
 		                                                         * outside the table */
-#endif
 		    ) {
-#ifndef TARGET_N64
 			*x += (s32) (SPACE_WIDTH * port_text_scale); /* PORT: the space follows portTextScale */
-#else
-			*x += 5;
-#endif
 			prevchar = 'H';
 			text++;
 		} else if (*text == '\n') {
@@ -576,7 +578,6 @@ Gfx *textRender(Gfx *gdl, s32 *x, s32 *y, char *text,
 			prevchar = *text;
 			text++;
 		} else {
-#ifndef TARGET_N64
 			/* High-bit bytes are the two-byte JPN glyph codes. In English the
 			 * glyph cache is not allocated (langInit), so skip them as gaps; in
 			 * Japanese ([data] language=jp) take Rare's path below. */
@@ -590,7 +591,6 @@ Gfx *textRender(Gfx *gdl, s32 *x, s32 *y, char *text,
 			if (text[1] == '\0') {
 				break; /* garbled trailing byte */
 			}
-#endif
 		  {
 			u16 codepoint = ((*text & 0x7f) << 7) | (text[1] & 0x7f);
 			struct fontchar sp74 = g_JpnGlyphDefaults;
@@ -611,7 +611,7 @@ Gfx *textRender(Gfx *gdl, s32 *x, s32 *y, char *text,
 			}
 
 			sp74.index = codepoint + 0x80;
-			sp74.pixeldata = (void *)langGetJpnCharPixels(codepoint);
+			sp74.pixeldata = (u32)(uintptr_t)langGetJpnCharPixels(codepoint);
 
 			gdl = textRenderGlyph(gdl, x, y, &sp74, &sp74, font, savedx, savedy, width, height, yOffset);
 
@@ -619,9 +619,48 @@ Gfx *textRender(Gfx *gdl, s32 *x, s32 *y, char *text,
 		  }
 		}
 	}
-#ifndef TARGET_N64
     PORT_TEXT_GLYPHS(gdl, 0);
+    return gdl;
+}
+
+/* PORT: the alpha that n stacked copies at alpha a come to */
+static u32 portTextStackAlpha(u32 a, s32 n)
+{
+    f32 clear = 1.0f;
+
+    while (n-- > 0)
+    {
+        clear *= 1.0f - a / 255.0f;
+    }
+    return (u32) (255.0f * (1.0f - clear) + 0.5f);
+}
+
+/* PORT: the outline of a following plain textRender at (x, y), which honours
+ * portTextScale as textRenderOutlined does not (names, kill feed, chat): four
+ * one-pixel copies, or once the outline pictures of the player's own font. */
+Gfx *portTextOutline(Gfx *gdl, s32 x, s32 y, char *text, struct fontchar *chars, struct font *font, u32 colour)
+{
+    static const s8 off[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+    s32 tx = x;
+    s32 ty = y;
+    s32 k;
+
+#ifdef GE_VIDEO
+    if (portFontOwn(font))
+    {
+        port_font_outline = PORT_FONT_OUTLINE;
+        gdl = textRender(gdl, &tx, &ty, text, chars, font, (colour & 0xFFFFFF00) | portTextStackAlpha(M_COLOR_A(colour), 2),
+                         viGetX(), viGetY(), 0, 0);
+        port_font_outline = 0;
+        return gdl;
+    }
 #endif
+    for (k = 0; k < 4; k++)
+    {
+        tx = x + off[k][0];
+        ty = y + off[k][1];
+        gdl = textRender(gdl, &tx, &ty, text, chars, font, colour, viGetX(), viGetY(), 0, 0);
+    }
     return gdl;
 }
 
@@ -667,7 +706,7 @@ Gfx *textRenderGlyphOutlined(Gfx *gdl, s32 *x, s32 *y, struct fontchar *curchar,
                 gDPLoadTLUT_pal16(gdl++, 1, osVirtualToPhysical(&g_JpnTextPalette1));
             }
 
-            gDPSetTextureImage(gdl++, G_IM_FMT_CI, G_IM_SIZ_16b, 1,  osVirtualToPhysical((void *) curchar->pixeldata));
+            gDPSetTextureImage(gdl++, G_IM_FMT_CI, G_IM_SIZ_16b, 1,  osVirtualToPhysical((void *)(uintptr_t) curchar->pixeldata));
             gDPSetTile(gdl++, G_IM_FMT_CI, G_IM_SIZ_16b, 0, 0x0000, G_TX_LOADTILE, 0, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOLOD, G_TX_NOMIRROR | G_TX_WRAP, G_TX_NOMASK, G_TX_NOLOD);
             gDPLoadSync(gdl++);
             gDPLoadBlock(gdl++, G_TX_LOADTILE, 0, 0, (curchar->height << 2) - 1, 0x800);
@@ -796,9 +835,7 @@ Gfx *textRenderOutlined(Gfx *gdl, s32 *x, s32 *y,
     s32 prevchar;
     
     g_JpnTextTlutNeedsLoad = 1;
-#ifndef TARGET_N64
     PORT_TEXT_GLYPHS(gdl, 1);   /* every texrect until the matching 0 is a font glyph */
-#endif
 
     savedx = *x;
 	savedy = *y;
@@ -815,11 +852,9 @@ Gfx *textRenderOutlined(Gfx *gdl, s32 *x, s32 *y,
     while (*text != '\0')
     {
 		if (*text == ' '
-#ifndef TARGET_N64
 		    || (*text < 0x21 && *text != '\n') || *text == 0x7F /* no glyph for this char (chars[] is
 		                                                         * 0x21..0x7E): draw a space, never index
 		                                                         * outside the table */
-#endif
 		    ) {
 			*x += SPACE_WIDTH;
 			prevchar = 'H';
@@ -835,7 +870,6 @@ Gfx *textRenderOutlined(Gfx *gdl, s32 *x, s32 *y,
 			prevchar = *text;
 			text++;
 		} else {
-#ifndef TARGET_N64
 			/* see the non-outlined renderer: English skips two-byte codes,
 			 * Japanese takes Rare's path */
 			if (!j_text_trigger) {
@@ -848,7 +882,6 @@ Gfx *textRenderOutlined(Gfx *gdl, s32 *x, s32 *y,
 			if (text[1] == '\0') {
 				break;
 			}
-#endif
             codepoint = ((*text & 0x7f) << 7) | (text[1] & 0x7f);
             sp74 = g_JpnGlyphDefaultsOutlined;
 
@@ -867,7 +900,7 @@ Gfx *textRenderOutlined(Gfx *gdl, s32 *x, s32 *y,
 			}
 
 			sp74.index = codepoint + 0x80;
-			sp74.pixeldata = (void *)langGetJpnCharPixels(codepoint);
+			sp74.pixeldata = (u32)(uintptr_t)langGetJpnCharPixels(codepoint);
 
             // Render Japanese characters with outline.
             gdl = textRenderGlyphOutlined(gdl, x, y, &sp74, &sp74, font, savedx, savedy, colour, colour2, width, height, yOffset);
@@ -876,9 +909,7 @@ Gfx *textRenderOutlined(Gfx *gdl, s32 *x, s32 *y,
 		}
 	}
 
-#ifndef TARGET_N64
     PORT_TEXT_GLYPHS(gdl, 0);
-#endif
     return gdl;
 }
 
@@ -907,20 +938,14 @@ void textMeasure(s32 *textheight, s32 *textwidth, char *text, struct fontchar *f
     while (*text != '\0')
     {
         if (*text == ' '
-#ifndef TARGET_N64
             || (*text < 0x21 && *text != '\n') || *text == 0x7F /* no glyph for this char (chars[] is
                                                                  * 0x21..0x7E): draw a space, never index
                                                                  * outside the table */
-#endif
             )
         {
             // Space
             if (text[1] != '\n') {
-#ifndef TARGET_N64
                 *textwidth += (s32) (SPACE_WIDTH * port_text_scale); /* matches what textRender adds */
-#else
-                *textwidth += SPACE_WIDTH;
-#endif
             }
 
             prevchar = 'H';
@@ -941,12 +966,8 @@ void textMeasure(s32 *textheight, s32 *textwidth, char *text, struct fontchar *f
         {
             // Normal single-byte character
             tmp = font2->kerning[font1[prevchar - 0x21].kerningindex * 13 + font1[*text - 0x21].kerningindex] + text_spacing - 1;
-#ifndef TARGET_N64
             /* the same rounded terms textRenderGlyph moves the pen by */
             *textwidth = portTextScaledAdvance(font1[*text - 0x21].width) + *textwidth - portTextScaledGap(tmp);
-#else
-            *textwidth = font1[*text - 0x21].width + *textwidth - tmp;
-#endif
 
             prevchar = *text;
             text++;
@@ -971,12 +992,10 @@ void textMeasure(s32 *textheight, s32 *textwidth, char *text, struct fontchar *f
     {
         *textwidth = longest;
     }
-#ifndef TARGET_N64
     if (port_text_scale != 1.0f)
     {   /* the width is summed in scaled pixels above */
         *textheight = (s32) (*textheight * port_text_scale);
     }
-#endif
 }
 
 void textWrap(s32 wrapwidth, char *src, char *dst, struct fontchar *chars, struct font *font)

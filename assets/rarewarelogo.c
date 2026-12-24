@@ -1,5 +1,14 @@
 #include <ultra64.h>
 
+/* 64-bit: a symbol address cannot sit in a u32 Gfx word initializer, so the
+ * vertex/texture words below start as 0 and portRarewareLogoFixPtrs (end of
+ * file) fills them before the title draws; 32-bit builds only verify. */
+#if IS_64_BIT
+#define PORT_DLPTR(p) ((void *) 0)
+#else
+#define PORT_DLPTR(p) (p)
+#endif
+
 u8 rgba0000[4] = { 0xDC, 0xDC, 0xDC, 0x00 };
 u8 rgba0004[4] = { 0xDC, 0xDC, 0xDC, 0x00 };
 u8 rgba0008[4] = { 0xFF, 0xFF, 0xFF, 0x00 };
@@ -1127,7 +1136,7 @@ Gfx D_020043E8[] = {
     gsDPSetRenderMode(G_RM_AA_OPA_SURF, G_RM_AA_OPA_SURF2),
     gsDPSetCombineLERP(TEXEL0, 0, PRIMITIVE, 0,  TEXEL0, 0, PRIMITIVE, 0,  TEXEL0, 0, PRIMITIVE, 0,  TEXEL0, 0, PRIMITIVE, 0),
     gsSPSetGeometryMode(G_LIGHTING |  G_TEXTURE_GEN ),
-    gsSPVertex(verts2B18, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts2B18), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(8, 11, 15, 0),
@@ -1142,7 +1151,7 @@ Gfx D_020043E8[] = {
     gsSP1Triangle(8, 3, 4, 0),
     gsSP1Triangle(8, 4, 5, 0),
     gsSP1Triangle(8, 5, 6, 0),
-    gsSPVertex(verts2C18, 14, 0),
+    gsSPVertex(PORT_DLPTR(verts2C18), 14, 0),
     gsSP1Triangle(7, 8, 9, 0),
     gsSP1Triangle(7, 9, 10, 0),
     gsSP1Triangle(7, 10, 11, 0),
@@ -1158,7 +1167,7 @@ Gfx DL_RAREWARETEXT[] = {
     gsDPSetCombineLERP(TEXEL0, TEXEL0, LOD_FRACTION, TEXEL0,  TEXEL0, TEXEL0, LOD_FRACTION, TEXEL0,  COMBINED, 0, PRIMITIVE, 0,  COMBINED, 0, PRIMITIVE, 0),
     gsDPSetTextureLOD(G_TL_LOD),
 
-    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  &imgRAre_0x0020),
+    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  PORT_DLPTR(&imgRAre_0x0020)),
     gsDPSetTile(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 0, 0, 7, 0, G_TX_WRAP, 0, 0, G_TX_WRAP, 0, 0),
     gsDPLoadSync(),
     gsDPLoadBlock(7, 0, 0, 1371, 0),
@@ -1175,12 +1184,12 @@ Gfx DL_RAREWARETEXT[] = {
     gsDPSetTile(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1, 342, 5, 0, G_TX_WRAP, 0, 5, G_TX_WRAP, 0, 5),
     gsDPSetTileSize(5, 2, 2, 2, 2),
     gsDPSetRenderMode(G_RM_PASS, G_RM_OPA_SURF2),
-    gsSPVertex(verts2C18, 14, 0),
+    gsSPVertex(PORT_DLPTR(verts2C18), 14, 0),
     gsSP1Triangle(13, 6, 0, 0),
     gsSP1Triangle(13, 0, 1, 0),
     gsDPPipeSync(),
 
-    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  &img_raRE_0x0AE0),
+    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  PORT_DLPTR(&img_raRE_0x0AE0)),
     gsDPSetTile(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 0, 0, 7, 0, G_TX_WRAP, 0, 0, G_TX_WRAP, 0, 0),
     gsDPLoadSync(),
     gsDPLoadBlock(7, 0, 0, 1371, 0),
@@ -1200,7 +1209,7 @@ Gfx DL_RAREWARETEXT[] = {
     gsSP1Triangle(2, 4, 5, 0),
     gsDPPipeSync(),
 
-    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  &imgWAre_0x15A0),
+    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  PORT_DLPTR(&imgWAre_0x15A0)),
     gsDPSetTile(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 0, 0, 7, 0, G_TX_WRAP, 0, 0, G_TX_WRAP, 0, 0),
     gsDPLoadSync(),
     gsDPLoadBlock(7, 0, 0, 1371, 0),
@@ -1216,12 +1225,12 @@ Gfx DL_RAREWARETEXT[] = {
     gsDPSetTileSize(4, 2, 2, 6, 6),
     gsDPSetTile(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1, 0x156, 5, 0, G_TX_WRAP, 0, 5, G_TX_WRAP, 0, 5),
     gsDPSetTileSize(5, 2, 2, 2, 2),
-    gsSPVertex(verts2CF8, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts2CF8), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsDPPipeSync(),
 
-    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  &imgwaRE_0x2060),
+    gsDPSetTextureImage(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 1,  PORT_DLPTR(&imgwaRE_0x2060)),
     gsDPSetTile(G_IM_FMT_RGBA,  G_IM_SIZ_16b, 0, 0, 7, 0, G_TX_WRAP, 0, 0, G_TX_WRAP, 0, 0),
     gsDPLoadSync(),
     gsDPLoadBlock(7, 0, 0, 1371, 0),
@@ -1250,14 +1259,14 @@ Gfx D_02004758[] = {
     gsSPTexture(0x1C81, 0x1426, 0, 0, 1),
     gsDPSetTileSize(0, 46, 116, 124, 124),
 
-    gsSPVertex(verts2CF8, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts2CF8), 16, 0),
     gsSP1Triangle(7, 0, 1, 0),
     gsSP1Triangle(7, 1, 2, 0),
     gsSP1Triangle(3, 4, 5, 0),
     gsSP1Triangle(3, 5, 6, 0),
 
-    gsSPVertex(verts2DF8, 16, 0),
-    gsSPVertex(verts2EF8, 14, 0),
+    gsSPVertex(PORT_DLPTR(verts2DF8), 16, 0),
+    gsSPVertex(PORT_DLPTR(verts2EF8), 14, 0),
     gsSP1Triangle(7, 8, 9, 0),
     gsSP1Triangle(7, 9, 10, 0),
     gsSP1Triangle(11, 12, 7, 0),
@@ -1269,7 +1278,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(2, 3, 4, 0),
     gsSP1Triangle(2, 4, 5, 0),
 
-    gsSPVertex(verts2FD8, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts2FD8), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(11, 9, 8, 0),
     gsSP1Triangle(11, 8, 15, 0),
@@ -1283,7 +1292,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(1, 2, 3, 0),
     gsSP1Triangle(4, 5, 6, 0),
 
-    gsSPVertex(verts30D8, 14, 0),
+    gsSPVertex(PORT_DLPTR(verts30D8), 14, 0),
     gsSP1Triangle(7, 8, 9, 0),
     gsSP1Triangle(10, 11, 12, 0),
     gsSP1Triangle(10, 12, 13, 0),
@@ -1291,7 +1300,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(6, 1, 2, 0),
     gsSP1Triangle(3, 4, 5, 0),
 
-    gsSPVertex(verts31B8, 14, 0),
+    gsSPVertex(PORT_DLPTR(verts31B8), 14, 0),
     gsSP1Triangle(7, 8, 9, 0),
     gsSP1Triangle(7, 9, 10, 0),
     gsSP1Triangle(11, 12, 9, 0),
@@ -1303,7 +1312,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(2, 3, 4, 0),
     gsSP1Triangle(2, 4, 5, 0),
 
-    gsSPVertex(verts3298, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3298), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(15, 14, 13, 0),
@@ -1313,7 +1322,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(3, 4, 5, 0),
     gsSP1Triangle(3, 5, 6, 0),
 
-    gsSPVertex(verts3398, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3398), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(15, 14, 13, 0),
@@ -1325,7 +1334,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(5, 4, 3, 0),
     gsSP1Triangle(5, 3, 6, 0),
 
-    gsSPVertex(verts3498, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3498), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(8, 11, 15, 0),
@@ -1339,7 +1348,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(5, 3, 4, 0),
     gsSP1Triangle(5, 4, 6, 0),
 
-    gsSPVertex(verts3598, 14, 0),
+    gsSPVertex(PORT_DLPTR(verts3598), 14, 0),
     gsSP1Triangle(7, 8, 9, 0),
     gsSP1Triangle(7, 9, 10, 0),
     gsSP1Triangle(11, 12, 8, 0),
@@ -1351,7 +1360,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(2, 3, 4, 0),
     gsSP1Triangle(2, 4, 5, 0),
 
-    gsSPVertex(verts3678, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3678), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(15, 14, 13, 0),
@@ -1363,7 +1372,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(12, 5, 6, 0),
     gsSP1Triangle(12, 6, 15, 0),
 
-    gsSPVertex(verts3778, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3778), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(11, 15, 14, 0),
@@ -1377,7 +1386,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(4, 5, 6, 0),
     gsSP1Triangle(4, 6, 3, 0),
 
-    gsSPVertex(verts3878, 14, 0),
+    gsSPVertex(PORT_DLPTR(verts3878), 14, 0),
     gsSP1Triangle(7, 8, 9, 0),
     gsSP1Triangle(7, 9, 10, 0),
     gsSP1Triangle(11, 9, 8, 0),
@@ -1389,7 +1398,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(2, 3, 4, 0),
     gsSP1Triangle(2, 4, 5, 0),
 
-    gsSPVertex(verts3958, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3958), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(15, 14, 13, 0),
@@ -1403,7 +1412,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(3, 4, 5, 0),
     gsSP1Triangle(3, 5, 6, 0),
 
-    gsSPVertex(verts3A58, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3A58), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(8, 11, 15, 0),
@@ -1419,7 +1428,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(3, 4, 5, 0),
     gsSP1Triangle(3, 5, 6, 0),
 
-    gsSPVertex(verts3B58, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3B58), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(15, 11, 10, 0),
@@ -1435,7 +1444,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(5, 4, 3, 0),
     gsSP1Triangle(5, 3, 6, 0),
 
-    gsSPVertex(verts3C58, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3C58), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(15, 11, 10, 0),
@@ -1447,7 +1456,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(3, 4, 5, 0),
     gsSP1Triangle(3, 5, 6, 0),
 
-    gsSPVertex(verts3D58, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3D58), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(15, 14, 13, 0),
@@ -1461,7 +1470,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(5, 4, 3, 0),
     gsSP1Triangle(5, 3, 6, 0),
 
-    gsSPVertex(verts3E58, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3E58), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(11, 10, 15, 0),
@@ -1475,7 +1484,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(3, 2, 5, 0),
     gsSP1Triangle(3, 5, 6, 0),
 
-    gsSPVertex(verts3F58, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts3F58), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(10, 9, 15, 0),
@@ -1489,7 +1498,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(5, 4, 3, 0),
     gsSP1Triangle(5, 3, 6, 0),
 
-    gsSPVertex(verts4058, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts4058), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(8, 11, 15, 0),
@@ -1505,7 +1514,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(8, 4, 5, 0),
     gsSP1Triangle(8, 5, 6, 0),
 
-    gsSPVertex(verts4158, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts4158), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(8, 11, 15, 0),
@@ -1517,7 +1526,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(3, 4, 5, 0),
     gsSP1Triangle(3, 5, 6, 0),
 
-    gsSPVertex(verts4258, 16, 0),
+    gsSPVertex(PORT_DLPTR(verts4258), 16, 0),
     gsSP1Triangle(8, 9, 10, 0),
     gsSP1Triangle(8, 10, 11, 0),
     gsSP1Triangle(8, 15, 14, 0),
@@ -1530,7 +1539,7 @@ Gfx D_02004758[] = {
     gsSP1Triangle(0, 2, 3, 0),
     gsSP1Triangle(4, 5, 6, 0),
 
-    gsSPVertex(verts4358, 9, 0),
+    gsSPVertex(PORT_DLPTR(verts4358), 9, 0),
     gsSP1Triangle(5, 6, 7, 0),
     gsSP1Triangle(5, 7, 8, 0),
     gsSP1Triangle(5, 8, 4, 0),
@@ -1967,3 +1976,18 @@ u32 D_02005FF0[] = {
 
 
 
+
+/* called from title.c setupRarewareLogoData, once per logo setup (idempotent) */
+void portRarewareLogoFixPtrs(void)
+{
+    extern void portStaticDlFixup(Gfx *dl, void *const *ptrs, s32 n, const char *what);
+    void *const p1[] = { verts2B18, verts2C18 };
+    void *const p2[] = { imgRAre_0x0020, verts2C18, img_raRE_0x0AE0, imgWAre_0x15A0, verts2CF8, imgwaRE_0x2060 };
+    void *const p3[] = { verts2CF8, verts2DF8, verts2EF8, verts2FD8, verts30D8, verts31B8, verts3298, verts3398,
+                         verts3498, verts3598, verts3678, verts3778, verts3878, verts3958, verts3A58, verts3B58,
+                         verts3C58, verts3D58, verts3E58, verts3F58, verts4058, verts4158, verts4258, verts4358 };
+
+    portStaticDlFixup(D_020043E8, p1, 2, "rarewarelogo D_020043E8");
+    portStaticDlFixup(DL_RAREWARETEXT, p2, 6, "rarewarelogo DL_RAREWARETEXT");
+    portStaticDlFixup(D_02004758, p3, 24, "rarewarelogo D_02004758");
+}

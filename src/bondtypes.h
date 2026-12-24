@@ -28,22 +28,14 @@
 #include <bondconstants.h>
 #include "snd.h"
 
-#ifndef TARGET_N64
 /* PC: the 3D field of view from midas.ini ([display] fov=40..120, default 60), used
  * everywhere the game assumed a fixed 60 degrees so zoom and aim speed follow it. */
 extern f32 portFovDefault(void);
 #define GE_DEFAULT_FOV portFovDefault()
-#else
-#define GE_DEFAULT_FOV 60.0f
-#endif
 #ifndef AIPARSE
-    #ifdef TARGET_N64
-    #include "game/chrobjdata.h"
-    #else
     /* PC port: chrobjdata.h's extern arrays need Item/ChrModelFileRecord to be
      * complete for gcc, so that include is moved below their definitions. */
     #define BONDTYPES_DEFER_CHROBJDATA 1
-    #endif
 #endif
 
         /**
@@ -441,13 +433,9 @@ typedef union
         */
         u32 id : 24;
 
-#ifdef TARGET_N64
-        u8  room; // compared to 0xFF, not -1 in a function. Seen LBUs.
-#else
         /* Must stay a :8 bit-field: GCC won't pack a plain u8 next to id:24, which
          * grows this header past 8 bytes and breaks every stride/offset that assumes 8. */
         u32 room : 8;
-#endif
 
         union
         {
@@ -599,10 +587,12 @@ typedef union
         u16 unk04; // number of frames in the animation
         u8 unk06;
         u8 unk07; // bit 0 is a loop flag: 0 means freeze anim at end, 1 means loop anim
-        ModelAnimBitField *bitDescriptors; // 0x08
+        /* PC: this struct overlays the N64 animation_data image (animdata.c),
+         * so the two pointer slots stay 4 bytes; pinned pointers zero-extend */
+        u32 bitDescriptors; // 0x08
         u16 unk0C;
         u16 unk0E;
-        u8  *bitStream; // 0x10
+        u32 bitStream; // 0x10
         s32 unk14;
         s32 unk18;
         s32 unk1c;
@@ -707,10 +697,17 @@ typedef union
                 s16 t; /* 0xa */
             };
 
+#if IS_64_BIT
+            /* PC 64-bit: a Vertex overlays the file's 16-byte vertices (and
+             * gbi Vtx), so these stay 4-byte slots; pinned pointers zero-extend */
+            u32 LinkedTo;
+            u32 CollisionRelatedNode; /* 0x8 */
+#else
             struct Vertex *LinkedTo;
 
             /* Collision vertices only: points to related model node. */
             void *CollisionRelatedNode; /* 0x8 */
+#endif
         };
 
         union
@@ -1681,6 +1678,10 @@ typedef union
         struct ModelHitEntry *prev;           /* 0x10 */
     } ModelHitEntry;
 
+/* PORT: 4-player Co-Op with modded models ran the 600 dry (chrs vanished,
+ * NULL hit lists crashed chrTestHit) */
+#define MODELHITENTRIES_LEN 4800
+
 #pragma endregion Hit Structures
 
 #pragma region PadAndPaths
@@ -2386,14 +2387,10 @@ typedef union
         s8              speedrating;                 /* 0x0003 */    //0-100
         u8              firecount[2];                /* 0x0004 */
         s8              headnum;                     /* 0x0006 */
-#ifdef TARGET_N64
-        ACT_TYPE        actiontype : 8;              /* 0x0007 */ //force 8bit
-#else
         /* PORT: must be a plain byte, not an enum :8 bit-field, which GCC puts
          * at 0x8 and shifts every later ChrRecord field by 4, breaking aliases
          * such as attack_item overlaying WeaponObjRecord.weaponnum. */
         u8              actiontype;                  /* 0x0007 */
-#endif
         s8              sleep;                       /* 0x0008 */
         s8              invalidmove;                 /* 0x0009 */
         s8              numclosearghs;               /* 0x000A */
@@ -4166,13 +4163,11 @@ struct MoveData {
     // sp1BC
     s32 canSwivelGun;
 
-#ifndef TARGET_N64
     /* PC mouse look (PD's movedata.freelookdx/dy): scaled deltas sampled
      * once per tick in bondviewProcessInput, player 1 only. Appended so
      * the N64 layout above stays untouched. */
     f32 freeLookDx;
     f32 freeLookDy;
-#endif
 };
 
 
@@ -4256,7 +4251,7 @@ struct fontchar {
     s32 height;
     s32 width;
     s32 kerningindex;
-    u8 *pixeldata;
+    u32 pixeldata; /* PC: overlays the font segment, so a 4-byte slot (pinned pointer) */
 };
 
 struct font {

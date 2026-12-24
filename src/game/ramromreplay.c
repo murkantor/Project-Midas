@@ -1,5 +1,6 @@
 
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include "debugmenu_handler.h"
 #include "lv.h"
 #include "initcheattext.h"
@@ -15,6 +16,10 @@
 #include "player.h" /* g_CurrentPlayer */
 #include "../../port/fast3d/gfx_api.h" /* PortHwLoad (GE_HWCAL) */
 #include "frametiming.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "indy_comms.h"
+#include "mp_weapon.h"
+#include "port_game.h"
 //D:800483F0
 
 struct ramrom_struct
@@ -106,7 +111,6 @@ void record_player_input_as_packet(struct contsample *arg0, s32 arg1, s32 arg2);
 void copy_current_ingame_registers_before_ramrom_playback(ramromfilestructure *state);
 void copy_recorded_ramrom_registers_to_proper_place_ingame(ramromfilestructure *state);
 
-#ifndef TARGET_N64
 /* The attract demos are the original big-endian N64 recordings; only their
  * header has multi-byte fields, so playback byte-swaps the header in place and
  * reads the u8 input stream as-is. The on-disk header is always 0xE8 bytes, but
@@ -172,8 +176,6 @@ static s32 port_demo_lastdraws;
 
 static void port_demo_exit_log(const char *reason, u32 detail_a, u32 detail_b)
 {
-    extern int printf(const char *, ...);
-
     if (port_demo_exit_logged == 0)
     {
         port_demo_exit_logged = 1;
@@ -198,7 +200,6 @@ s32 portRamromPendingSpeedframes(void)
     speed = address_demo_loaded[0];
     return (speed > 0) ? speed : 1;
 }
-#endif
 
 
 void clear_ramrom_block_buffer_heading_ptrs(void) {
@@ -322,10 +323,10 @@ void record_player_input_as_packet(struct contsample *arg0, s32 arg1, s32 arg2)
             {
                 temp_v0 = ramrom_blkbuf_3 + (var_t2 * temp_t1) + var_a0;
 
-                temp_v0->stick_x = arg0->pads[var_a2*4 + var_a0].stick_x;
-                temp_v0->stick_y = arg0->pads[var_a2*4 + var_a0].stick_y;
-                temp_v0->button_low = arg0->pads[var_a2*4 + var_a0].button & 0xFF;
-                temp_v0->button_high = arg0->pads[var_a2*4 + var_a0].button >> 8;
+                temp_v0->stick_x = arg0[var_a2].pads[var_a0].stick_x;
+                temp_v0->stick_y = arg0[var_a2].pads[var_a0].stick_y;
+                temp_v0->button_low = arg0[var_a2].pads[var_a0].button & 0xFF;
+                temp_v0->button_high = arg0[var_a2].pads[var_a0].button >> 8;
     
                 var_a3 += (u8) (
                     (u8)temp_v0->stick_x
@@ -386,31 +387,25 @@ s32 ramrom_replay_handler(struct contsample *arg0, s32 arg1)
             {
                 temp_v0 = ramrom_blkbuf_3 + (var_a3 * temp_a2) + var_a0;
 
-                arg0->pads[arg1 * 4 + var_a0].stick_x = temp_v0->stick_x;
-                arg0->pads[arg1 * 4 + var_a0].stick_y = temp_v0->stick_y;
-                arg0->pads[arg1 * 4 + var_a0].button = (temp_v0->button_high << 8) | temp_v0->button_low;
+                arg0[arg1].pads[var_a0].stick_x = temp_v0->stick_x;
+                arg0[arg1].pads[var_a0].stick_y = temp_v0->stick_y;
+                arg0[arg1].pads[var_a0].button = (temp_v0->button_high << 8) | temp_v0->button_low;
 
                 var_t0 += (u8)((u8)temp_v0->stick_x + (u8)temp_v0->stick_y + temp_v0->button_low + temp_v0->button_high);
             }
             else
             {
-                arg0->pads[arg1 * 4 + var_a0].stick_x = 0;
-                arg0->pads[arg1 * 4 + var_a0].stick_y = 0;
-                arg0->pads[arg1 * 4 + var_a0].button = 0;
+                arg0[arg1].pads[var_a0].stick_x = 0;
+                arg0[arg1].pads[var_a0].stick_y = 0;
+                arg0[arg1].pads[var_a0].button = 0;
             }
         }
     }
 
-#ifndef TARGET_N64
     {
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
         static s32 diag = -1;
 
-        if (diag < 0)
-        {
-            diag = getenv("GE_DEMODIAG") != NULL;
-        }
+        portEnvSet("GE_DEMODIAG", &diag);
         if (diag)
         {
             printf("ge: demo tick %d draws=%d live=%02x rec=%02x p0=%d,%d p1=%d,%d b=%04x,%04x\n",
@@ -421,24 +416,15 @@ s32 ramrom_replay_handler(struct contsample *arg0, s32 arg1)
         }
         port_demo_lastdraws = g_portRandDrawCount;
     }
-#endif
 
     if (ramrom_blkbuf_2->randseed != (u8)g_randomSeed)
     {
-#ifdef TARGET_N64
-        ramromFadeToTitle();
-#else
         /* Float differences keep PC from staying RNG-exact with the N64
          * recordings, so keep replaying instead of fading out on a desync.
          * GE_DEMOSTRICT=1 restores the original fade. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
         static s32 strict = -1;
 
-        if (strict < 0)
-        {
-            strict = getenv("GE_DEMOSTRICT") != NULL;
-        }
+        portEnvSet("GE_DEMOSTRICT", &strict);
         if (strict)
         {
             port_demo_exit_log("RANDSEED desync (recorded/live)", ramrom_blkbuf_2->randseed, (u8)g_randomSeed);
@@ -450,15 +436,12 @@ s32 ramrom_replay_handler(struct contsample *arg0, s32 arg1)
             printf("ge: demo note: RANDSEED desync at tick %d (%x/%x) - tolerant mode, playback continues\n",
                    port_demo_ticks, ramrom_blkbuf_2->randseed, (u8)g_randomSeed);
         }
-#endif
     }
 
     var_t0 += (u8)((u8)ramrom_blkbuf_2->speedframes + (u8)ramrom_blkbuf_2->count + ramrom_blkbuf_2->randseed);
     if (ramrom_blkbuf_2->check != var_t0)
     {
-#ifndef TARGET_N64
         port_demo_exit_log("CHECKSUM mismatch (stored/computed)", ramrom_blkbuf_2->check, var_t0);
-#endif
         ramromFadeToTitle();
     }
 
@@ -466,19 +449,15 @@ s32 ramrom_replay_handler(struct contsample *arg0, s32 arg1)
 
     if (joyGetButtonsPressedThisFrame(0, 0xFFFFU) != 0)
     {
-#ifndef TARGET_N64
         port_demo_exit_log("real input press (button mask)", joyGetButtonsPressedThisFrame(0, 0xFFFFU), 0);
-#endif
         ramromFadeToTitle();
         prev_keypresses = TRUE;
     }
-#ifndef TARGET_N64
     {   /* PORT: the joy_port.c binds (face buttons, bumpers, several keys)
          * never reach contdata, so also exit the demo on a fresh one-shot press
          * on pad 0 (portJoyPortSkipPressed). Must run at the top of the tick
          * before the weapon/crouch steps; it touches no sim state, so demo sync
          * is unaffected. */
-        extern s32 portJoyPortSkipPressed(s32 pad); /* joy_port.c */
 
         if (portJoyPortSkipPressed(0))
         {
@@ -487,7 +466,6 @@ s32 ramrom_replay_handler(struct contsample *arg0, s32 arg1)
             prev_keypresses = TRUE;
         }
     }
-#endif
     
     joySetContDataIndex(1);
 
@@ -502,16 +480,12 @@ void iterate_ramrom_entries_handle_camera_out(void)
     s32 temp_v1;
     s32 var_a3;
     
-#ifndef TARGET_N64
     port_demo_ticks++;
     { /* GE_HWCAL=1: log the N64's recorded timing for this tick beside the port's estimate of the
        * previous frame's RDP workload, to calibrate hardware pacing (docs/port/n64-hw-pacing.md) */
         static s32 hc = -1;
-        if (hc < 0) { extern char *getenv(const char *); hc = getenv("GE_HWCAL") != NULL; }
+        portEnvSet("GE_HWCAL", &hc);
         if (hc) {
-            extern int printf(const char *, ...);
-            extern u32 g_PortHwChrsLast;
-            extern s32 g_NumParticleEntries;
             const struct PortHwLoad *h = &g_PortHwLoadLast;
             printf("ge: hwcal: t=%d fields=%d f1=%u f2=%u fx=%u fr=%u tris=%u loads=%u lbytes=%u draws=%u cmds=%u chrs=%u parts=%d frame=%u\n",
                    port_demo_ticks, portRamromPendingSpeedframes(), h->fill1, h->fill2, h->fillx, h->fillr, h->tris,
@@ -520,9 +494,8 @@ void iterate_ramrom_entries_handle_camera_out(void)
     }
     { /* GE_DEMOPOS=1: Bond's position per demo tick, for a route comparison across builds */
         static s32 dp = -1;
-        if (dp < 0) { extern char *getenv(const char *); dp = getenv("GE_DEMOPOS") != NULL; }
+        portEnvSet("GE_DEMOPOS", &dp);
         if (dp) {
-            extern int printf(const char *, ...);
             printf("ge: demo pos: %d %.3f %.3f %.3f\n", port_demo_ticks,
                    g_CurrentPlayer->field_488.collision_position.x, g_CurrentPlayer->field_488.collision_position.y,
                    g_CurrentPlayer->field_488.collision_position.z);
@@ -531,7 +504,6 @@ void iterate_ramrom_entries_handle_camera_out(void)
 
     { /* GE_RNGTRACE=<tick>: print every rng caller for ticks [tick-1, tick]
        * (the draws the seed check at <tick> judges are tick-1's sim). */
-        extern char *getenv(const char *);
         static s32 tracetick = -2; /* -2 unparsed, -1 off */
 
         if (tracetick == -2)
@@ -552,7 +524,6 @@ void iterate_ramrom_entries_handle_camera_out(void)
                                 port_demo_ticks >= tracetick - 1 &&
                                 port_demo_ticks <= tracetick);
     }
-#endif
 
     ramrom_blkbuf_2 = romCopyAligned(ramrom_data_target + 0x1F8, address_demo_loaded, sizeof(struct ramrom_seed));
 
@@ -568,9 +539,7 @@ void iterate_ramrom_entries_handle_camera_out(void)
     var_a3 = ramrom_blkbuf_2->count;
     if (var_a3 == 0 && ramrom_blkbuf_2->speedframes == 0)
     {
-#ifndef TARGET_N64
         port_demo_exit_log("clean end (terminator block)", 0, 0);
-#endif
         ramromFadeToTitle();
     }
     else
@@ -579,23 +548,17 @@ void iterate_ramrom_entries_handle_camera_out(void)
         address_demo_loaded += align_addr_even((ptr_active_demofile->size_cmds * sizeof(struct ramrom_blockbuf) * ramrom_blkbuf_2->count) + 5);
     }
 
-#ifdef TARGET_N64
-    updateFrameCounters(ramrom_blkbuf_2->speedframes);
-#else
     /* The end-of-demo terminator has speedframes 0, which freezes game time so
      * the fade back to the title never finishes (a soft-lock). Clamp to 1; real
      * recorded blocks always have speedframes >= 1 and keep their pacing. */
     updateFrameCounters(ramrom_blkbuf_2->speedframes > 0 ? ramrom_blkbuf_2->speedframes : 1);
-#endif
 
     // BUG? Does this need to be adjusted for PAL?
     temp_v1 = ptr_active_demofile->totaltime_ms - 0x3C;
     if(0);
     if ((g_GlobalTimer >= temp_v1) && ((g_GlobalTimer - g_ClockTimer) < temp_v1))
     {
-#ifndef TARGET_N64
         port_demo_exit_log("totaltime end (timer/limit)", g_GlobalTimer, temp_v1);
-#endif
         ramromFadeToTitle();
     }
 }
@@ -627,22 +590,18 @@ void copy_current_ingame_registers_before_ramrom_playback(ramromfilestructure *s
     state->mp_flags[1] = get_players_team_or_scenario_item_flag(1);
     state->mp_flags[2] = get_players_team_or_scenario_item_flag(2);
     state->mp_flags[3] = get_players_team_or_scenario_item_flag(3);
-#ifndef TARGET_N64
     {   /* teams set on Limits: a Normal match records as Rare's team scenario of
          * the same sides, which plays back the same; other scenarios' teams are
          * not recorded (a demo format change) */
-        extern s32 portMpTeamsOn(void);
-        extern s32 portMpTeamScenario(void);
-        extern s32 portMpTeamOf(s32 player);
 
         if (portMpTeamsOn() && !portMpTeamScenario())
         {
             s32 i, blue = 0;
 
-            for (i = 0; i < MAX_PLAYER_COUNT; i++)
+            for (i = 0; i < MAX_LOCAL_PLAYERS; i++)   /* the demo file is four seats wide (ramromreplay.h) */
             {
-                state->mp_flags[i] = portMpTeamOf(i);
-                blue += (i < selected_num_players) && portMpTeamOf(i);
+                state->mp_flags[i] = portMpTeamOf(i) != 0;   /* Rare's demo file knows two sides */
+                blue += (i < selected_num_players) && portMpTeamOf(i) != 0;
             }
             if (scenario == SCENARIO_NORMAL)
             {
@@ -651,7 +610,6 @@ void copy_current_ingame_registers_before_ramrom_playback(ramromfilestructure *s
             }
         }
     }
-#endif
 }
 
 void copy_recorded_ramrom_registers_to_proper_place_ingame(ramromfilestructure *state)
@@ -715,13 +673,11 @@ void test_if_recording_demos_this_stage_load(enum LEVELID arg0, enum DIFFICULTY 
         set_selected_foldernum_and_copy_demo_eeprom(&ptr_active_demofile->savefile);
         copy_current_ingame_registers_before_ramrom_playback((ramromfilestructure *) (ramrom_data_target + 0x110));
         copy_recorded_ramrom_registers_to_proper_place_ingame(ptr_active_demofile);
-#ifndef TARGET_N64
         /* baseline for the per-tick draw counter: the seed was just
          * restored to the recording's start value, so tick 1's printed
          * delta = draws during stage load (comparable to the offline
          * reconstruction's first-block count). */
         port_demo_lastdraws = g_portRandDrawCount;
-#endif
         is_ramrom_flag = 1;
         ramrom_demo_related_3 = 1;
         joySetPlaybackFunc(ramrom_replay_handler, ptr_active_demofile->size_cmds);
@@ -755,22 +711,17 @@ void replay_recorded_ramrom_at_address(ramromfilestructure *demofile)
 {
     address_demo_loaded = demofile;
     ptr_active_demofile = romCopyAligned(&ramrom_data_target, address_demo_loaded, sizeof(struct ramromfilestructure));
-#ifdef TARGET_N64
-    address_demo_loaded += sizeof(ramromfilestructure);
-#else
     port_swap_ramrom_header(ptr_active_demofile);
     address_demo_loaded += RAMROM_HEADER_ROMSIZE;
     port_demo_ticks = 0;
     port_demo_exit_logged = 0;
     port_demo_desync_noted = 0;
     {
-        extern int printf(const char *, ...);
         printf("ge: demo start: stage=%d diff=%d pads=%d totaltime=%d vsyncs (~%ds)\n",
                ptr_active_demofile->stagenum, ptr_active_demofile->difficulty,
                ptr_active_demofile->size_cmds, ptr_active_demofile->totaltime_ms,
                ptr_active_demofile->totaltime_ms / 60);
     }
-#endif
     g_ramromPlayBackFlag = 1;
     set_solo_and_ptr_briefing(ptr_active_demofile->stagenum);
     set_selected_difficulty(ptr_active_demofile->difficulty);
@@ -824,7 +775,6 @@ void select_ramrom_to_play(void)
 }
 
 
-#ifndef TARGET_N64
 /* ROM loading (segments.c portRomdataSegsApply): repoint a demo table slot at
  * the ROM's copy at boot. Table order is ROM order (Dam_1 .. Train); an
  * out-of-range index is ignored. */
@@ -876,7 +826,6 @@ void portRamromEscapeExit(const char *reason)
     ramromFadeToTitle();
     prev_keypresses = TRUE;
 }
-#endif
 
 
 
@@ -891,6 +840,7 @@ u32 check_ramrom_flags(void)
     }
     return 0;
 }
+
 
 
 
