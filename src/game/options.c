@@ -869,10 +869,9 @@ u32 portHudAnchorFrac(void)
  * about it, so the layout keeps its places and the elements get smaller. */
 s32 portHudScaleOn(void)
 {
-    extern s32 portHudScaleActive(void);   /* video.c; weak 0 headless */
 
     /* the Cuba credits keep their full-size text */
-    return bossGetStageNum() != LEVELID_CUBA && portHudScaleActive();
+    return !portStageIsCredits() && portHudScaleActive();
 }
 
 /** Opens a HUD element's bracket at pivot (x, y) in screen units; nothing when off. */
@@ -956,6 +955,15 @@ s32 portHealthIsWide(void)
     extern s32 portHealthWide(void) __attribute__((weak));   /* video.c; absent headless = 4:3 */
     extern s32 portMpHudWide(void) __attribute__((weak));    /* video.c */
 
+    if (portRegimeCount() >= 2)
+    {   /* 2+ players: the arcs stay centred whatever Multiplayer Options' HUD Layout
+         * says (Murk 2026-12-09: with Wide "the HP and Armour are outside the watch.
+         * Can we only apply Wide to the HUD and not the armour and health bars" -
+         * the Modern Watch's face is drawn for the centred arcs). From 2026-12-04
+         * until then the row moved them with the ammo and text. */
+        (void) portMpHudWide;
+        return 0;
+    }
     return (portHealthWide != NULL) ? portHealthWide() : 0;
 }
 

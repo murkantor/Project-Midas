@@ -1821,7 +1821,6 @@ void lvlTick(void)
 }
 
 
-
 /**
  * Assumes a debug mode is present, and handles debug edit intro, debug stan edit, debug bond "view."
  * By default, the DEB_BOND_VIEW path is chosen without debug info.
@@ -1887,16 +1886,24 @@ void lvlViewMoveTick(void)
         break;
     }
 
+
     temp_f0 = g_CurrentPlayer->prop->pos.x - g_CurrentPlayer->bondprevpos.x;
     temp_f2 = g_CurrentPlayer->prop->pos.z - g_CurrentPlayer->bondprevpos.z;
 
     g_playerPerm->distance_traveled += sqrtf((temp_f0 * temp_f0) + (temp_f2 * temp_f2));
 
+    {   /* PORT: Capture the Flag's carrier holds the flag (game_modes.c) */
+        extern void portModeCtfHold(void);
+
+        portModeCtfHold();
+    }
     if (get_scenario() == SCENARIO_TLD)
     {
         if (bondinvIsAliveWithFlag())
         {
-            if (getCurrentPlayerWeaponId(GUNRIGHT) != ITEM_TOKEN)
+            extern s32 portModeFlagWeapon(void);   /* PORT: Allow Weapons - the holder's hands are its own (game_modes.c) */
+
+            if (getCurrentPlayerWeaponId(GUNRIGHT) != ITEM_TOKEN && !portModeFlagWeapon())
             {
                 currentPlayerEquipWeaponWrapper(GUNRIGHT, ITEM_TOKEN);
 

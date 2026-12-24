@@ -1701,6 +1701,7 @@ void                   ai(PropDefHeaderRecord *Entityp, PROP_TYPE EntityType)
 
                 case AI_SetNewRandom:
                 {
+                    if (!portScriptRandomOnline(AiListp, Offset, &ChrEntityp->random))   /* PORT (game_mpweapon.c) */
                     ChrEntityp->random = randomGetNext();
                     Offset += sizeof(AiSetNewRandomRecord);
                     break;

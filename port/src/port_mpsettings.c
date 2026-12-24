@@ -21,139 +21,85 @@
  * ignored; bump the version on any change of meaning. Settings are shared by
  * all players. The list, names and deletion follow port_wsets.c, and names are
  * cleaned by portWsetCleanName.
+ *
+ * BUILT IN (Murk 2026-12-13: "remove the You Only Live Twice scenario and make
+ * it an in built saved preset that a player can load"): the list's first name
+ * is YOU ONLY LIVE TWICE, which is no file - its text is kBuiltIn below (Normal,
+ * two lives, no time or kill limit: what the scenario was). It cannot be saved
+ * over or deleted, and a file of that name is not listed.
  */
-#ifndef _WIN32
-#define _FILE_OFFSET_BITS 64   /* as port_profiles.c: readdir on 64-bit-inode filesystems */
-#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <dirent.h>
-#include <sys/stat.h>
-#ifdef _WIN32
-#include <direct.h>
-#endif
 #include <ultra64.h>
+#include "port_namelist.h"   /* the list, names and deletion (shared with port_wsets.c) */
 
-#define MPSET_DIR      "Data/MatchSettings"
-#define MPSET_EXT      ".gemp"
-#define MPSET_MAX      50      /* most saved settings listed (Load Settings' drop-down scrolls) */
-#define MPSET_NAME_MAX 24
-
-extern const char *portRootPath(const char *name);   /* main.c */
 extern void portConLogf(const char *fmt, ...);         /* port_console.c */
 
-static char sNames[MPSET_MAX][MPSET_NAME_MAX];
-static s32 sCount = -1;
-static char sCurrent[MPSET_NAME_MAX];   /* the settings last loaded or saved ("" = none) */
+static struct portnamelist sList = { "Data/MatchSettings", ".gemp", "mpsettings", "settings", -1 };
 
-static const char *mpsetPath(const char *name)
+#define MPSET_BUILTIN_NAME "YOU ONLY LIVE TWICE"
+static const char kBuiltIn[] =
+    "[mpsettings]\nname=" MPSET_BUILTIN_NAME "\nversion=1\nscenario=0\ntime=0\nkills=0\nlives=2\n";
+
+s32 portMpSetBuiltIn(const char *name)
 {
-    char rel[MPSET_NAME_MAX + 32];
-
-    snprintf(rel, sizeof(rel), MPSET_DIR "/%s" MPSET_EXT, name);
-    return portRootPath(rel);
+    return name != NULL && strcmp(name, MPSET_BUILTIN_NAME) == 0;
 }
 
-static int mpsetNameCmp(const void *a, const void *b)
+/* the files' index of the list's row i (row 0 is the built-in one; a file of its name is passed over) */
+static s32 mpsetFile(s32 i)
 {
-    return strcmp((const char *) a, (const char *) b);
-}
+    s32 k, at = 0;
 
-static void mpsetEnsureDir(void)
-{
-    static const char *const dirs[] = { "Data", MPSET_DIR };
-    s32 i;
-
-    for (i = 0; i < 2; i++)
+    for (k = 0; k < portNameListCount(&sList); k++)
     {
-        const char *dir = portRootPath(dirs[i]);
-        struct stat st;
-
-        if (stat(dir, &st) != 0)
+        if (portMpSetBuiltIn(portNameListName(&sList, k)))
         {
-#ifdef _WIN32
-            _mkdir(dir);
-#else
-            mkdir(dir, 0755);
-#endif
+            continue;
+        }
+        if (++at == i)
+        {
+            return k;
         }
     }
+    return -1;
 }
 
 void portMpSetRescan(void)
 {
-    const size_t extlen = strlen(MPSET_EXT);
-    DIR *d;
-    struct dirent *de;
-
-    sCount = 0;
-    d = opendir(portRootPath(MPSET_DIR));
-    if (d == NULL)
-    {
-        return;
-    }
-    while ((de = readdir(d)) != NULL)
-    {
-        const size_t len = strlen(de->d_name);
-        char name[MPSET_NAME_MAX];
-
-        if (len <= extlen || strcmp(de->d_name + len - extlen, MPSET_EXT) != 0 || len - extlen >= MPSET_NAME_MAX)
-        {
-            continue;
-        }
-        snprintf(name, sizeof(name), "%.*s", (int) (len - extlen), de->d_name);
-        if (sCount == MPSET_MAX)
-        {   /* full: keep the alphabetically first MPSET_MAX */
-            s32 last = 0;
-            s32 k;
-
-            for (k = 1; k < sCount; k++)
-            {
-                if (strcmp(sNames[k], sNames[last]) > 0)
-                {
-                    last = k;
-                }
-            }
-            if (strcmp(name, sNames[last]) < 0)
-            {
-                snprintf(sNames[last], MPSET_NAME_MAX, "%s", name);
-            }
-            continue;
-        }
-        snprintf(sNames[sCount++], MPSET_NAME_MAX, "%s", name);
-    }
-    closedir(d);
-    qsort(sNames, (size_t) sCount, MPSET_NAME_MAX, mpsetNameCmp);
+    portNameListRescan(&sList);
 }
 
 s32 portMpSetCount(void)
 {
-    if (sCount < 0)
+    s32 k, n = 1;
+
+    for (k = 0; k < portNameListCount(&sList); k++)
     {
-        portMpSetRescan();
+        n += !portMpSetBuiltIn(portNameListName(&sList, k));
     }
-    return sCount;
+    return n;
 }
 
 const char *portMpSetName(s32 i)
 {
-    return (i >= 0 && i < portMpSetCount()) ? sNames[i] : "";
+    return (i == 0) ? MPSET_BUILTIN_NAME : (mpsetFile(i) >= 0) ? portNameListName(&sList, mpsetFile(i)) : "";
 }
 
 s32 portMpSetFull(void)
 {
-    return portMpSetCount() >= MPSET_MAX;
+    return portNameListCount(&sList) >= PORT_NAMELIST_MAX;
 }
 
 const char *portMpSetCurrent(void)
 {
-    return sCurrent;
+    return sList.current;
 }
 
 void portMpSetSetCurrent(const char *name)
 {
-    snprintf(sCurrent, sizeof(sCurrent), "%s", (name != NULL) ? name : "");
+    portNameListSetCurrent(&sList, name);
 }
 
 /* the whole file into buf (NUL-ended); 1 = read */
@@ -167,7 +113,12 @@ s32 portMpSetRead(const char *name, char *buf, s32 size)
         return 0;
     }
     buf[0] = '\0';
-    f = fopen(mpsetPath(name), "r");
+    if (portMpSetBuiltIn(name))
+    {
+        snprintf(buf, (size_t) size, "%s", kBuiltIn);
+        return 1;
+    }
+    f = fopen(portNameListPath(&sList, name), "r");
     if (f == NULL)
     {
         return 0;
@@ -184,36 +135,29 @@ s32 portMpSetWrite(const char *name, const char *text)
     FILE *f;
     s32 bad;
 
-    mpsetEnsureDir();
-    f = fopen(mpsetPath(name), "w");
+    if (portMpSetBuiltIn(name))
+    {
+        return 0;
+    }
+    portNameListEnsureDir(&sList);
+    f = fopen(portNameListPath(&sList, name), "w");
     if (f == NULL)
     {
-        portConLogf("ge: mpsettings: cannot write %s\n", mpsetPath(name));
+        portConLogf("ge: mpsettings: cannot write %s\n", portNameListPath(&sList, name));
         return 0;
     }
     fputs(text, f);
     bad = ferror(f);
     if (fclose(f) != 0 || bad)
     {
-        portConLogf("ge: mpsettings: cannot write %s\n", mpsetPath(name));
+        portConLogf("ge: mpsettings: cannot write %s\n", portNameListPath(&sList, name));
         return 0;
     }
-    sCount = -1;
+    portNameListChanged(&sList);
     return 1;
 }
 
 s32 portMpSetDelete(const char *name)
 {
-    if (remove(mpsetPath(name)) != 0)
-    {
-        portConLogf("ge: mpsettings: cannot delete %s\n", mpsetPath(name));
-        return 0;
-    }
-    portConLogf("ge: mpsettings: deleted %s\n", name);
-    if (strcmp(sCurrent, name) == 0)
-    {
-        sCurrent[0] = '\0';
-    }
-    sCount = -1;
-    return 1;
+    return portMpSetBuiltIn(name) ? 0 : portNameListDelete(&sList, name);
 }

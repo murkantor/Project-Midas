@@ -3213,13 +3213,8 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
     // Load the compressed data into the end of the buffer, starting at dst.
     scratch = dst + (allocsize - size);
 
-#ifdef TARGET_N64
-    fileoffset = (s32)((u8 *)ptr_bgdata_room_fileposition_list[roomnum].pPriMappingBin + ptr_bg_data) - ptr_bg_data;
-    fileoffset += 0xf1000000;
-#else
     /* integer domain (see bgLoadRoomVtxData) */
     fileoffset = (s32)((u32)(uintptr_t)ptr_bgdata_room_fileposition_list[roomnum].pPriMappingBin + 0xf1000000u);
-#endif
 
     obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, scratch, fileoffset, size);
 
@@ -3237,31 +3232,14 @@ s32 bgLoadRoomPrimaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
 
     clear_light_fixturetable_in_room(roomnum);
 
-#ifndef TARGET_N64
     { extern s32 g_LightDbgRoomLoad; g_LightDbgRoomLoad = 1; }
-#endif
     size = texLoadFromGdl((Gfx *)scratch, expanded_size, (Gfx *)dst, NULL);
-#ifndef TARGET_N64
     { extern s32 g_LightDbgRoomLoad; g_LightDbgRoomLoad = 0; }
-#endif
 
     if (expanded_size < size) {
         expanded_size = size;
     }
-
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): dump the first commands of the final
-       * room GDL exactly as the renderer will walk them - the room-texture
-       * smear investigation. First two rooms only. */
-        extern char *getenv(const char *);
-        static int dumped;
-        if (dumped < 2 && getenv("GE_DUMP_BOND") != NULL) {
-            extern void ge_dbg_gfxdump(const char *tag, void *gdl, int count);
-            dumped++;
-            ge_dbg_gfxdump("roomgdl", dst, 24);
-        }
-    }
-#endif
+    { extern void portLevelMirrorGdl(Gfx *gdl, s32 bytes); portLevelMirrorGdl((Gfx *) dst, expanded_size); }
 
     roominfo->ptr_expanded_mapping_info = dst;
     roominfo->usize_primary_DL_binary = expanded_size;
@@ -3303,13 +3281,8 @@ s32 bgLoadRoomSecondaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
     // Load the compressed data into the end of the buffer, starting at dst.
     scratch = dst + (allocsize - size);
 
-#ifdef TARGET_N64
-    fileoffset = (s32)((u8 *)ptr_bgdata_room_fileposition_list[roomnum].pSecMappingBin + ptr_bg_data)  - ptr_bg_data;
-    fileoffset += 0xf1000000;
-#else
     /* integer domain (see bgLoadRoomVtxData) */
     fileoffset = (s32)((u32)(uintptr_t)ptr_bgdata_room_fileposition_list[roomnum].pSecMappingBin + 0xf1000000u);
-#endif
 
     obLoadBGFileBytesAtOffset(levelinfotable[levelentry_index].bg_seg_filename, scratch, fileoffset, size);
 
@@ -3325,17 +3298,14 @@ s32 bgLoadRoomSecondaryGdl(s32 roomnum, u8 *dst, s32 allocsize)
 
     texCopyGdls((Gfx *)dst, (Gfx *)scratch, expanded_size);
 
-#ifndef TARGET_N64
     { extern s32 g_LightDbgRoomLoad; g_LightDbgRoomLoad = 1; }
-#endif
     size = texLoadFromGdl((Gfx *)scratch, (Gfx *)expanded_size, (Gfx *)dst, NULL);
-#ifndef TARGET_N64
     { extern s32 g_LightDbgRoomLoad; g_LightDbgRoomLoad = 0; }
-#endif
 
     if (expanded_size < size) {
         expanded_size = size;
     }
+    { extern void portLevelMirrorGdl(Gfx *gdl, s32 bytes); portLevelMirrorGdl((Gfx *) dst, expanded_size); }
 
     roominfo->ptr_secondary_expanded_mapping_info = dst;
     roominfo->usize_secondary_DL_binary = expanded_size;
@@ -3564,13 +3534,15 @@ void delete_room_data(s32 roomID)
     s32 size2;
     Vtx *pointindex;
 
-#ifndef TARGET_N64
     portRoomAuditOnFree(roomID); /* GE_ROOM_AUDIT: verify + log before recycling */
     {
-        extern void portRoomCacheRoomFreed(s32 room);
         portRoomCacheRoomFreed(roomID); /* its list and vertices are about to be recycled (roc_hooks.c) */
     }
-#endif
+    {
+        extern void portModeRoomFreed(s32 room);   /* game_modes.c: King of the Hill's hill room keeps a copy of its colours */
+
+        portModeRoomFreed(roomID);
+    }
 
     if (room->vtx_batch_bounds != NULL) {
         memaFree(

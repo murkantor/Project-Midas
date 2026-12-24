@@ -245,6 +245,42 @@ void lightFixtureEntryEnd(Gfx *DL)
 }
 
 
+/* LIGHTS A CART ADDED (tester 2026-12-16: "The custom images for various maps, such as TWINE64,
+ * acting as light types"): Tournament Edition's, by number AND by their bytes - another mod has
+ * other pictures on these numbers. Read when adding one: GE_LIGHTDBG=1 prints the bytes' hash. */
+static const struct { s16 num; u32 hash; } kCartLights[] = {
+    { 0x0A94, 0xF3D30531u }, { 0x0ADC, 0x28A73B30u }, { 0x0AE3, 0x3D218B3Du }, { 0x0B07, 0xCCBDCF5Fu },
+    { 0x0B59, 0x6A4D099Bu }, { 0x0B6A, 0x808FC2A3u }, { 0x0B84, 0xF99516FAu }, { 0x0B9E, 0xA965C527u },
+    { 0x0BFC, 0xE1E8C975u }, { 0x0C41, 0x0116146Fu }, { 0x0D01, 0x55B66702u },
+};
+#define CART_LIGHTS ((s32) (sizeof(kCartLights) / sizeof(kCartLights[0])))
+/* (s_CartLight, above: this stage's answers, 0 not asked, 1 yes, -1 no - a stage change may change the cart) */
+
+static s32 lightIsCartLight(s32 imageID)
+{
+    extern u32 portTexRomHash(s32 texnum);   /* image.c */
+    s32 i;
+
+    for (i = 0; i < CART_LIGHTS; i++)
+    {
+        if (kCartLights[i].num == imageID)
+        {
+            if (s_CartLight[i] == 0)
+            {
+                const u32 hash = portTexRomHash(imageID);
+
+                s_CartLight[i] = (hash != 0 && hash == kCartLights[i].hash) ? 1 : -1;
+                if (lightDbgOn())
+                {
+                    fprintf(stderr, "lightdbg: cart light %04X hash %08X %s\n", (unsigned) imageID, (unsigned) hash, (s_CartLight[i] > 0) ? "yes" : "no");
+                }
+            }
+            return s_CartLight[i] > 0;
+        }
+    }
+    return 0;
+}
+
 bool check_if_imageID_is_light(s32 imageID)
 {
     if ((imageID == IMAGE_WALL_LAMP)     ||
@@ -257,7 +293,8 @@ bool check_if_imageID_is_light(s32 imageID)
         (imageID == IMAGE_256_LIGHT)     ||
         (imageID == IMAGE_HANGING_LAMP)  ||
         (imageID == IMAGE_NEON_LAMP)     ||
-        (imageID == IMAGE_LINEAR_LAMP))
+        (imageID == IMAGE_LINEAR_LAMP)   ||
+        lightIsCartLight(imageID))   /* PORT */
     {
         // Will darken when shot
         return 1;

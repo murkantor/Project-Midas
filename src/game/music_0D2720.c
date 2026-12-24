@@ -107,7 +107,42 @@ s16 random_tracks[256] = {
 s32 getmusictrack_or_randomtrack(s32 arg0)
 {
     s32 index;
-    
+
+    {   /* PORT: the SOUNDTRACK page (port_soundtrack.c) - a deathmatch's music as the players set it;
+         * ahead of the cart's own routine, which knows nothing of the page */
+        extern s32 portSoundtrackPick(const s16 *pool, s32 poolCount, s32 fixed, s32 *track);
+        extern s32 portCoopActive(void);
+        s32 count = 0, t;
+
+        if (getPlayerCount() >= 2 && !portCoopActive())
+        {
+            s32 fixed = 0;   /* the cart's level table names a track for this arena */
+            s32 e;
+
+            while (random_tracks[count] != M_NONE)
+            {
+                count++;
+            }
+            for (e = 0; music_setup_entries[e].stage_id != 0; e++)
+            {
+                if (music_setup_entries[e].stage_id == arg0)
+                {
+                    fixed = (music_setup_entries[e].main_music != -1);
+                    break;
+                }
+            }
+            if (portSoundtrackPick(random_tracks, count, fixed, &t))
+            {
+                portConLogf("ge: soundtrack: stage %d plays track %d - the SOUNDTRACK page's choice\n", (int) arg0, (int) t);
+                return t;
+            }
+        }
+    }
+    if (port_music_cheat_silence >= 0 && g_CheatActivated[port_music_cheat_silence])
+    {
+        return 0;
+    }
+    if (port_music_cheat_random < 0 || !g_CheatActivated[port_music_cheat_random])
     for (index = 0; music_setup_entries[index].stage_id != 0; index++)
     {
         if (music_setup_entries[index].stage_id == arg0)

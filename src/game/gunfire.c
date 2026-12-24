@@ -2734,18 +2734,16 @@ void recall_joy2_hits_edit_detail_edit_flag(enum ITEM_IDS item, PropRecord *prop
             if (sound_state->link.next != NULL)
             {
                 sndCreatePostEvent((ALSoundState* ) sound_state->link.next, 8, sp6C);
-#ifndef TARGET_N64
                 portSndApplyPan((ALSoundState* ) sound_state->link.next, &prop->pos);
-#endif
             }
         }
         else
         {
-            if (item == ITEM_KNIFE)
+            if (item == ITEM_KNIFE && !portModeCtfFlagSwing())
             {
                 sndPlaySfx((struct ALBankAlt_s* ) g_musicSfxBufferPtr, HIT_BULLET_SNOW_SFX, sound_state);
             }
-            else if (item == ITEM_FIST)
+            else if (item == ITEM_FIST || item == ITEM_KNIFE)   /* PORT: Capture the Flag's flag lands as a slap (game_modes.c) */
             {
                 punch_sounds_copy = punch_sounds;
                 sndPlaySfx((struct ALBankAlt_s* ) g_musicSfxBufferPtr, punch_sounds_copy.arr[rnd1 % 3], sound_state);
@@ -2758,9 +2756,7 @@ void recall_joy2_hits_edit_detail_edit_flag(enum ITEM_IDS item, PropRecord *prop
 
             if (sound_state->link.next != NULL) {
                 sndCreatePostEvent((ALSoundState* ) sound_state->link.next, 8, sp6C);
-#ifndef TARGET_N64
                 portSndApplyPan((ALSoundState* ) sound_state->link.next, &prop->pos);
-#endif
             }
         }
     }

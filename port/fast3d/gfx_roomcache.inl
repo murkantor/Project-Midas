@@ -1546,7 +1546,6 @@ static void roc_trace(const char* fmt, ...) {
     va_end(ap);
     fprintf(stderr, "ge: %s\n", buf);
 }
-extern "C" void gfx_opengl_retained_stats(unsigned* draws, unsigned* tris, unsigned* buffers, unsigned* descs); /* gfx_opengl.cpp */
 #endif
 static void roc_frame_stats(unsigned frame) {
     roc_frame_worst(frame);
@@ -1607,7 +1606,7 @@ static void roc_frame_stats(unsigned frame) {
 #ifndef GE_XBOX
     if (frame % 300u == 0u) {
         unsigned d, t, b, n;
-        gfx_opengl_retained_stats(&d, &t, &b, &n);
+        gfx_rapi->retained_stats(&d, &t, &b, &n);
         if (d != 0 || b != 0) {
             roc_trace("roc: gl retained draws %u tris %u (per 300 frames) | buffers %u descs %u", d, t, b, n);
         }

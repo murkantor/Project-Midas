@@ -561,16 +561,22 @@ void portOptSave(void);
 
 /* ---- bridges ------------------------------------------------------------ */
 
+/* port_mpcheats.c: the Multiplayer Cheats page ("[session]": never saved) */
+extern s32 portMpCheatOptionGet(const char *key, s32 *out);
+extern s32 portMpCheatOptionSet(const char *key, s32 v);
+
 static s32 optGet(const char *key, s32 *out)
 {
-    return portVideoOptionGet(key, out) || portInputOptionGet(key, out) || portJoyPortOptionGet(key, out);
+    return portVideoOptionGet(key, out) || portInputOptionGet(key, out) || portJoyPortOptionGet(key, out)
+        || portMpCheatOptionGet(key, out);
 }
 
 static void classicPartChanged(const char *key, s32 on);   /* "classic mode" below */
 
 static s32 optSet(const char *key, s32 v)
 {
-    if (portVideoOptionSet(key, v) || portInputOptionSet(key, v) || portJoyPortOptionSet(key, v))
+    if (portVideoOptionSet(key, v) || portInputOptionSet(key, v) || portJoyPortOptionSet(key, v)
+        || portMpCheatOptionSet(key, v))
     {
         classicPartChanged(key, v != 0);
         return 1;

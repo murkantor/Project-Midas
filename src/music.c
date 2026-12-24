@@ -1173,7 +1173,7 @@ void musicTrack1ApplySeqpVol(u16 volume)
 
     g_musicXTrack1Volume = (u16)t1;
 
-    t1 *= g_musicDefaultTrackVolume[g_musicXTrack1CurrentTrackNum];
+    t1 *= portMusicVolTable()[g_musicXTrack1CurrentTrackNum];
 
     // There's only one other relevant place in the code base that has a SRL by 0xf,
     // it matches __vsVol in n64devkit\ultra\usr\src\pr\libsrc\libultra\audio\seqplayer.c
@@ -1192,9 +1192,9 @@ void musicTrack1SaveCurrentVolumeAsTrackDefault(void)
 {
     s32 i;
     
-    g_musicDefaultTrackVolume[g_musicXTrack1CurrentTrackNum] = musicTrack1GetVolume();
+    portMusicVolTable()[g_musicXTrack1CurrentTrackNum] = musicTrack1GetVolume();
 
-    for (i = 0; g_musicDefaultTrackVolume[i] >= 0; i++)
+    for (i = 0; portMusicVolTable()[i] >= 0; i++)
     {
         // removed;
     }
@@ -1373,7 +1373,7 @@ void musicTrack2ApplySeqpVol(u16 volume)
 
     g_musicXTrack2Volume = (u16)t1;
 
-    t1 *= g_musicDefaultTrackVolume[g_musicXTrack2CurrentTrackNum];
+    t1 *= portMusicVolTable()[g_musicXTrack2CurrentTrackNum];
     // There's only one other relevant place in the code base that has a SRL by 0xf,
     // it matches __vsVol in n64devkit\ultra\usr\src\pr\libsrc\libultra\audio\seqplayer.c
     // but it's hard to say if it's related here or not.
@@ -1391,9 +1391,9 @@ void musicTrack2SaveCurrentVolumeAsTrackDefault(void)
 {
     s32 i;
     
-    g_musicDefaultTrackVolume[g_musicXTrack2CurrentTrackNum] = musicTrack2GetVolume();
+    portMusicVolTable()[g_musicXTrack2CurrentTrackNum] = musicTrack2GetVolume();
 
-    for (i = 0; g_musicDefaultTrackVolume[i] >= 0; i++)
+    for (i = 0; portMusicVolTable()[i] >= 0; i++)
     {
         // removed;
     }
@@ -1572,7 +1572,7 @@ void musicTrack3ApplySeqpVol(u16 volume)
 
     g_musicXTrack3Volume = (u16)t1;
 
-    t1 *= g_musicDefaultTrackVolume[g_musicXTrack3CurrentTrackNum];
+    t1 *= portMusicVolTable()[g_musicXTrack3CurrentTrackNum];
     // There's only one other relevant place in the code base that has a SRL by 0xf,
     // it matches __vsVol in n64devkit\ultra\usr\src\pr\libsrc\libultra\audio\seqplayer.c
     // but it's hard to say if it's related here or not.
@@ -1590,9 +1590,9 @@ void musicTrack3SaveCurrentVolumeAsTrackDefault(void)
 {
     s32 i;
     
-    g_musicDefaultTrackVolume[g_musicXTrack3CurrentTrackNum] = musicTrack3GetVolume();
+    portMusicVolTable()[g_musicXTrack3CurrentTrackNum] = musicTrack3GetVolume();
 
-    for (i = 0; g_musicDefaultTrackVolume[i] >= 0; i++)
+    for (i = 0; portMusicVolTable()[i] >= 0; i++)
     {
         // removed;
     }

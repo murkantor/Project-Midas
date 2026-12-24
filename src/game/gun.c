@@ -1284,8 +1284,23 @@ ITEM_IDS get_next_weapon_in_cycle_for_hand(GUNHAND hand, s32 direction)
 }
 
 
+/* PORT: Capture the Flag (game_modes.c) - while a player carries a flag, the right hand takes only
+ * the flag and the left only nothing, whoever asks (Murk 2026-12-13: "I can still spam the fire
+ * button and it will force a weapon to popup and leave") */
+static s32 portGunCtfLocked(s32 hand, s32 next)
+{
+    extern s32 portModeCtfCarrying(s32 seat);
+    extern s32 portModeCtfHoldItem(void);   /* the flag itself, or the knife it is held as (prototype) */
+
+    return next != ((hand == GUNRIGHT) ? portModeCtfHoldItem() : ITEM_UNARMED) && portModeCtfCarrying(get_cur_playernum());
+}
+
 void gunRequestHandWeaponChange(enum GUNHAND hand, s32 nextWeapon, s32 cycleDirection)
 {
+    if (portGunCtfLocked(hand, nextWeapon))
+    {   /* PORT: Capture the Flag - a flag's carrier holds the flag and nothing else (game_modes.c) */
+        return;
+    }
     if ((g_CurrentPlayer->hands[hand].weapon_action_state == GUN_ANIM_STATE_SWITCH_LOWER) || (g_CurrentPlayer->hands[hand].weapon_action_state == GUN_ANIM_STATE_SWITCH_SWAP))
     {
         g_CurrentPlayer->hands[hand].field_8B0 = g_CurrentPlayer->hands[hand].field_890;
@@ -1425,6 +1440,10 @@ void autoadvance_on_deplete_all_ammo(void)
 }
 
 s32 currentPlayerEquipWeaponWrapper(GUNHAND hand, s32 next_weapon) {
+    if (portGunCtfLocked(hand, next_weapon))
+    {   /* PORT: Capture the Flag - a flag's carrier holds the flag and nothing else (game_modes.c) */
+        return next_weapon;
+    }
     g_CurrentPlayer->hands[hand].weapon_current_animation = 5;
     g_CurrentPlayer->hands[hand].weapon_next_weapon = next_weapon;
     g_CurrentPlayer->hands[hand].weapon_animation_trigger = 0;
@@ -1445,6 +1464,10 @@ ITEM_IDS getCurrentPlayerWeaponId(GUNHAND hand) {
 }
 
 void draw_item_in_hand(GUNHAND hand, s32 next_weapon) {
+    if (portGunCtfLocked(hand, next_weapon))
+    {   /* PORT: Capture the Flag - a flag's carrier holds the flag and nothing else (game_modes.c) */
+        return;
+    }
 	g_CurrentPlayer->hands[hand].weapon_current_animation = 0xE;
 	g_CurrentPlayer->hands[hand].weapon_next_weapon = next_weapon;
 }

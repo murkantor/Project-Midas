@@ -547,7 +547,7 @@ Gfx *chrpropsRenderPass(Gfx *gdl, s32 roomid, s32 renderpass)
     s32 unused3;
     s32 unused4;
 
-    if (bossGetStageNum() == LEVELID_CUBA)
+    if (portStageIsCredits())   /* PORT: not a Multiplayer cart's arena on Cuba's number (player.c) */
     {
         if (renderpass == 0)
         {
@@ -1617,7 +1617,7 @@ void chraiFistAttackHandler(s32 hand, s32 item_id)
         }
     }
 
-    if ((!hit) && (item_id == ITEM_FIST))
+    if ((!hit) && (item_id == ITEM_FIST || (item_id == ITEM_KNIFE && portModeCtfFlagSwing())))   /* PORT: the flag swung as the knife sounds as the fist (game_modes.c) */
     {
         sndPlaySfx(g_musicSfxBufferPtr, PUNCHING_AIR_SFX, 0);
     }
@@ -1718,9 +1718,9 @@ void propExecuteTickOperation(PropRecord *prop, TICKOP op)
             if (prop->obj->state & PROPSTATE_RESPAWN) //matches only if called directly (not propobj)
             {
                 #ifndef VERSION_EU
-                prop->timetoregen = 0x4B0;
+                prop->timetoregen = portMpRegenTicks(0x4B0);   /* PORT: sooner in a full game (game_modes.c) */
                 #else
-                prop->timetoregen = 0x3E8;
+                prop->timetoregen = portMpRegenTicks(0x3E8);
                 #endif
                 propobj->runtime_bitflags |= RUNTIMEBITFLAG_00000800;
                 propobj->runtime_bitflags &= ~RUNTIMEBITFLAG_REMOVE;
@@ -1862,6 +1862,13 @@ s32 chrpropIsFarFromPlayers(PropRecord* prop)
     for (i = 0; i < player_count; i++)
     {
         player_prop = g_playerPointers[i]->prop;
+        /* PORT (tester 2026-12-15): a dead player lying by a pickup kept it from coming back
+         * until the respawn - never, on a last life. Only the living hold it back; online, nor
+         * does a seat nobody holds. */
+        if (g_playerPointers[i]->bonddead)
+        {
+            continue;
+        }
         pos_diff.x = player_prop->pos.x - prop->pos.x;
         pos_diff.y = player_prop->pos.y - prop->pos.y;
         pos_diff.z = player_prop->pos.z - prop->pos.z;

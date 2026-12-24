@@ -555,6 +555,10 @@ void initBONDdataforPlayer(s32 player_num)
     g_playerPointers[player_num]->eyeheight = 1.0f;
     g_playerPointers[player_num]->field_29C0 = 0.0f;
     g_playerPointers[player_num]->mpmenuon = FALSE;
+    /* PORT: online, mpCalculateAwards clears these for the seats in play only; a spectator who takes a
+     * parked seat during MATCH RESULTS brought unset memory to the page as two text pointers */
+    g_playerPointers[player_num]->ptr_text_first_mp_award = 0;
+    g_playerPointers[player_num]->ptr_text_second_mp_award = 0;
     g_playerPointers[player_num]->damagetype = 7;
     g_playerPointers[player_num]->deathcount = 0;
     g_playerPointers[player_num]->field_29E0 = random_byte++;

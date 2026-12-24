@@ -3586,6 +3586,22 @@ Gfx *chrRenderProp(PropRecord *prop, Gfx *gdl, s32 withalpha)
             chrShade.b = chr->shadecol.b;
             chrShade.a = chr->shadecol.a;
 
+            {   /* PORT: Highlight Teams (Gameplay Options, port_mpcheats.c id 207). Perfect Dark's
+                 * scenarioHighlightProp: in a team game the team's color REPLACES the body's shade
+                 * color at weight 75/255 - the same fog-register blend this draw already uses. */
+                s32 seat;
+
+                if (portMpCheatOn(207) && portMpTeamsOn() && !portCoopActive() && (seat = getPlayerPointerIndex(prop)) >= 0)
+                {
+                    const u32 c = portMpTeamRGB(portMpTeamOf(seat), 2);   /* red, blue, green, gold */
+
+                    chrShade.r = (c >> 16) & 0xFF;
+                    chrShade.g = (c >> 8) & 0xFF;
+                    chrShade.b = c & 0xFF;
+                    chrShade.a = 75;
+                }
+            }
+
             lerp_rgba_s32_with_rgba_f32(&chrShade, spBC, &spC0);
 
             mrData.envcolour.word = ((gBloodColour.rgba[0] << 0x18) | (gBloodColour.rgba[1] << 0x10)) | (gBloodColour.rgba[2] << 0x08);

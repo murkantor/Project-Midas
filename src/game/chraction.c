@@ -2653,7 +2653,16 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
 
         damageToCause = gunItemGetDestructionAmount(weaponid);
 
-        if (isPlayer && (getPlayerCount() == 1))
+        {   /* PORT: the flag swung as the knife: 4 bars on the torso, the knife's is 6 (game_modes.c) */
+            extern s32 portModeCtfFlagSwing(void);
+
+            if (isPlayer && weaponid == ITEM_KNIFE && portModeCtfFlagSwing())
+            {
+                damageToCause *= 2.0f / 3.0f;
+            }
+        }
+
+        if (isPlayer && (portRegimeCount() == 1 || portCoopActive()))   /* Co-Op: the difficulty's guard health */
         {
             damageToCause *= g_AiHealthModifier;
         }
@@ -11639,7 +11648,7 @@ PropRecord *chrSpawnAtCoord(s32 bodynum, s32 headnum, coord3d *pos, StandTile *s
     {
         if (headnum < 0)
         {
-            headnum = bodyChooseHead(bodynum);
+            headnum = portBodyChooseHead(bodynum, headnum);
         }
 
         newpos.x = pos->x;

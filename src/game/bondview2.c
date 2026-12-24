@@ -1227,7 +1227,7 @@ void bondviewSetCameraMode(s32 arg0)
     }
     else if (g_CameraMode == CAMERAMODE_FP)
     {
-        if (bossGetStageNum() == LEVELID_CUBA)
+        if (portStageIsCredits())   /* PORT: not a Multiplayer cart's arena on Cuba's number (player.c) */
         {
             currentPlayerSetFadeColour(0, 0, 0, 1.0f);
             currentPlayerSetFadeFrac(0.0f, 1.0f);
@@ -6903,13 +6903,12 @@ static s32 portP1DeadHoldsPointer(void)
  */
 s32 portGameplayHasPointer(void)
 {
-    extern s32 portStageRunning(void); /* front.c: current_menu == MENU_RUN_STAGE */
 
     if (!portStageRunning())
     {
         return 0;
     }
-    return portP1ControlsLive();   /* the pointer is player 1's, whoever ticked last */
+    return portP1ControlsLive() || portP1DeadHoldsPointer();   /* the pointer is player 1's, whoever ticked last */
 }
 
 
@@ -12803,7 +12802,7 @@ Gfx *bondviewRenderDebugBondView(Gfx *gdl)
     f32 ft4;
 
 #if defined(VERSION_EU)
-    if (bossGetStageNum() == LEVELID_CUBA)
+    if (portStageIsCredits())   /* PORT (player.c) */
     {
         if (cur_player_get_screen_setting() == SCREEN_SIZE_CINEMA)
         {
@@ -13727,6 +13726,10 @@ s32 portMpSpawnWithWeapon(void)
         return ITEM_UNARMED;
     }
     bondinvAddInvItem(set[0].itemID);
+    if (set[0].itemID == ITEM_REMOTEMINE)
+    {   /* the detonator comes with them, as on a pickup (propobj.c) - Random weapons rolls them (Murk 2026-12-17) */
+        bondinvAddInvItem(ITEM_TRIGGER);
+    }
     amount = (s32) get_ptr_item_statistics(set[0].itemID)->MagSize;
     if (amount < 1)
     {

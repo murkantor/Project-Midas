@@ -479,40 +479,15 @@ s32 portNameIsReserved(const char *out)
 
 static s32 profCleanName(const char *in, char *out, s32 n)
 {
-    s32 len = 0;
-    s32 i;
+    extern s32 portNameClean(const char *in, char *out, s32 n);   /* port_namelist.c */
 
-    while (*in == ' ')
+    if (!portNameClean(in, out, n))
     {
-        in++;
+        return 0;
     }
-    for (i = 0; in[i] != '\0' && len < n - 1; i++)
-    {
-        const char c = in[i];
-
-        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"'
-            || c == '<' || c == '>' || c == '|' || (unsigned char) c < 0x20)
-        {
-            continue;
-        }
-        out[len++] = c;
-    }
-    while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '.'))
-    {
-        len--;
-    }
-    out[len] = '\0';
     /* midas.ini's playerN_profile=none means NO profile, so a profile with that
      * name would be forgotten at the next launch */
-    if (strcmp(out, "none") == 0)
-    {
-        return 0;
-    }
-    if (portNameIsReserved(out))
-    {
-        return 0;
-    }
-    return len > 0;
+    return strcmp(out, "none") != 0;
 }
 
 /* AUTOSAVE: every frontend frame each active player's file is re-derived

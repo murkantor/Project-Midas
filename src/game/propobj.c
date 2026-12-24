@@ -9613,9 +9613,9 @@ void objExplode(ObjectRecord *obj, coord3d *target_pos, s32 playernum)
             ((PropDefHeaderRecord *)obj)->state &= ~PROPSTATE_10;
         }
 #if defined(VERSION_EU)
-        prop->timetoregen = 1000;
+        prop->timetoregen = portMpRegenTicks(1000);
 #else
-        prop->timetoregen = 1200;
+        prop->timetoregen = portMpRegenTicks(1200);   /* PORT: sooner in a full game (game_modes.c) */
 #endif
     }
 
@@ -11807,7 +11807,7 @@ TICKOP propPickupByPlayer(PropRecord *prop, bool showstring)
             {
                 bondinvAddInvItem(ITEM_TRIGGER);
             }
-            else if (wep->weaponnum == ITEM_TOKEN)
+            else if (wep->weaponnum == ITEM_TOKEN && !portModeFlagWeapon())   /* PORT: Allow Weapons keeps the gun up (game_modes.c) */
             {
                 currentPlayerEquipWeaponWrapper(GUNRIGHT, ITEM_TOKEN);
             }
@@ -12535,7 +12535,8 @@ WeaponObjRecord* weaponCreate(bool musthaveprop, bool musthavemodel, ModelFileHe
                 sp44 = i;
                 break;
             }
-        }  else if ((g_WeaponSlots[i].runtime_bitflags & RUNTIMEBITFLAG_HASPROJECTILE) == 0 && (g_WeaponSlots[i].state & PROPSTATE_RESPAWN) == 0)
+        }  else if ((g_WeaponSlots[i].runtime_bitflags & RUNTIMEBITFLAG_HASPROJECTILE) == 0 && (g_WeaponSlots[i].state & PROPSTATE_RESPAWN) == 0
+                    && !portModeKeepsObj(&g_WeaponSlots[i]))   /* PORT: not a mode's flag or base plate (game_modes.c) */
         {
             WeaponObjRecord* slot = &g_WeaponSlots[i];
             if (((slot->timer <= 0) && (slot->prop->parent == NULL))
@@ -16237,13 +16238,18 @@ void drop_inventory(void)
     chrSetWeaponFlag4(playerchr, GUNRIGHT);
     chrSetWeaponFlag4(playerchr, GUNLEFT);
 
+
     for (item = ITEM_FIST; item != ITEM_IDS_MAX; item++)
     {
         propid = getPropForHeldItem(item);
 
         /* (s32): gcc's unsigned enum PROP defeats a plain >= 0 for the
          * -1 sentinel (see bondview.c hand-init note) */
-        if (((s32) propid >= 0) && (bondinvHasInvItem(item) != 0))
+        if (((s32) propid >= 0) && (bondinvHasInvItem(item) != 0)
+            && !(portCoopActive() && item >= ITEM_BOMBCASE)   /* Co-Op keeps mission items (bondinvCoopKeep) */
+            && !(get_scenario() == SCENARIO_CTF && item == ITEM_TOKEN)   /* Capture the Flag: a dead carrier's flag goes home (game_modes.c), it is not dropped */
+            && !(get_scenario() == SCENARIO_CTF && item == ITEM_KNIFE && (bondinvHasInvItem(ITEM_TOKEN) || portModeCtfKnifeLent()))   /* nor the knife it was held as */
+            )
         {
             prop = something_with_generating_object(playerchr, propid, item, 0x20000000, NULL, NULL);
 

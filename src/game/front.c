@@ -629,6 +629,12 @@ struct mp_stage_playercount mp_player_counts[] = {
     {getStringID(LTITLE, TITLE_STR_58_2V2), 4, 4}, //"Team: 2 vs 2"
     {getStringID(LTITLE, TITLE_STR_59_3V1), 4, 4}, //"Team: 3 vs 1"
     {getStringID(LTITLE, TITLE_STR_60_2V1), 3, 3}  //"Team: 2 vs 1"
+    ,{0, 2, 4}  // SCENARIO_COOP: no lang string, portScenarioName draws "Co-Operative Mission"
+    ,{0, 2, 4}  // SCENARIO_HOTSEAT: no lang string, portScenarioName draws "Hotseat"
+    ,{0, 2, 4}  // SCENARIO_SWOPNPOP: no lang string, portScenarioName draws "Swop 'n' Pop"
+    ,{0, 2, 4}  // SCENARIO_KOTH: "King of the Hill"
+    ,{0, 2, 4}  // SCENARIO_PADS: "Pad Intentions"
+    ,{0, 2, 4}  // SCENARIO_CTF: "Capture the Flag"
 };
 
 /* PORT: room for a cart's longer arena list (Tournament Edition: 73 rows, read
@@ -1127,8 +1133,6 @@ Gfx *constructor_menu16_nocontrollers(Gfx *DL);
 Gfx *constructor_menu17_switchscreens(Gfx *DL);
 Gfx *constructor_menu18_displaycast(Gfx *DL);
 Gfx *constructor_menu19_spectrum(Gfx *DL);
-#ifndef TARGET_N64
-#endif
 void disable_all_switches(Model *arg0);
 void set_item_visibility_in_objinstance(Model* objinstance, s32 item, s32 mode);
 void set_cursor_to_stage_solo(LEVEL_SOLO_SEQUENCE level);
@@ -1136,6 +1140,7 @@ Gfx *display_aligned_white_text_to_screen(Gfx *dl, s32 arg1, s32 arg2, s32 halig
 void setCursorPOSforMode(int mode);
 void set_cursor_pos_difficulty(int difficulty);
 
+extern s32 portOnlineTestBuild(void);   /* port_options.c: GE_ONLINE_TEST, an open test build */
 // end forward declarations.
 
 
@@ -1784,6 +1789,11 @@ void interface_menu00_legalscreen(void)
         {
             frontChangeMenu(MENU_NO_CONTROLLERS, TRUE);
         }
+        else if (portSkipIntro())
+        {   /* Tweaks' Skip Intro (Murk 2026-12-18): no logos - the folders, as the GoldenEye logo leaves them */
+            is_first_time_on_main_menu = FALSE;
+            frontChangeMenu(MENU_FILE_SELECT, TRUE);
+        }
         else
         {
             frontChangeMenu(MENU_NINTENDO_LOGO, TRUE);
@@ -1793,6 +1803,11 @@ void interface_menu00_legalscreen(void)
     {
         if (!is_first_time_on_main_menu)
         {
+            frontChangeMenu(MENU_FILE_SELECT, TRUE);
+        }
+        else if (portSkipIntro())
+        {   /* Skip Intro: a press past the certificate goes to the folders too */
+            is_first_time_on_main_menu = FALSE;
             frontChangeMenu(MENU_FILE_SELECT, TRUE);
         }
         else
@@ -5839,12 +5854,10 @@ s32 get_mp_timelimit(void) {
 }
 
 s32 get_mp_pointlimit(void) {
-#ifndef TARGET_N64
   if (get_is_ramrom_flag() == 0)
   {
-      return (scenario == SCENARIO_YOLT || scenario == SCENARIO_TLD) ? 0 : port_mp_lim[PORT_LIM_KILLS];
+      return (scenario == SCENARIO_YOLT || scenario == SCENARIO_TLD || scenario == SCENARIO_COOP) ? 0 : port_mp_lim[PORT_LIM_KILLS];
   }
-#endif
   return multi_game_lengths[game_length].points;
 }
 
@@ -6001,10 +6014,20 @@ void init_mp_options_for_scenario(s32 numplayers)
 //********************************************************************************************************
 //MULTIPLAYER OPTIONS
 //********************************************************************************************************
+static s32 portMpOptOnline(void);   /* below */
+
 void init_menu0E_mpoptions(void)
 {
     int numplayers;
 
+    if (scenario == SCENARIO_HOTSEAT && !portMpOptOnline())
+    {   /* Hotseat is online only: a setup left on it (the session ended) is Normal's */
+        reset_mp_options_for_scenario(SCENARIO_NORMAL);
+    }
+    if (scenario == SCENARIO_COOP && portOnlineTestBuild())
+    {   /* an open test build has no Co-Op: a setup left on it (an older build's, a settings file's) is Normal's */
+        reset_mp_options_for_scenario(SCENARIO_NORMAL);
+    }
     tab_start_selected = FALSE;
     tab_next_selected = FALSE;
     tab_prev_selected = FALSE;
@@ -6014,15 +6037,10 @@ void init_menu0E_mpoptions(void)
 
     if (maybe_is_in_menu)
     {
-#ifdef TARGET_N64
-        sndApplyVolumeAllSfxSlot(0x7fff);
-        musicTrack1ApplySeqpVol(0x7fff);
-#else
         /* GLOBAL VOLUMES: vanilla forced both to full here, so the menus
          * ignored the player's setting - use the stored pair instead (options.c
          * portApplyGlobalVolumes). */
         portApplyGlobalVolumesHere();
-#endif
         g_musicXTrack1Fade = MUSIC_FADESTATE_UNSET;
         musicTrack1Play(M_FOLDERS);
         maybe_is_in_menu = FALSE;
@@ -6035,8 +6053,8 @@ void init_menu0E_mpoptions(void)
     }
 
     if (check_if_mp_stage_unlocked(MP_stage_selected) == FALSE)
-    {
-        MP_stage_selected = MP_STAGE_TEMPLE;
+    {   /* PORT: ...or Random, when the scenario closes Temple as well */
+        MP_stage_selected = check_if_mp_stage_unlocked(MP_STAGE_TEMPLE) ? MP_STAGE_TEMPLE : MP_STAGE_RANDOM;
     }
 
     highlight_players = FALSE;
@@ -6651,9 +6669,9 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   text = (u8 *) "Load / Save Settings\n";   /* where Gameplay Options was */
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
-  y = 0x119;
+  y = portMpOptOnline() ? PORT_MPOPT_LOADSAVE_Y : 0x119;   /* online: under Host Options */
   if (port_highlight_mpsettings) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,0x118,iStack28 + 0x3c,0x127,0x32);
+    DL = microcode_constructor_related_to_menus(DL,0x37,y - 1,iStack28 + 0x3c,y + 0xE,0x32);
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,0xFF,viGetX(),viGetY(),0,0);
 #undef PORT_MPROW_UP
@@ -6664,7 +6682,32 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   y = 0x8d - up3;
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,0xff,viGetX(),viGetY(),0,0);
 
-  text = langGet(multi_stage_setups[MP_stage_selected].folder_text_preset);
+  /* Co-Op: START picks a mission, so no arena is in play */
+  text = portCoopActive() ? (u8 *) "Mission Select\n" : langGet(multi_stage_setups[MP_stage_selected].folder_text_preset);
+  if (!portCoopActive())
+  {   /* the arena's version after its name: "Complex (M Bridge)" */
+      extern const char *portMpVerSuffix(void);
+      static char named[64];
+      const char *suffix = portMpVerSuffix();
+      s32 len;
+
+      if (MP_stage_selected == MP_STAGE_RANDOM && multi_stage_setups[MP_STAGE_RANDOM].stage_id < 0)
+      {   /* Random: named here (a cart's row may have no name), and no version of the last roll */
+          text = (u8 *) "Random\n";
+          suffix = "";
+      }
+
+      if (suffix[0] != '\0')
+      {
+          len = snprintf(named, sizeof(named) - 24, "%s", (char *) text);
+          while (len > 0 && (named[len - 1] == '\n' || named[len - 1] == ' '))
+          {
+              len--;
+          }
+          snprintf(named + len, sizeof(named) - len, "%s\n", suffix);
+          text = (u8 *) named;
+      }
+  }
   x = 0xa0;
   y = 0xa1 - up3;
   if (unlock_stage_select) {
@@ -6908,7 +6951,10 @@ void interface_menu0F_mpcharsel(void)
         }
         else if (player_has_selected_char[i] == 0)
         {
-            if (joyGetButtonsPressedThisFrame(i, L_JPAD|L_CBUTTONS)) // 0x202
+            if (portMpSelHeadInput(i))
+            {   /* the head row above the characters has the cursor: left / right were its own */
+            }
+            else if (joyGetButtonsPressedThisFrame(i, L_JPAD|L_CBUTTONS)) // 0x202
             {
                 if (mp_char_cur_select_player[i] > 0)
                 {
@@ -6927,11 +6973,15 @@ void interface_menu0F_mpcharsel(void)
                 if (get_players_who_have_selected_mp_char(portMpCharAt(mp_char_cur_select_player[i])) == 0)
                 {
                     player_char[i] = portMpCharAt(mp_char_cur_select_player[i]);
+                    portMpSelHeadCommit(i);
                     size_mp_select_image_player[i] = 1;
                     player_has_selected_char[i] = 1;
 
                     sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, DOOR_METAL_CLOSE2_SFX, NULL);
                 }
+            }
+            else if (portMpSelHeadFocus(i))
+            {   /* (A / B fell through to here from the head row: nothing for the stick) */
             }
             else if (joyGetStickXInRange(i, -2, 1) > 0)
             {
@@ -6988,14 +7038,12 @@ void interface_menu0F_mpcharsel(void)
     set_item_visibility_in_objinstance(walletinst[0], SW_BLANK, 1);
     frontUpdateControlStickPosition();
 
-#ifndef TARGET_N64
     if (portMpWaitScreenExitPressed(numplayers))
     {
         sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, DOOR_METAL_CLOSE2_SFX, NULL);
         frontChangeMenu(MENU_MP_OPTIONS, 0);
     }
     else
-#endif
     if (ready_players == numplayers)
     {
         frontChangeMenu(MENU_MP_OPTIONS, 0);
@@ -7366,7 +7414,7 @@ Gfx *constructor_menu0F_mpcharsel(Gfx *DL)
 
         panel_center_x = (panel_width >> 1) + panel_left;
 
-        if ((player_has_selected_char[playernum] == 0) && (size_mp_select_image_player[playernum] == 0))
+        if (!portMpSelHeadRowOn(playernum) && ((player_has_selected_char[playernum] == 0) && (size_mp_select_image_player[playernum] == 0)))
         {
             text = langGet(getStringID(LTITLE, TITLE_STR_85_SELECTCHARACTER));
             textMeasure(&select_char_height, &select_char_width, text, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
@@ -7376,17 +7424,14 @@ Gfx *constructor_menu0F_mpcharsel(Gfx *DL)
             DL = frontPrintText(DL, &select_char_x, &select_char_y, (s8 *) text, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
         }
         
-#ifndef TARGET_N64
-        text = portMpCharName(portMpCharAt(mp_char_cur_select_player[playernum]));
-#else
-        text = langGet(mp_chr_setup[mp_char_cur_select_player[playernum]].text_preset);
-#endif
+        text = (u8 *) portMpSelNameText(playernum);   /* the character, + the head picked on the row above */
         textMeasure(&name_height, &name_width, text, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
         portrait_y_base = panel_top;
         name_x = panel_center_x - (name_width >> 1);
         name_y = (portrait_y_base + 0x46) + 0x32;
         DL = microcode_constructor(DL);
         DL = frontPrintText(DL, &name_x, &name_y, (s8 *) text, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
+        DL = portMpSelHeadRowDraw(DL, playernum, panel_center_x, panel_top + 13);   /* the heads, above the characters */
         DL = frontRenderCharacterPortrait(DL, panel_left + 0xD, (panel_left + panel_width) - 0xE, panel_center_x - mp_char_select_scroll_offset[playernum], portrait_y_base + 0x46, portMpCharAt(mp_char_prev_select_player[playernum]), size_mp_select_image_player[playernum]);
 
         if (((player_has_selected_char[playernum] == 0) && (size_mp_select_image_player[playernum] == 0)) || (mp_char_prev_select_player[playernum] != mp_char_cur_select_player[playernum]))
@@ -10812,7 +10857,6 @@ void interface_menu15_cheat(void)
         {
             tab_prev_highlight = 1;
         }
-#ifndef TARGET_N64
         else if (frontCheckCursorOnStartTab())
         {
             tab_start_highlight = 1;
@@ -10829,19 +10873,18 @@ void interface_menu15_cheat(void)
                 }
             }
         }
-#endif
         else
         {
-            if (totalunlockedcheats >= 0xD)
+            if (totalunlockedcheats >= port_cheat_rows + 1)
             {
-                i = totalunlockedcheats - 0xD;
+                i = totalunlockedcheats - (port_cheat_rows + 1);
                 if ((s32) cursor_h_pos >= 0xDC)
                 {
                     for (; i >= 0; i--)
                     {
-                        if ((s32) cursor_v_pos >= (i * 0x14) + 0x35)
+                        if ((s32) cursor_v_pos >= (i * 0x14) + port_cheat_y0)
                         {
-                            cheathighlighted = i + 0xC;
+                            cheathighlighted = i + port_cheat_rows;
                             break;
                         }
                     }
@@ -10850,13 +10893,13 @@ void interface_menu15_cheat(void)
 
             if (cheathighlighted == 0)
             {
-                i = (totalunlockedcheats >= 0xD)
-                    ? 0xB
+                i = (totalunlockedcheats >= port_cheat_rows + 1)
+                    ? port_cheat_rows - 1
                     : totalunlockedcheats - 1;
 
                 for (; i >= 0; i--)
                 {
-                    if ((s32) cursor_v_pos >= (i * 0x14) + 0x35)
+                    if ((s32) cursor_v_pos >= (i * 0x14) + port_cheat_y0)
                     {
                         cheathighlighted = i;
                         break;
@@ -10872,13 +10915,11 @@ void interface_menu15_cheat(void)
         {
             tab_prev_selected = 1;
         }
-#ifndef TARGET_N64
         else if (tab_start_highlight != 0)
         {
             port_cheat_tab = !port_cheat_tab;
             cheathighlighted = 0;
         }
-#endif
         else
         {
             MP_menu_selected_option = 1;
@@ -10898,7 +10939,6 @@ void interface_menu15_cheat(void)
     set_item_visibility_in_objinstance(walletinst[0], SW_CLASSIFIED, 1);
     frontUpdateControlStickPosition();
 
-#ifndef TARGET_N64
     if (tab_prev_selected && port_cheat_tab)
     {   /* backing out of the PORT list returns to Rare's list */
         port_cheat_tab = FALSE;
@@ -10906,7 +10946,6 @@ void interface_menu15_cheat(void)
         cheathighlighted = 0;
         return;
     }
-#endif
 
     if (tab_prev_selected)
     {
@@ -10917,19 +10956,20 @@ void interface_menu15_cheat(void)
 
     if (MP_menu_selected_option)
     {
-#ifndef TARGET_N64
     if (port_cheat_tab)
     {
         i = port_cheat_ids[cheathighlighted];
         g_CheatActivated[i] = 1 - g_CheatActivated[i];
         return;
     }
-#endif
     i = arrayUnlockedCheats[cheathighlighted];
+    if (port_cheat_row_locked[cheathighlighted])
+    {
+        return;   /* a locked cheat (Cheat Hints) has nothing to switch */
+    }
         g_CheatActivated[i] = 1 - g_CheatActivated[i];
     }
 }
-
 
 
 // Address 0x7F017F5C NTSC
@@ -10956,47 +10996,48 @@ Gfx * constructor_menu15_cheat(Gfx *DL)
     DL = frontSetupMenuBackground(DL);
     DL = microcode_constructor(DL);
 
-#ifndef TARGET_N64
     if (port_cheat_tab)
     {   /* Rare's first column, as drawn below */
         for (var_fp = 0; var_fp < PORT_CHEAT_COUNT; var_fp++)
         {
-            const s32 on = g_CheatActivated[port_cheat_ids[var_fp]];
-
-            temp_v0 = (u8 *) portCheatName(var_fp);
-            textMeasure(&sp80, &sp7C, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
-            sp88 = 0x37;
-            sp84 = (var_fp * 0x14) + 0x35;
-            if ((var_fp == cheathighlighted) && !frontCheckCursorOnPreviousTab() && !frontCheckCursorOnStartTab())
-            {
-                DL = microcode_constructor_related_to_menus(DL, sp88 - 2, sp84 - 1, sp88 + sp7C + 5, sp84 + 0xE, 0x32);
-            }
-            DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
-
-            temp_v0 = langGet(on ? getStringID(LTITLE, TITLE_STR_115_ON) : getStringID(LTITLE, TITLE_STR_116_OFF));
-            sp88 = 0xB3;
-            sp84 = (var_fp * 0x14) + 0x35;
-            DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, on ? 0xA00000FF : 0xFF, viGetX(), viGetY(), 0, 0);
+            DL = portCheatDrawLine(DL, 0, var_fp, portCheatName(var_fp), g_CheatActivated[port_cheat_ids[var_fp]],
+                                   (var_fp == cheathighlighted) && !frontCheckCursorOnPreviousTab() && !frontCheckCursorOnStartTab());
         }
+        DL = portSheetDrawHeading(DL, "PORT CHEATS\n", NULL);
         DL = portAddTopTabText(DL, "CHEATS\n");
         DL = frontAddPreviousTabText(DL);
         DL = frontDrawCursor(DL);
         return DL;
     }
-#endif
+    if (port_cheat_y0 >= 0x35)
+    {   /* Rare's list from its own line: the title line above it is free (a cart that starts higher keeps it) */
+        DL = portSheetDrawHeading(DL, "CHEATS\n", NULL);
+    }
 
-    for (var_fp = 0; var_fp < ((totalunlockedcheats >= 0xD) ? 0xC : totalunlockedcheats); var_fp++)
+    for (var_fp = 0; var_fp < ((totalunlockedcheats >= port_cheat_rows + 1) ? port_cheat_rows : totalunlockedcheats); var_fp++)
     {
         temp_v0 = cheatGetMenuTextPointer(arrayUnlockedCheats[var_fp]);
+        if (port_cheat_row_locked[var_fp])
+        {   /* CHEAT HINTS: a locked cheat keeps its name hidden (Murk 2026-11-01) */
+            temp_v0 = (u8 *) "??????????\n";
+        }
         textMeasure(&sp80, &sp7C, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
         sp88 = 0x37;
-        sp84 = (var_fp * 0x14) + 0x35;
+        sp84 = (var_fp * 0x14) + port_cheat_y0;
         if ((var_fp == cheathighlighted) && (frontCheckCursorOnPreviousTab() == 0))
         {
             DL = microcode_constructor_related_to_menus(DL, sp88 - 2, sp84 - 1, sp88 + sp7C + 5, sp84 + 0xE, 0x32);
         }
 
+        if (port_cheat_row_locked[var_fp])
+        {   /* CHEAT HINTS: a locked cheat, greyed, "N/A" for its value */
+            DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0x80, viGetX(), viGetY(), 0, 0);
+            sp88 = 0xB3;
+            sp84 = (var_fp * 0x14) + port_cheat_y0;
+            DL = frontPrintText(DL, &sp88, &sp84, (u8 *) "N/A\n", ptrFontZurichBoldChars, ptrFontZurichBold, 0x80, viGetX(), viGetY(), 0, 0);
+            continue;
+        }
         DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
 
         strID  = (g_CheatActivated[arrayUnlockedCheats[var_fp]]) ? getStringID(LTITLE, TITLE_STR_115_ON) : getStringID(LTITLE, TITLE_STR_116_OFF);
@@ -11004,42 +11045,72 @@ Gfx * constructor_menu15_cheat(Gfx *DL)
         textMeasure(&sp80, &sp7C, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
         sp88 = 0xB3;
-        sp84 = (var_fp * 0x14) + 0x35;
+        sp84 = (var_fp * 0x14) + port_cheat_y0;
 
         DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, (g_CheatActivated[arrayUnlockedCheats[var_fp]]) ? 0xA00000FF : 0xFF, viGetX(), viGetY(), 0, 0);
     }
 
-    if (totalunlockedcheats >= 0xd)
+    if (totalunlockedcheats >= port_cheat_rows + 1)
     {
-        for (var_fp = 0; var_fp < (totalunlockedcheats - 0xC); var_fp++)
+        for (var_fp = 0; var_fp < (totalunlockedcheats - port_cheat_rows); var_fp++)
         {
-            temp_v0 = cheatGetMenuTextPointer(arrayUnlockedCheats[var_fp + 12]);
+            temp_v0 = cheatGetMenuTextPointer(arrayUnlockedCheats[var_fp + port_cheat_rows]);
+            if (port_cheat_row_locked[var_fp + port_cheat_rows])
+            {   /* CHEAT HINTS: a locked cheat keeps its name hidden (Murk 2026-11-01) */
+                temp_v0 = (u8 *) "??????????\n";
+            }
             textMeasure(&sp80, &sp7C, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
             sp88 = 0xDC;
-            sp84 = (var_fp * 0x14) + 0x35;
-            if ((var_fp + 0xc == cheathighlighted) && (frontCheckCursorOnPreviousTab() == 0))
+            sp84 = (var_fp * 0x14) + port_cheat_y0;
+            if ((var_fp + port_cheat_rows == cheathighlighted) && (frontCheckCursorOnPreviousTab() == 0))
             {
                 DL = microcode_constructor_related_to_menus(DL, sp88 - 2, sp84 - 1, sp88 + sp7C + 5, sp84 + 0xE, 0x32);
             }
 
+            if (port_cheat_row_locked[var_fp + port_cheat_rows])
+            {   /* CHEAT HINTS: as the first column */
+                DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0x80, viGetX(), viGetY(), 0, 0);
+                sp88 = 0x158;
+                sp84 = (var_fp * 0x14) + port_cheat_y0;
+                DL = frontPrintText(DL, &sp88, &sp84, (u8 *) "N/A\n", ptrFontZurichBoldChars, ptrFontZurichBold, 0x80, viGetX(), viGetY(), 0, 0);
+                continue;
+            }
             DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
 
-            strID  = (g_CheatActivated[arrayUnlockedCheats[var_fp + 12]]) ? getStringID(LTITLE, TITLE_STR_115_ON) : getStringID(LTITLE, TITLE_STR_116_OFF);
+            strID  = (g_CheatActivated[arrayUnlockedCheats[var_fp + port_cheat_rows]]) ? getStringID(LTITLE, TITLE_STR_115_ON) : getStringID(LTITLE, TITLE_STR_116_OFF);
             temp_v0 = langGet(strID);
             textMeasure(&sp80, &sp7C, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
             sp88 = 0x158;
-            sp84 = (var_fp * 0x14) + 0x35;
-            strID = (g_CheatActivated[arrayUnlockedCheats[var_fp + 12]]) ? 0xA00000FF : 0xFF;
+            sp84 = (var_fp * 0x14) + port_cheat_y0;
+            strID = (g_CheatActivated[arrayUnlockedCheats[var_fp + port_cheat_rows]]) ? 0xA00000FF : 0xFF;
 
             DL = frontPrintText(DL, &sp88, &sp84, temp_v0, ptrFontZurichBoldChars, ptrFontZurichBold, strID, viGetX(), viGetY(), 0, 0);
         }
     }
 
-#ifndef TARGET_N64
+    {   /* CHEAT HINTS: the highlighted cheat's condition in the sheets' help box */
+        if (portCheatHints() && cheathighlighted >= 0 && cheathighlighted < totalunlockedcheats
+            && !frontCheckCursorOnPreviousTab() && !frontCheckCursorOnStartTab())
+        {
+            const char *hint = portCheatHint((s32) arrayUnlockedCheats[cheathighlighted],
+                                             port_cheat_row_locked[cheathighlighted]);
+
+            if (hint[0] != '\0')
+            {
+                char line[110];
+                s32 x = PORT_SHEET_LABEL_X;
+                s32 y = (PORT_SHEET_HELP_Y0 + PORT_SHEET_HELP_Y1) / 2 - 7;
+
+                DL = portSheetDrawPanel(DL, PORT_SHEET_HELP_X0, PORT_SHEET_HELP_Y0, PORT_SHEET_HELP_X1, PORT_SHEET_HELP_Y1, 2.0f);
+                snprintf(line, sizeof(line), "%s\n", hint);
+                DL = frontPrintText(DL, &x, &y, line, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF,
+                                    viGetX(), viGetY(), 0, 0);
+            }
+        }
+    }
     DL = portAddTopTabText(DL, "PORT\n");
-#endif
     DL = frontAddPreviousTabText(DL);
 
     DL = frontDrawCursor(DL);
