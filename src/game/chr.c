@@ -4546,16 +4546,16 @@ void chrHandleBulletHit(struct ShotData *shot, struct BulletHit *bhit)
     matrix_4x4_set_inverse_rotation_and_translation(mtx, &invmtx);
     mtx4TransformVecInPlace(&invmtx, &jointpos);
 
-    // Add paintball check for random blood colours
+    // Create a blood stain at the impact point (PR #114: the Paintball cheat
+    // may colour it at random - [display] random_blood).
     if (!cheatIsActive(CHEAT_PAINTBALL))
     {
-        // Create a blood stain at the impact point.
         chrCreateBloodStain(bhit->model, bhit->hitpart, bhit->node, &jointpos);
     }
-    else{
+    else
+    {
         chrCreateBloodStainRandom(bhit->model, bhit->hitpart, bhit->node, &jointpos);
     }
-
 }
 
 

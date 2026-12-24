@@ -120,6 +120,7 @@ u32 D_80032464[] ={0x7530, 0x7530};
 
 
 //D:8003246C
+//D:8003246C
 CartridgeModelFileRecord ejected_cartridge[] = {
 	{&cartridge_header, "GcartridgeZ"},
 	{&cartrifle_header, "GcartrifleZ"},

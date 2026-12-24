@@ -684,6 +684,7 @@ u16 mBtnCheatUnlockAllGuns[] = {
 /**
  * Address 0x8003F80C.
  */
+//D:8003F80C
 CheatInfo g_CheatInfo[] = {
     {          CHEAT_EXTRA_MP_CHARS,  0xA, 0, 0, mBtnCheatExtraMPChars,                                                        0, 0,  /* 0x31 */                     CHEAT_MASK_GLOBAL | CHEAT_MASK_SHOW_TEXT | CHEAT_MASK_MENUS},
     {           CHEAT_INVINCIBILITY,  0xA, 0, 0, mBtnCheatInvincibility,       getStringID(LMISC, MISC_STR_00_INVINCIBLE       ), 0,  /* 0x06 */                                                         CHEAT_MASK_MPGAME | CHEAT_MASK_SPGAME},
@@ -761,11 +762,9 @@ CheatInfo g_CheatInfo[] = {
     {           CHEAT_UNLOCK_CRADLE,  0xA, 0, 0, mBtnCheatCradle,                             0, 0,  /* 0x11 */ CHEAT_MASK_SHOW_TEXT | CHEAT_MASK_MENUS}, //at mission select
     {            CHEAT_UNLOCK_AZTEK,  0xA, 0, 0, mBtnCheatAztek,                              0, 0,  /* 0x11 */ CHEAT_MASK_SHOW_TEXT | CHEAT_MASK_MENUS}, //at mission select
     {            CHEAT_UNLOCK_EGYPT,  0xA, 0, 0, mBtnCheatEgypt,                              0, 0,  /* 0x11 */ CHEAT_MASK_SHOW_TEXT | CHEAT_MASK_MENUS}, //at mission select
-#ifndef TARGET_N64
     {      CHEAT_PORT_SNIPER_ROCKET,    0, 0, 0,                0,                                                             0, 0,  /* 0x12 */                                         CHEAT_MASK_SHOW_TEXT |                     CHEAT_MASK_SPGAME},
     {           CHEAT_PORT_ENEMY_FF,    0, 0, 0,                0,                                                             0, 0,  /* 0x62 */ CHEAT_MASK_TOGGLE | CHEAT_MASK_GLOBAL |                                     CHEAT_MASK_SPGAME},
     {       CHEAT_PORT_UNLOCK_DOORS,    0, 0, 0,                0,                                                             0, 0,  /* 0x62 */ CHEAT_MASK_TOGGLE | CHEAT_MASK_GLOBAL |                                     CHEAT_MASK_SPGAME},
-#endif
     {0}
 };
 

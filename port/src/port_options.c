@@ -160,7 +160,7 @@ static const s32 sDeadzoneVals[] = {
 };
 static const s32 sTriggerVals[] = {
     0, 328, 655, 983, 1311, 1638, 1966, 2294, 2621, 2949,
-    3277, 4915, 6553, 8192, 9830, 11468, 13107, 14745, 16384
+    3276, 4915, 6553, 8192, 9830, 11468, 13107, 14745, 16384   /* 3276 = the shipped default (input_pc.c s_OptTrigThreshold): it must be a row */
 };
 static const char *const sPctText[] = {
     "0%\n", "1%\n", "2%\n", "3%\n", "4%\n", "5%\n", "6%\n", "7%\n", "8%\n", "9%\n",
@@ -1287,7 +1287,10 @@ s32 portOptSetIni(s32 i, const char *text)
         {
             return 0;
         }
-        v /= 10; /* enums are whole numbers */
+        if (!enumIniTenths(o))
+        {
+            v /= 10; /* enums are whole numbers */
+        }
         break;
 
     case KIND_TENTHS:
@@ -1792,6 +1795,10 @@ static void classicPartChanged(const char *key, s32 on)
     s32 p, i;
     s32 aa;
 
+    if (strncmp(key, "classic_", 8) != 0)
+    {
+        return;   /* every part key (sClassicPartKeys) starts with it: optSet calls this for every key */
+    }
     for (p = 0; p < PORTCLASSIC_COUNT; p++)
     {
         if (strcmp(key, sClassicPartKeys[p]) == 0)

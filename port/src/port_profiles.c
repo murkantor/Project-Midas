@@ -379,6 +379,8 @@ s32 portProfileDelete(s32 player, const char *name)
     }
     if (player >= 0 && player < PROFILE_PLAYERS && profSeatOf(name, -1) == player)
     {
+        extern void portProfileClear(s32 player);   /* below */
+
         portProfileClear(player);
     }
     if (remove(profPath(name)) != 0)

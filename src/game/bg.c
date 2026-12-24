@@ -198,7 +198,7 @@ u8 D_800443C4[PORTMAX] = {
 #define PORT_LEVELS_CAP 128
 s32 port_level_count = STAGES_MAX;
 //D:8004448C
-struct levelentry levelinfotable[] = {
+struct levelentry levelinfotable[PORT_LEVELS_CAP] = {
 /*  levelID;            bg_seg_filename;        bg_stan_filename;      levelscale;  visibility; unknownfloat;*/
     {LEVELID_BUNKER1,  "bg/bg_sev_all_p.seg",  "Tbg_sev_all_p_stanZ",  0.53931433,  1.0,        23.148148},
     {LEVELID_SILO,     "bg/bg_silo_all_p.seg", "Tbg_silo_all_p_stanZ", 0.47256002,  1.0,        29.069},
@@ -2385,18 +2385,14 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
 
     cache = &table_for_portals[portalnum];
 
-#ifndef TARGET_N64
     { /* GE_ALLROOMS=1 debug: treat every portal as fully visible (full-screen
        * bbox, no projection/far/behind tests) so the room walk reaches
        * everything; combine with GE_FARX to lift the room z-cull. Separates
        * "room culled" from "geometry absent". */
-        extern char *getenv(const char *);
         static s32 allrooms = -1;
-        if (allrooms < 0)
-        {
-            allrooms = getenv("GE_ALLROOMS") != NULL;
-        }
-        if (allrooms)
+        portEnvSet("GE_ALLROOMS", &allrooms);
+#define specmenuFreePass() 0
+        if (allrooms || specmenuFreePass())
         {
             bbox->min.x = g_CurrentPlayer->screensize.min.x;
             bbox->min.y = g_CurrentPlayer->screensize.min.y;
@@ -2405,7 +2401,6 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
             return 1;
         }
     }
-#endif
 
     if (cache->count >= 0)
     {
@@ -2425,11 +2420,9 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
         pointcount += sub_GAME_7F0B5528(portalnum, -scale, &points[pointcount]);
     }
 
-#ifndef TARGET_N64
     { /* GE_PORTALPTS=<n> (diag): once per second, portal
        * n's raw corner WORLD points, their view-space z, and each in-front
        * point's screen projection - is the projected box faithful? */
-        extern char *getenv(const char *);
         static s32 want = -2;
         if (want == -2) { const char *e = getenv("GE_PORTALPTS"); want = (e && e[0]) ? (s32) atol(e) : -1; }
         if (want == portalnum && (g_GlobalTimer % 60) == 0)
@@ -2458,15 +2451,12 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
             }
         }
     }
-#endif
 
     onscreencount = 0;
     i = 0;
 
-#ifndef TARGET_N64
     {
         s32 behindcount = 0;
-#endif
 
     if (pointcount > 0)
     {
@@ -2508,12 +2498,10 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
 
             onscreencount++;
             }
-#ifndef TARGET_N64
             else
             {
                 behindcount++;
             }
-#endif
 
         i++;
         j++;
@@ -2537,7 +2525,6 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
             bounds.max.x = g_CurrentPlayer->screensize.max.x;
             bounds.max.y = g_CurrentPlayer->screensize.max.y;
         }
-#ifndef TARGET_N64
         else if (behindcount > 0)
         {
             /* Vanilla bug fix: a portal crossing the camera plane builds its rect
@@ -2545,9 +2532,6 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
              * scissored off; use the full view when the box already reaches the
              * screen. Not during demo playback, because this rect gates portal
              * descent and a bigger one would desync the recorded RNG stream. */
-            extern char *getenv(const char *);
-            extern s32 get_is_ramrom_flag(void);
-            extern s32 bgRectIntersect(struct bbox2d *a, struct bbox2d *b);
             static s32 off = -1;
             bbox2d vis;
 
@@ -2564,12 +2548,9 @@ s32 sub_GAME_7F0B5864(s32 portalnum, bbox2d *bbox)
                 bounds.max.y = g_CurrentPlayer->screensize.max.y;
             }
         }
-#endif
     }
 
-#ifndef TARGET_N64
     }
-#endif
 
     bbox->min.x = bounds.min.x;
     bbox->min.y = bounds.min.y;

@@ -6729,18 +6729,25 @@ static f32 sPortLookAheadHold[MAX_PLAYER_COUNT]; /* per player: 60 Hz fields wal
  * console's fixed port, or none past the last slot. */
 s32 portSecondRumbleIndex(s32 pn)
 {
-    extern s32 portInputSecondPadIndex(s32 playernum, s32 fam);
-    s32 second = portInputSecondPadIndex(pn, cur_player_get_control_type() - CONTROLLER_CONFIG_PLENTY);
+    s32 second;
+
+    const s32 sl = portPlayerSettingsSlot(pn);   /* this machine's player for the seat (offline: pn) */
+
+    if (sl < 0)
+    {
+        return -1;   /* online: a remote seat's second pad is on its owner's machine */
+    }
+    second = portInputSecondPadIndex(sl, cur_player_get_control_type() - CONTROLLER_CONFIG_PLENTY);
 
     if (second >= 0)
     {
         return (second < MAXCONTROLLERS) ? second : -1;
     }
-    if (portJoyTwinStickCapable(pn) || pn + getPlayerCount() >= MAXCONTROLLERS)
+    if (portJoyTwinStickCapable(sl) || sl + getPlayerCount() >= MAXCONTROLLERS)
     {
         return -1;
     }
-    return pn + getPlayerCount();
+    return sl + getPlayerCount();
 }
 
 s32 portTankTurretWeaponHeld(void)
@@ -13454,16 +13461,12 @@ void portCoopWatchHoldRoot(Model *model, union ModelRwData *rw)
  */
 s32 portMpSpawnWithWeapon(void)
 {
-    extern s32 portMpSpawnWeapon(void); /* video.c; weak 0 headless */
-    extern s32 get_is_ramrom_flag(void);
-    extern void give_cur_player_ammo(s32 ammo_type, s32 ammo_amount);
-    extern s32 get_max_ammo_for_type(s32 type);
     struct s_mp_weapon_set *set;
     s32 amount;
     s32 max;
 
-    if (getPlayerCount() < 2 || !portMpSpawnWeapon() || get_is_ramrom_flag() != 0)
-    {
+    if (!portMultiRegime() || portCoopActive() || !portMpSpawnWeapon() || get_is_ramrom_flag() != 0)
+    {   /* never in Co-Op (Murk 2026-12-04): a mission arms its own Bond */
         return ITEM_UNARMED;
     }
     set = getPtrMPWeaponSetData();

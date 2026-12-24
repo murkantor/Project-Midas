@@ -617,12 +617,12 @@ RareALSeqBankFile *g_musicDataTable;
 /**
  * Length of music track after uncompressed.
  */
-u16 g_musicTrackLength[NUM_MUSIC_TRACKS + 1];
+u16 g_musicTrackLength[PORT_MUSIC_TRACKS_CAP + 1];
 
 /**
  * ROM lengths for music tracks. This is 1172 compressed length.
  */
-u16 g_musicTrackCompressedLength[NUM_MUSIC_TRACKS];
+u16 g_musicTrackCompressedLength[PORT_MUSIC_TRACKS_CAP];
 
 
 s16 g_musicUnused80063836;
@@ -724,13 +724,6 @@ s16 *g_sndSfxSlotVolume;
  */
 u16 *g_sndSfxSlotNaturalVolume;
 
-#ifdef TARGET_N64
-extern u32 _sfxtblSegmentRomStart;
-extern u32 _sfxctlSegmentRomStart;
-extern u32 _instrumentstblSegmentRomStart;
-extern u32 _instrumentsctlSegmentRomStart;
-extern u32 _musicsampletblSegmentRomStart;
-#else
 /* PORT: the five segments are pointer variables (port/src/segments.c) that
  * romdata.c points at the user's ROM data. `&_xxx` in the vanilla code below
  * expands to the pointer value, so the bodies stay untouched. */
@@ -744,7 +737,6 @@ extern u8 *port_musicsampletblSegmentRomStart;
 #define _instrumentstblSegmentRomStart (*port_instrumentstblSegmentRomStart)
 #define _instrumentsctlSegmentRomStart (*port_instrumentsctlSegmentRomStart)
 #define _musicsampletblSegmentRomStart (*port_musicsampletblSegmentRomStart)
-#endif
 
 /**
  * 75F0	700069F0

@@ -3,7 +3,7 @@ PROJECT MIDAS - midas.ini HELP
 
 midas.ini is the settings file for Project Midas. It sits next to the game
 executable and holds plain key=value lines in the sections [input],
-[display] and an optional [data]. It has no comments; this file explains
+[display], [audio] and the optional [data]. It has no comments; this file explains
 the keys. Keyboard and mouse binds are kept separately, in
 Data/Devices/kbm.gedevice (see the last section).
 
@@ -32,11 +32,35 @@ Data/Devices/kbm.gedevice (see the last section).
   mouse_sens_x        | 2.5     | Look speed, left-right (higher = faster)
   mouse_sens_y        | 2.5     | Look speed, up-down
   mouse_sens_aim      | 1.0     | Crosshair speed while aiming only
-  Player 1
-  p1_hybrid           | 1       | 1 = keyboard, mouse and player 1's pad all
-                      |         | drive player 1 together. 0 = a pad that
-                      |         | owns player 1 mutes keyboard and mouse
+  mouse_accel         | 0       | Mouse acceleration: 0 off, 1 low,
+                      |         | 2 medium, 3 high
+  console_key         | Grave   | Key that opens the console, by SDL key
+                      |         | name (e.g. F2); it cannot also be bound
+  P1
+  p1_hybrid           | 1       | 1 = keyboard, mouse and P1's pad all
+                      |         | drive P1 together. 0 = a pad that
+                      |         | owns P1 mutes keyboard and mouse
                       |         | during play (menus still take the keyboard)
+  Split screen (P2-P4 on their own keyboard and mouse, no ini key)
+                      |         | On a player's Control tab, the Input Device
+                      |         | row: press a key on a SECOND keyboard, then
+                      |         | move the mouse that goes with it. Saved by
+                      |         | name in Data/Devices/kbm2.gedevice (kbm3,
+                      |         | kbm4); a [binds] section there overrides
+                      |         | that player's keyboard binds (hand-edited).
+                      |         | Windows: works as is (raw keyboard input is
+                      |         | turned on while a second keyboard is
+                      |         | assigned). Linux: mice only, with
+                      |         | [display] video_driver=x11 (SDL's X11 keys
+                      |         | carry no keyboard id, so the armed row
+                      |         | takes a click on the player's own mouse
+                      |         | instead of a key); Wayland and the
+                      |         | Steam Deck's gamescope see one keyboard and
+                      |         | one mouse only. P1 keeps the merged
+                      |         | state, and never loses its own keyboard to
+                      |         | the row; assigning a pad to the player, or
+                      |         | P1 picking "keyboard", gives the
+                      |         | devices back
   detonate_use_reload | 1       | With remote mines in hand, use and reload
                       |         | pressed together detonate them
   shoot_next_prev     | 1       | Hold next weapon (or next gadget) and tap
@@ -44,10 +68,16 @@ Data/Devices/kbm.gedevice (see the last section).
   no_aim_crouch       | 0       | 1 = aiming and pushing down (stick, C-down,
                       |         | D-down or the back key) no longer crouches.
                       |         | The crouch binds still work
+  cutscene_actions    | 0       | 1 = shoot, use and weapon swap work during
+                      |         | the intro cameras, as the 2.x styles'
+                      |         | second pad did; they no longer skip it.
+                      |         | Bond starts the intro unarmed: swap first
   Controllers
   pads                | 4       | N64 pads reported connected (1 to 4)
   rumble              | 1       | Vibration on or off
   deadzone            | 4096    | Stick deadzone, 0 to 32767
+  deadzone_outer      | 1966    | Move stick: the last stretch (of 32768)
+                      |         | that counts as full speed; 0 = none
   trigger_threshold   | 3276    | Trigger pull that counts as pressed (~10%)
   stick_scale         | 1.0     | Extra stick sensitivity multiplier
   pad1..pad4          | auto    | Controller for each N64 slot: auto (connect
@@ -60,6 +90,12 @@ Data/Devices/kbm.gedevice (see the last section).
                       |         | because it can freeze startup under Steam
   hidapi, wgi, xinput | 1       | Other controller backend switches. Change
                       |         | only to work around a driver problem
+  hidapi_steam        | 0       | 1 = SDL reads a Steam Controller itself
+                      |         | (gyro, trackpads, haptics). Turn Steam
+                      |         | Input off for the game first. SDL 3.2
+                      |         | documents it for Bluetooth Steam
+                      |         | Controllers. Takes effect at the next
+                      |         | start
   show_input          | 0       | 1 = show live stick X/Y on screen (testing)
   background_input    | 0       | 1 = controllers keep working while the
                       |         | game window is not focused. Keyboard and
@@ -86,8 +122,66 @@ Per-controller keys, written as pad1_... to pad4_... (padN_ below):
                                   Written by the binding screens.
   padN_style, padN_inputmode, padN_layout, padN_layout_user, padN_calib
                                   Control style, mode, layout and stick
-                                  calibration. Set from the menus and
-                                  launcher; leave them alone.
+                                  calibration. Set from the menus;
+                                  leave them alone.
+  padN_sdl3_labels=1              Written with the bindings: the Switch
+                                  Pro / Joy-Con face buttons in them are
+                                  SDL3's raw indices. A map saved by an
+                                  older (SDL2) build lacks it and has its
+                                  A/B and X/Y swapped once when such a pad
+                                  opens. Leave it alone.
+  Gyro aiming (DualShock 4, DualSense, Switch Pro, Joy-Con; needs hidapi=1;
+  Xbox pads have no gyro). Tilting the pad turns the view like a mouse.
+  In game: Options > Control > player > Gyro Aiming (pads with a gyro).
+  padN_gyro=off               off = no gyro (default). always = on in play
+                                  (1, on, true, yes too). aim = only while
+                                  aiming. hold = only while the gyro button
+                                  is held.
+  padN_gyro_button            Pad token (b3, a4+, h0u) of the hold button;
+                                  empty = that pad's Aim button.
+  padN_gyro_sens_x=2.0,       Degrees of view per degree of pad, left-right
+  padN_gyro_sens_y=2.0        and up-down (1.0 to 4.0 are typical).
+  padN_gyro_invert_y=0        1 = tilting the pad up looks down.
+  padN_gyro_space=yaw         yaw = turning the pad turns the view. local =
+                                  rolling it (steering-wheel style) does too.
+  padN_gyro_deadzone=1.5      Pad rates under this (degrees per second) are
+                                  ignored, so a resting pad does not drift.
+  padN_gyro_bias              Written by the game: the pad's resting rate,
+                                  measured over the first still second after
+                                  it connects (or on the gyro_recenter bind).
+  Pad extras (2026-10-30; each only on a pad SDL says has the feature, and
+  each has a row on that pad's Controller page when it does).
+  padN_led=auto               auto = the light bar / player lights show the
+                                  player: 1 blue, 2 red, 3 green, 4 yellow,
+                                  the team's red or blue in a team match,
+                                  dimmed while that player is paused or dead.
+                                  off = lights off. health = green at full
+                                  health through yellow to red. custom = the
+                                  color in padN_led_color.
+  padN_led_color=             custom's color: blue, red, green, yellow,
+                                  white, purple, cyan, orange or pink. Empty
+                                  = the player's own color.
+  padN_rumble_strength=75     Rumble motor strength, 0-100 percent of the
+                                  pad's range (75 = the original strength).
+  padN_trigger_rumble=60      Right-trigger rumble per shot on pads with
+                                  impulse triggers (Xbox One / Series), 0-100
+                                  percent. Pistols tap, automatics hum,
+                                  shotguns and launchers kick. Off with
+                                  rumble=0 or padN_rumble=0.
+  padN_adaptive_triggers=1    DualSense: the right trigger's resistance
+                                  follows the gun (firm for pistols, a break
+                                  for single shots, a buzz for automatics),
+                                  free in menus, pause and death. 0 = off.
+  padN_adaptive_strength=100  DualSense resistance strength, 0-100 percent.
+  padN_touchpad=off           DualShock 4 / DualSense / Steam touchpads.
+                                  look = a finger turns the view like the
+                                  mouse. cursor = it moves the menu cursor
+                                  (P1 only).
+  padN_touch_sens=1.0         Touchpad speed: at 1.0 a full-width swipe
+                                  turns 120 degrees, or crosses the window.
+  The pad's battery shows beside Input Device on the player page and on the
+  watch's controller page; a pad at 10% or less on battery logs and shows a
+  one-time warning.
 
 Retired keys (ignored): mouse_mode, right_stick_c, twin_stick, always_walk,
 padN_stickmode.
@@ -105,6 +199,25 @@ padN_stickmode.
   window_x, window_y, |            | Last window position and monitor. The
   window_display      |            | game writes them on exit. Delete to
                       |            | reset
+  mp_window2_x, _y,   |            | P2's own window (mp_player_windows):
+  _w, _h, _display,   |            | position, size, monitor and 1 = borderless
+  _fullscreen         |            | fullscreen on that monitor; mp_window3_*
+                      |            | and mp_window4_* likewise. Written on exit
+                      |            | when a window moved. Delete to reset.
+                      |            | Wayland ignores positions
+  video_driver        | (empty)    | Linux: the SDL video driver, e.g. x11.
+                      |            | Split-screen mice need x11 (Wayland
+                      |            | merges every keyboard and mouse into
+                      |            | one; x11 tells mice apart, not
+                      |            | keyboards). Empty = SDL's choice
+                      |            | (Wayland first where present), except
+                      |            | x11 when Player Windows is on or a
+                      |            | P2-P4 owns a keyboard/mouse and
+                      |            | DISPLAY is set; the log says which and
+                      |            | why. A driver this system lacks (x11 on
+                      |            | Windows, a typo) is logged and
+                      |            | ignored; one that fails to start
+                      |            | falls back to SDL's choice
   fullscreen          | fullscreen | windowed, fullscreen (borderless window
                       |            | over the display) or exclusive (true
                       |            | fullscreen). 0 and 1 also work
@@ -125,9 +238,27 @@ padN_stickmode.
                       |            | the tick rate
   tickhz              | (derived)  | Worked out from maxfps and rewritten by
                       |            | the game. Do not edit; change maxfps
-  vsync               | 1          | 0 = never wait for vblank (tearing)
+  vsync               | 1          | 0 = never wait for vblank (tearing).
+                      |            | 1 = wait (no tearing). 2 = adaptive:
+                      |            | waits, but a late frame shows at once
+                      |            | (OpenGL; the Vulkan renderer uses
+                      |            | mailbox). 3 = VRR for G-Sync /
+                      |            | FreeSync: no wait while maxfps is
+                      |            | under the display refresh (set maxfps
+                      |            | a few below it), vsync otherwise.
   render_thread       | -1         | Draw on its own thread. -1 = auto,
                       |            | 0 = off, 1 = on
+  renderer            | gl         | gl = OpenGL. gpu = SDL_GPU (Vulkan, or
+                      |            | Metal on macOS). If the GPU cannot
+                      |            | start, the game uses gl and the log
+                      |            | says why. Takes effect at the next
+                      |            | start. GE_RENDERER=gl|gpu overrides
+  hdr                 | 0          | renderer=gpu only: 1 = HDR output on
+                      |            | an HDR display (HDR10 or scRGB). The
+                      |            | game stays SDR content; it is placed
+                      |            | at hdr_paper_white. Next start
+  hdr_paper_white     | 200        | With hdr=1: how bright white is, in
+                      |            | nits (80 to 500). Applies at once
   Graphics
   msaa                | 1          | 1 = off; 2, 4 or 8 = samples
   filtering           | trilinear  | point, bilinear, 3point (N64-style) or
@@ -136,6 +267,9 @@ padN_stickmode.
                       |            | glancing angles
   filter_2d           | 0          | 0 = crisp HUD and menu graphics,
                       |            | 1 = smoothed
+  hd_font             | 1          | 1 = text drawn from the font files in
+                      |            | Data/Textures/Base/Font, when there
+                      |            | are any; 0 = the cart's own letters
   low_res             | 0          | Level render height in lines, scaled up
                       |            | to the window: 0 = window size,
                       |            | 240 = the N64's, or 480, 720, 1080.
@@ -155,6 +289,8 @@ padN_stickmode.
   classic_hitches     | 1          | video filter and N64 AA (the VI edge
   classic_composite   | 1          | blend; off = plain MSAA edges, the
   classic_n64aa       | 1          | other parts stay)
+  classic_mono        | 1          | Classic Mode: sound effects centered,
+                      |            | music stays stereo
   room_cache          | 2          | 2 = keep room geometry on the GPU
                       |            | (faster), 0 = classic path. Forced off
                       |            | with maxfps=-1
@@ -168,8 +304,8 @@ padN_stickmode.
   HUD
   crosshair_color     | default    | Hex RRGGBB (e.g. FF8000) for both
                       |            | crosshairs; default = original red
-  health_wide         | 0          | 1 = health and armour arcs at the screen
-                      |            | edges; 0 = centred 4:3 area
+  health_wide         | 0          | 1 = health and armor arcs at the screen
+                      |            | edges; 0 = centered 4:3 area
   always_crosshair    | 0          | 1 = small target at the gun's aim point
                       |            | when not aiming
   mission_timer       | 1          | Elapsed time (MM:SS:MS) bottom-left in
@@ -177,7 +313,7 @@ padN_stickmode.
   hud_scale           | 0          | 1 = draw the in-game HUD as on a 640x480
                       |            | screen: same places, half size (text,
                       |            | ammo, timer, radar, sight; the health
-                      |            | and armour arcs keep their full size).
+                      |            | and armor arcs keep their full size).
                       |            | Needs 480 or more rendered lines (not
                       |            | Low Res 240 or Classic Mode)
   watch_static        | 1          | 0 removes the watch's static and sound
@@ -189,12 +325,12 @@ padN_stickmode.
   setting_help        | 1          | 1 = a box under the folder's option
                       |            | pages says what the highlighted
                       |            | setting does. Not on the watch
-  armor_hud           | 0          | 1 = health and armour arcs show briefly
-                      |            | when you pick up body armour (as XBLA)
+  armor_hud           | 0          | 1 = health and armor arcs show briefly
+                      |            | when you pick up body armor (as XBLA)
   Sound
   music_volume        | 100        | 0 to 100 percent, from startup
   sfx_volume          | 100        | 0 to 100 percent, from startup
-  stereo_pan          | 1          | 1 = effects pan by position, 0 = centred
+  stereo_pan          | 1          | 1 = effects pan by position, 0 = centered
                       |            | (as N64). Solo only
   mute_unfocused      | 0          | 1 = silent while the game window is not
                       |            | focused; sound returns at your volumes
@@ -205,23 +341,41 @@ padN_stickmode.
                       |            | Keyboard pages (folder and watch)
   auto_aim            | 1          | Auto-aim
   mouse_auto_aim      | 0          | 1 = allow auto-aim when aiming with the
-                      |            | mouse. 0 = never on the mouse, whatever
-                      |            | auto_aim or the multiplayer settings say
+                      |            | mouse or a pad gyro (padN_gyro). 0 = never
+                      |            | on those, whatever auto_aim or the
+                      |            | multiplayer settings say
   aim_control         | 0          | 0 = hold to aim, 1 = toggle
   sight_on_screen     | 1          | Show the aiming sight
   look_ahead          | 1          | Look Ahead
   ammo_on_screen      | 1          | Show ammo on screen
   Gameplay
-  aim_lock            | 0          | 1 = crosshair fixed at screen centre;
+  aim_lock            | 0          | 1 = crosshair fixed at screen center;
                       |            | aiming turns the view and the gun does
                       |            | not sway while turning
   head_roll           | 1          | 0 = no camera tilt with head animation
                       |            | and no idle breathing sway. (Old
                       |            | no_head_roll=1 is read as 0)
-  fix_shootthrough    | 1          | 1 fixes shots passing through walls near
+  fix_shootthrough    | 0          | 1 fixes shots passing through walls near
                       |            | room portals; 0 = original bug
   true_enemy_rockets  | 1          | 0 restores the original Enemy Rockets
                       |            | cheat bug (guards keep old weapon)
+  more_bullet_holes   | 0          | 1 = 1000 bullet holes stay, not 100 (from
+                      |            | the next level)
+  pickup_any_pitch    | 0          | 1 = pick items up while looking more than
+                      |            | 45 degrees down (solo only)
+  more_guard_heads    | 0          | 1 = guards use all 25 random heads, not 4
+  cheat_hints         | 0          | 1 = the cheat menu's LOCKED view lists the
+                      |            | locked cheats with how to unlock them
+  mp_char_hires       | 0          | 1 = character select pictures from
+                      |            | Data/Textures/Base/Characters/HD, unfiltered
+  skip_intro          | 0          | 1 = the legal screen goes straight to the
+                      |            | folders (no logos, no gun barrel)
+  gpu_sync            | 0          | 1 = the CPU waits for the GPU each frame:
+                      |            | less input lag, maybe a lower frame rate
+  outro_hold          | 0          | ms of dark screen after a mission's ending
+                      |            | before the results (0 / 500 / 1000 / 1500)
+  fix_xenia_time      | 0          | 1 = Train: killing Xenia gives the longer
+                      |            | bomb timer, as on PAL and JP
   unlimited_explosions| 1          | 100 explosions at once instead of 6.
                       |            | Demo playback always uses 6
   adzy                | 0          | 1 = play missions as the Siberian
@@ -233,8 +387,17 @@ padN_stickmode.
   mp_sight_on_screen  | 1          | Same as sight_on_screen
   mp_no_auto_aim      | 0          | 1 = auto-aim off for all players
   mp_show_names       | 1          | Player name in each view's corner
-  mp_hud_wide         | 0          | HUD at viewport edges, not centred 4:3
-  mp_pillarbox        | 0          | Match in a centred 4:3, black side bars
+  mp_overhead_names   | 0          | Other players' names above them (grayed behind walls); 2 = 1st: only the leader's
+  mp_3p_wide_top      | 0          | 3 players: P1 across the top, P2 and P3 below
+  mp_hud_wide         | 0          | HUD at viewport edges, not centered 4:3
+  mp_pillarbox        | 0          | Match in a centered 4:3, black side bars
+  mp_player_windows   | 0          | 1 = P2 to P4 each get a window of
+                      |            | their own (P1 keeps the main one),
+                      |            | as soon as the MP setup counts 2 or more
+                      |            | players; outside a match they show the
+                      |            | main window. Alt+Enter in one toggles
+                      |            | borderless fullscreen on its monitor.
+                      |            | Only the main window waits for vsync
   mp_always_crosshair | 0          | Same as always_crosshair
   mp_fix_shootthrough | 1          | Same as fix_shootthrough
   mp_head_roll        | 1          | Same as head_roll
@@ -242,14 +405,14 @@ padN_stickmode.
   mp_spawn_weapon     | 0          | Spawn with weapon-set slot 1, drawn,
                       |            | with 4x its pickup ammo
   mp_random_spawns    | 0          | Random spawn pads instead of in turn
-  p1_ends_match       | 1          | 1 = player 1's Start on the end screen
+  p1_ends_match       | 1          | 1 = P1's Start on the end screen
                       |            | returns everyone to the menu; 0 = all
                       |            | players must confirm
   Multiplayer cheats (1 = on for every player of a 2+ player match)
   mp_invisibility, mp_dk_mode, mp_tiny_players, mp_paintball, mp_no_radar,
   mp_turbo_mode, mp_unlimited_ammo      all default 0
   mp_ltk_health       | 0          | Licence to Kill one-hit kills, any mode
-  mp_no_armor         | 0          | No body armour pickups on the maps
+  mp_no_armor         | 0          | No body armor pickups on the maps
   mp_friendly_fire    | 1          | 0 = team-mates can't hurt each other in
                       |            | 2v2, 3v1 and 2v1
 
@@ -257,6 +420,41 @@ Retired keys (ignored): composite.
 Older names, still read when the new key is missing: hfov and fov (now
 hfov_wide), mp_auto_aim (now mp_no_auto_aim), no_head_roll (now head_roll).
 mipmaps is set by Classic Mode; leave it as it is.
+
+
+==============================================================================
+[audio]  sound latency (advanced)
+==============================================================================
+
+Sound is mixed on its own thread, as on the N64, in frames fed to the sound
+device just before it needs them. A missing key is the default. These are
+read at startup; a change needs a restart.
+
+  Key     | Default | What it does
+  --------+---------+-----------------------------------------------------
+  frame   | field   | Mixer frame size. field = one N64 video field
+          |         | (~16.7 ms, the console's timing). half = half a
+          |         | field, for slightly lower latency; pair it with
+          |         | period=128
+  period  | 256     | Sound device buffer, in sample frames at the device's
+          |         | rate (256 = 5.3 ms on a 48000 Hz device, 11.6 ms with
+          |         | rate=22050). Try 128 on a machine that does not
+          |         | crackle; raise it on one that does. 32 to 4096
+  slack   | 1       | Frames kept queued on top of one device buffer, 1
+          |         | to 8. 2 if the sound crackles under load (the game
+          |         | also adds up to 3 by itself while the queue keeps
+          |         | running dry, logs it, and keeps them for the
+          |         | session)
+  rate    | 0       | Device sample rate in Hz, 0 = let the system pick.
+          |         | The game always mixes at 22050 Hz; another rate is
+          |         | resampled on the way out. You should not need this
+          |         | for sound that plays too fast or too slow: the game
+          |         | measures the device's speed and corrects it a few
+          |         | seconds after it opens
+
+Set GE_AUDIOSTATS=1 (with GE_TITLESTATS=1) to see the lowest queue level
+over the last second and the underrun count in the title bar: underruns
+that climb mean period or slack is too low for this machine.
 
 
 ==============================================================================
@@ -342,6 +540,11 @@ Port actions (extra actions beyond the N64 pad)
   menu_back        |                  | Menu-only back
   mouse_unlock     | F1               | Release or re-grab the mouse pointer
   classic_toggle   | Tab              | Switch Classic Mode on or off
+  gyro_recenter    |                  | Re-measure the pad's resting gyro rate
+                   |                  | (hold the pad still for a second)
+  screenshot       | F12              | Save the game window to Data/Screenshots
+  pause            |                  | Escape's job: open / close the watch or
+                   |                  | the MP pause menu (bind Return here)
 
 Retired keys (ignored): run, walk_toggle.
 

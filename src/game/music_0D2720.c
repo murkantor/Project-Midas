@@ -53,7 +53,7 @@ struct music_setup music_setup_entries[128] = {
 };
 
 //D:8004EBD0
-s16 random_tracks[] = {
+s16 random_tracks[256] = {
     M_TRAIN,
     M_DEPOT,
     M_MPTHEME,
@@ -117,14 +117,7 @@ s32 getmusictrack_or_randomtrack(s32 arg0)
             
             if (music_setup_entries[index].main_music == -1)
             {
-                count = 0;
-                while (random_tracks[count] != M_NONE)
-                {
-                    count++;
-                }
-
-                result = random_tracks[randomGetNext() % count];
-                return result;
+                break;   /* the pool pick below, with the cart's rules */
             }
 
             result = music_setup_entries[index].main_music;
@@ -143,7 +136,15 @@ s32 getmusictrack_or_randomtrack(s32 arg0)
         {
             count++;
         }
-    
+        if (port_music_cheat_fullpool >= 0 && !g_CheatActivated[port_music_cheat_fullpool])
+        {
+            count -= port_music_pool_cut;   /* the cart's extra tracks need the cheat */
+        }
+        if (count <= 0)
+        {
+            return 0;
+        }
+
         result = random_tracks[randomGetNext() % count];
         return result;
     }

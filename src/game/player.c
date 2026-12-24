@@ -13,13 +13,16 @@
 #include "port_game.h"
 #include "game_internal.h"
 
-struct player *g_playerPointers[4];
-struct player_data g_playerPlayerData[4];
+//D:80079EE0
+struct player *g_playerPointers[MAX_PLAYER_COUNT];
+//D:80079EF0
+struct player_data g_playerPlayerData[MAX_PLAYER_COUNT];
 
 /**
  * Address 0x8007a0b0.
  */
 struct player *g_CurrentPlayer;
+//D:8007A0B4
 struct player_data *g_playerPerm;
 
 s32 player_num;

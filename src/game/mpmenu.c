@@ -1,7 +1,7 @@
 #include <ultra64.h>
-#ifndef TARGET_N64
+#include "cartconst.h" /* WATCHCOL: this cart's watch text colours (cartconst.c) */
 #include <stdio.h> /* snprintf for the profile-name rank lines */
-#endif
+#include <string.h> /* strlen: the Co-Op page word wrap */
 #include <music.h>
 #include <bondgame.h>
 #include <bondinv.h>
@@ -408,6 +408,12 @@ static s32 portMpRankScore(s32 playernum)
         return points;
     }
     return (MAX_PLAYER_COUNT + 1 - g_playerPlayerData[playernum].order_out_in_yolt) * 100000 + points;
+}
+
+/* PORT: the online results screen ranks by the same key (menu_netresults.c) */
+s32 portMpResultRankScore(s32 playernum)
+{
+    return portMpRankScore(playernum);
 }
 
 static void portMpStatsGather(s32 player_count, s32 duration, const struct AwardMetrics *metrics)
@@ -1039,13 +1045,13 @@ Gfx *display_text_for_playerdata_on_MP_menu(Gfx *gdl, s32 x, s32 y, s32 points, 
         case GREEN_NORMAL:
             viX = viGetX();
             viY = viGetY();
-            gdl = textRender(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0xFF00B0, viX, viY, 0, 0);
+            gdl = textRender(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, WATCHCOL(0xFF00B0), viX, viY, 0, 0);
             break;
 
         case GREEN_HIGHLIGHT:
             viX = viGetX();
             viY = viGetY();
-            gdl = textRenderOutlined(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0xA0FFA0F0, 0x7000A0, viX, viY, 0, 0);
+            gdl = textRenderOutlined(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, WATCHCOL(0xA0FFA0F0), 0x7000A0, viX, viY, 0, 0);
             break;
 
         case RED_NORMAL:

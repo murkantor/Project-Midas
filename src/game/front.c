@@ -607,6 +607,7 @@ s32 cursor_ypos_table_mission_select[] = {62, 130, 201, 270};
 s32 cursor_ypos_table_mission_select[] = {62, 131, 201, 270};
 #endif
 
+//D:8002AFF4
 struct MP_game_length_settings multi_game_lengths[] = {
     {getStringID(LTITLE, TITLE_STR_45_UNLIMITED), 0, 0, 0},                    /* unlimited */
     {getStringID(LTITLE, TITLE_STR_46_5MIN), 0, MINS_TO_TIMER60(5), 0},   /* 5 minutes */
@@ -618,6 +619,7 @@ struct MP_game_length_settings multi_game_lengths[] = {
     {getStringID(LTITLE, TITLE_STR_52_LASTALIVE), 0, 0, 0}                     /* last person alive wins */
 };
 
+//D:8002B054
 struct mp_stage_playercount mp_player_counts[] = {
     {getStringID(LTITLE, TITLE_STR_53_NORMAL), 2, 4}, //"Normal"
     {getStringID(LTITLE, TITLE_STR_54_YOLT), 2, 4}, //"You Only Live Twice"
@@ -667,21 +669,14 @@ struct mp_stage_setup multi_stage_setups[PORT_MP_STAGES_CAP] = {
   //{getStringID(LTITLE, TITLE_STR_138_DEPOT), getStringID(LTITLE, TITLE_STR_138_DEPOT), IMG_MP_DEPOT, LEVELID_DEPOT, SP_LEVEL_DEPOT, 1, 4}, //depot (xbla setup)
 };
 
-#ifndef TARGET_N64
 /* PORT, hard-coded: every multiplayer character is unlocked regardless of the
  * save, using 0x40, the value the unlock-all code sets (unlock_all_mp_chars),
  * which the character screen's progress check never counts back down. */
 s32 num_chars_selectable_mp = PORT_MP_CHAR_COUNT;
-#else
-s32 num_chars_selectable_mp = 8;
-/* PORT: the pickers show characters in a port order (portMpCharAt); on N64 the
- * shown order is the stored order */
-#define portMpCharAt(pos) (pos)
-#define portMpCharPos(c) (c)
-#endif
 
 #ifdef BUGFIX_R0
-struct MP_selectable_chars mp_chr_setup[] = {
+//D:8002B198
+struct MP_selectable_chars mp_chr_setup[PORT_MP_CHAR_CAP] = {
     {getStringID(LTITLE, TITLE_STR_184_BOND), MALE,   IMG_MPC_BROSNAN, BODY_Brosnan_Tuxedo,                   HEAD_Male_Brosnan_Tuxedo, 1.0},
     {getStringID(LTITLE, TITLE_STR_191_NATALYA), FEMALE, IMG_MPC_NATALYA, BODY_Natalya_Skirt,            HEAD_Male_Brosnan_Tuxedo, 0.96609998},
     {getStringID(LTITLE, TITLE_STR_188_TREVELYAN), MALE,   IMG_MPC_TREVELYAN, BODY_Trevelyan_Janus,          HEAD_Male_Brosnan_Tuxedo, 1.0},
@@ -746,7 +741,6 @@ struct MP_selectable_chars mp_chr_setup[] = {
     {getStringID(LTITLE, TITLE_STR_224_MARION), FEMALE, IMG_MPC_RANDOM, BODY_Brosnan_Tuxedo,                   HEAD_Female_Marion_Rosika, 1.0446},
     {getStringID(LTITLE, TITLE_STR_225_MANDY), FEMALE, IMG_MPC_RANDOM, BODY_Brosnan_Tuxedo,                   HEAD_Female_Mandy, 1.0446},
     {getStringID(LTITLE, TITLE_STR_226_VIVIEN), FEMALE, IMG_MPC_RANDOM, BODY_Brosnan_Tuxedo,                   HEAD_Female_Vivien, 1.0446}
-#ifndef TARGET_N64
     /* PORT: the cast's other outfits, appended so saved character numbers
      * keep their meaning. Names come from portMpCharName. */
     ,
@@ -756,7 +750,6 @@ struct MP_selectable_chars mp_chr_setup[] = {
     {getStringID(LTITLE, TITLE_STR_184_BOND), MALE,   IMG_MPC_BROSNAN, BODY_Parka,                            HEAD_Male_Brosnan_Default, 1.0},
     {getStringID(LTITLE, TITLE_STR_188_TREVELYAN), MALE, IMG_MPC_TREVELYAN, BODY_Trevelyan_006,               HEAD_Male_Brosnan_Tuxedo, 1.0},
     {getStringID(LTITLE, TITLE_STR_191_NATALYA), FEMALE, IMG_MPC_NATALYA, BODY_Natalya_Jungle_Fatigues,       HEAD_Male_Brosnan_Tuxedo, 0.96609998}
-#endif
 };
 #else
 struct MP_selectable_chars mp_chr_setup[PORT_MP_CHAR_CAP] = {
@@ -837,6 +830,7 @@ struct MP_selectable_chars mp_chr_setup[PORT_MP_CHAR_CAP] = {
 #endif
 
 
+//D:8002B498
 struct MP_handicap_menu MP_handicap_table[] = {
     {getStringID(LTITLE, TITLE_STR_61_HERO), 0, 10.0},       // "Health -10\n(Hero)"
     {getStringID(LTITLE, TITLE_STR_62_VET4), 0, 2.8560996},  // "Health -4\n(Veteran)"
@@ -851,6 +845,7 @@ struct MP_handicap_menu MP_handicap_table[] = {
     {getStringID(LTITLE, TITLE_STR_71_ROOKIE), 0, 0.1}         // "Health +10\n(Rookie)"
 };
 
+//D:8002B4F0
 struct MP_controller_configuration_menu MP_controller_configuration_table[] = {
     {getStringID(LTITLE, TITLE_STR_277_11HONEY), 0, 1}, //1.1 Honey*
     {getStringID(LTITLE, TITLE_STR_278_12SOLITAIRE), 1, 1}, //1.2 Solitaire*
@@ -862,6 +857,7 @@ struct MP_controller_configuration_menu MP_controller_configuration_table[] = {
     {getStringID(LTITLE, TITLE_STR_284_24GOODHEAD), 7, 2}  //2.4 Goodhead*
 };
 
+//D:8002B510
 struct MP_sight_aim_settings mp_sight_adjust_table[] = {
     {getStringID(LTITLE, TITLE_STR_72_SOFFAOFF), 0, 0}, // "Sight OFF, Auto Aim OFF"
     {getStringID(LTITLE, TITLE_STR_73_SONAOFF), 1, 0}, // "Sight ON, Auto Aim OFF"
@@ -890,6 +886,7 @@ s32 unlock_aim_sight = TRUE;
 
 u32 D_8002B560 = 0;
 
+//D:8002B564
 s16 solo_target_time_array[20][3] = {
     {0, 160, 0}, // Dam
     {0, 0, 125}, // Facility
@@ -1189,6 +1186,10 @@ s8 port_cheat_unlock_rule[128] = { [0 ... 127] = -1 };
 
 s32 frontCheckIfCheatIsUnlocked(s32 cheat)
 {
+    if ((u32) cheat < 128 && port_cheat_unlock_rule[cheat] >= 0)
+    {
+        return port_cheat_unlock_rule[cheat];
+    }
     switch(cheat)
     {
         case CHEAT_EXTRA_MP_CHARS:
@@ -1242,11 +1243,9 @@ s32 frontCheckIfCheatIsUnlocked(s32 cheat)
         case CHEAT_UNLOCK_CRADLE:
         case CHEAT_UNLOCK_AZTEK:
         case CHEAT_UNLOCK_EGYPT:
-#ifndef TARGET_N64
         case CHEAT_PORT_SNIPER_ROCKET:
         case CHEAT_PORT_ENEMY_FF:
         case CHEAT_PORT_UNLOCK_DOORS:
-#endif
             return 0;
 
         case CHEAT_INVINCIBILITY:
@@ -1459,6 +1458,12 @@ void frontUpdateControlStickPosition(void) {
     }
 #endif
 
+    if (portDlgIsOpen())
+    {   /* A QUESTION BOX IS UP (Murk 2026-12-18): the stick answers it (left / right, menu_dialog.c)
+         * and does not carry the crosshair off under it; the mouse still points (above) */
+        stickx = 0;
+        sticky = 0;
+    }
     if (stickx > 0) {
         cursor_h_pos += (f32)(( (f32)stickx * 0.075f + 0.5f) * g_GlobalTimerDelta);
     }
@@ -1482,23 +1487,6 @@ void frontUpdateControlStickPosition(void) {
         cursor_v_pos += (f32)(( (f32)sticky * 0.075f - 0.5f) * g_GlobalTimerDelta);
     }
 
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): menu-reversal hunt - the post-deadzone
-       * stick the cursor integrates vs the raw joy value vs where the
-       * cursor actually went, 2Hz. */
-        extern char *getenv(const char *);
-        static int dump = -1;
-        static u32 calls;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && (calls++ % 30) == 0)
-        {
-            fprintf(stderr, "cursor: raw=%d,%d post=%d,%d pos=%.1f,%.1f\n",
-                    joyGetStickX(PLAYER_1), joyGetStickY(PLAYER_1),
-                    stickx, sticky, cursor_h_pos, cursor_v_pos);
-        }
-    }
-#endif
-
     if ((getPlayer_c_screentop() + getPlayer_c_screenheight() - 20.0f) < cursor_v_pos) {
         cursor_v_pos = (getPlayer_c_screentop() + getPlayer_c_screenheight() - 20.0f);
         return;
@@ -1507,7 +1495,6 @@ void frontUpdateControlStickPosition(void) {
         cursor_v_pos = (getPlayer_c_screentop() + 20.0f);
     }
 }
-
 
 
 Gfx *frontDrawCursor(Gfx *DL)
@@ -1522,6 +1509,11 @@ Gfx *frontDrawCursor(Gfx *DL)
      * self-expires (video.c) and frontend frames fall back to 4:3 on their own.
      * Clearing it here used to break the wide-rendered watch (pause) frames. */
 
+    if (portDlgIsOpen() && frontCursorSnapAllowed())
+    {   /* a question box answered by pad: no crosshair (it is frozen, frontUpdateControlStickPosition);
+         * a mouse that moved owns it and sees it */
+        return DL;
+    }
     option = folder_selection_screen_option_icon;
     if (option == 0) {
         image = crosshairimage;
@@ -1533,26 +1525,6 @@ Gfx *frontDrawCursor(Gfx *DL)
         image = mainfolderimages + IMG_DEL;
     }
 
-#ifndef TARGET_N64
-    { /* diagnostic (GE_DUMP_BOND): the post-mission copy-icon cursor bug -
-       * log which entry the cursor draws and its promoted index/pool word
-       * so a menu->mission->menu pass shows where the aliasing happens. */
-        extern char *getenv(const char *);
-        static int dump = -1;
-        static u32 calls;
-        if (dump < 0) dump = getenv("GE_DUMP_BOND") != NULL;
-        if (dump && (calls++ % 61) == 0)
-        {
-            fprintf(stderr,
-                    "cursor: opt=%d img=%08x idx=%08x w=%d h=%d fmt=%d copyidx=%08x\n",
-                    option, (u32) image, image->index, image->width,
-                    image->height, image->format,
-                    (mainfolderimages + IMG_COPY)->index);
-            fflush(stderr);
-        }
-    }
-#endif
-
     texSelect(&DL, image, 4, 0, 0);
 
     xypos[0] = floorFloat(cursor_h_pos + 0.5f);
@@ -1561,9 +1533,6 @@ Gfx *frontDrawCursor(Gfx *DL)
     halfedxy[0] = image->width * 0.5f;
     halfedxy[1] = image->height * 0.5f;
 
-#ifdef TARGET_N64
-    display_image_at_position(&DL, &xypos, &halfedxy, image->width, image->height, 0, 0, 1, 255, 255, 255, 220, (image->level > 0), 0);
-#else
     if (image == crosshairimage)
     {
         /* The menu cursor is the crosshair sprite, so it follows midas.ini crosshair_color;
@@ -1575,7 +1544,6 @@ Gfx *frontDrawCursor(Gfx *DL)
     {
         display_image_at_position(&DL, &xypos, &halfedxy, image->width, image->height, 0, 0, 1, 255, 255, 255, 220, (image->level > 0), 0);
     }
-#endif
 
     return DL;
 }
@@ -3745,6 +3713,24 @@ void interface_menu07_missionsel(void)
         }
 
         mission_difficulty_highlighted = (var_s2 * 5) + var_s4;
+        if (CARTK(CK_MISSIONSEL_FOLDER) != CK_NONE)
+        {   /* this cart's code highlights one folder wherever the cursor is
+             * (`li t6, N` over the computation - cartconst.c) */
+            mission_difficulty_highlighted = CARTK(CK_MISSIONSEL_FOLDER);
+        }
+        /* a short campaign's folders past its last mission stay unselectable
+         * (the cart's own loop over this store - cartconst.c) */
+        {
+            static s32 logged = -2;
+            const s32 h = portMissionSelClamp(mission_difficulty_highlighted);
+
+            if (h != mission_difficulty_highlighted && mission_difficulty_highlighted != logged)
+            {
+                portConLogf("ge: missionsel: folder %d -> %d (this cart's clamp)\n", mission_difficulty_highlighted, h);
+            }
+            logged = mission_difficulty_highlighted;
+            mission_difficulty_highlighted = h;
+        }
     }
 
     mnode = walletinst[0]->obj->Switches[0x15];
@@ -3833,6 +3819,11 @@ void interface_menu07_missionsel(void)
     }
     else if (tab_prev_selected != 0)
     {
+        if (portCoopActive())
+        {   /* Co-Op came here from the multiplayer setup */
+            frontChangeMenu(MENU_MP_OPTIONS, 0);
+            return;
+        }
         frontChangeMenu(MENU_MODE_SELECT, 0);
         setCursorPOSforMode(0);
     }
@@ -4080,6 +4071,20 @@ void interface_menu08_difficulty(void)
     {
         tab_prev_highlight = TRUE;
     }
+    else if (portPresetRowsShown(unlockedDifficulty))
+    {   /* all six rows, at the presets' pitch */
+        s32 r;
+
+        mission_difficulty_highlighted = DIFFICULTY_AGENT;
+        for (r = PORT_PRESET_ROW_DLTK; r > DIFFICULTY_AGENT; r--)   /* screen slots, bottom up */
+        {
+            if (cursor_v_pos >= (f32) (PORT_PRESET_ROW_Y0 + r * PORT_PRESET_ROW_PITCH - 3))
+            {
+                mission_difficulty_highlighted = portDiffSlotValue(r);
+                break;
+            }
+        }
+    }
     else if ((unlockedDifficulty >= DIFFICULTY_007) && (cursor_v_pos >= 275.0f))
     {
         mission_difficulty_highlighted = DIFFICULTY_007;
@@ -4109,7 +4114,20 @@ void interface_menu08_difficulty(void)
         {
             if (mission_difficulty_highlighted >= DIFFICULTY_AGENT)
             {
-                selected_difficulty = mission_difficulty_highlighted;
+                port_preset_row = (mission_difficulty_highlighted >= PORT_PRESET_ROW_LTK);
+                if (port_preset_row)
+                {   /* a preset is 007 with fixed sliders, never a DIFFICULTY value */
+                    portPresetPick(mission_difficulty_highlighted - PORT_PRESET_ROW_LTK + 1);
+                    selected_difficulty = DIFFICULTY_007;
+                }
+                else
+                {
+                    if (mission_difficulty_highlighted == DIFFICULTY_007)
+                    {
+                        portPresetUnpick();   /* the player's own sliders again */
+                    }
+                    selected_difficulty = mission_difficulty_highlighted;
+                }
                 tab_next_selected = TRUE;
 
                 sndPlaySfx(g_musicSfxBufferPtr, PAPER_TURN_SFX, NULL);
@@ -4126,7 +4144,9 @@ void interface_menu08_difficulty(void)
 
     if (tab_next_selected)
     {
-        if (selected_difficulty == DIFFICULTY_007)
+        if (selected_difficulty == DIFFICULTY_007
+            && !port_preset_row   /* a preset skips the slider screen */
+            )
         {
             frontChangeMenu(MENU_007_OPTIONS, FALSE);
             frontSetCursorPositionToNextTab();
@@ -4157,6 +4177,11 @@ Gfx * print_current_solo_briefing_stage_name(Gfx *DL, char *text)
     if (selected_difficulty >= DIFFICULTY_AGENT)
     {
         strcpy(text, get_ptr_difficulty_name(selected_difficulty));
+        if (portDifficultyPreset() && !portCoopActive() && portDifficultyPresetsOn())
+        {   /* the header names a preset only when its rows are shown (a 007 run with
+             * matching sliders still records it; Fable review) */
+            strcpy(text, portPresetName(portDifficultyPreset()));
+        }
         strcat(text, langGet(getStringID(LTITLE, TITLE_STR_32_JB)));
         x = 0x37;
         y = 0x57;
@@ -4194,11 +4219,17 @@ void set_cursor_pos_difficulty(int difficulty)
     {
         cursor_h_pos = 106.0;
         cursor_v_pos = difficulty * 0x1e + 0xba;
+        if (portPresetRowsShown(get_highest_unlocked_difficulty_for_level(mission_folder_setup_entries[briefingpage].mission_num)))
+        {
+            if (difficulty == DIFFICULTY_007 && port_preset_row && portDifficultyPreset())
+            {   /* a preset pick is 007 underneath: back on its own row, or A there
+                 * would unpick it into the slider screen (Fable review) */
+                difficulty = PORT_PRESET_ROW_LTK + portDifficultyPreset() - 1;
+            }
+            cursor_v_pos = portDiffRowY(difficulty, TRUE) + 6;
+        }
     }
 }
-
-
-
 
 
 /**
@@ -4232,8 +4263,10 @@ Gfx *constructor_menu08_difficulty(Gfx *DL)
     f32 halfedxy[2];                  // sp136
     struct sImageTableEntry *image;   // sp ??
     s32 i;
+    s32 presets;   /* the License to Kill and DLTK rows show */
 
     unlockedDifficulty = get_highest_unlocked_difficulty_for_level(mission_folder_setup_entries[briefingpage].mission_num);
+    presets = portPresetRowsShown(unlockedDifficulty);
 
     DL = viSetFillColor(DL, 0, 0, 0);
     DL = viFillScreen(DL);
@@ -4275,9 +4308,9 @@ Gfx *constructor_menu08_difficulty(Gfx *DL)
         DL = microcode_constructor_related_to_menus(
             DL,
             0x7E - (j_text_trigger ? 0x32 : 0),
-            (mission_difficulty_highlighted * 0x1E) + 0xB2,
-            0xF0,
-            (mission_difficulty_highlighted * 0x1E) + 0xC3,
+            portDiffRowY(mission_difficulty_highlighted, presets) - 2,
+            presets ? 0xFC : 0xF0,   /* "License to Kill" ran ~4 units past 0xF0 (Murk); 0xFC pads it like the left, ticks start ~274 */
+            portDiffRowY(mission_difficulty_highlighted, presets) + 15,
             0x32);
     }
 
@@ -4285,13 +4318,15 @@ Gfx *constructor_menu08_difficulty(Gfx *DL)
      * Draw the list of available difficulties. Each item is
      * prefixed with a number.
     */
-    for (i=0; i<DIFFICULTY_MAX; i++)
+    for (i=0; i<(presets ? PORT_PRESET_ROW_DLTK + 1 : DIFFICULTY_MAX); i++)
     {
-        if (i == 0 || unlockedDifficulty >= i)
+        if (i == 0 || unlockedDifficulty >= i
+            || i >= PORT_PRESET_ROW_LTK   /* only reached with the presets shown */
+            )
         {
             if (j_text_trigger)
             {
-                switch (i)
+                switch (portDiffSlot(i, presets))   /* the number follows the screen order */
                 {
                     case 0:
                         text_sp160 = langGet(getStringID(LTITLE, TITLE_STR_265_1DOT)); // "1.\n"
@@ -4305,18 +4340,22 @@ Gfx *constructor_menu08_difficulty(Gfx *DL)
                     case 3:
                         text_sp160 = langGet(getStringID(LTITLE, TITLE_STR_268_4DOT)); // "4.\n"
                         break;
+                    default:   /* the last two rows: "5." and "6." */
+                        sprintf(&stagename_struct, "%d.\n", portDiffSlot(i, presets) + 1);
+                        text_sp160 = &stagename_struct;
+                        break;
                 }
             }
             else
             {
-                sprintf(&stagename_struct, "%d.\n", i + 1);
+                sprintf(&stagename_struct, "%d.\n", portDiffSlot(i, presets) + 1);
                 text_sp160 = &stagename_struct;
             }
 
             textMeasure(&sp98, &sp9C, text_sp160, ptrFontZurichBoldChars, ptrFontZurichBold, 0);
 
             x = 0x82 - (j_text_trigger ? (sp9C - 0xA) : 0);
-            y = (i * 0x1E) + 0xB4;
+            y = portDiffRowY(i, presets);
             DL = frontPrintText(DL, &x, &y, text_sp160, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
 
             switch (i)
@@ -4333,10 +4372,16 @@ Gfx *constructor_menu08_difficulty(Gfx *DL)
                 case 3:
                     text_sp160 = langGet(getStringID(LTITLE, TITLE_STR_39_0072)); // "007\n"
                     break;
+                case PORT_PRESET_ROW_LTK:
+                    text_sp160 = (u8 *) "License to Kill\n";
+                    break;
+                case PORT_PRESET_ROW_DLTK:
+                    text_sp160 = (u8 *) "Dark LTK\n";
+                    break;
             }
 
             x = 0x96;
-            y = (i * 0x1E) + 0xB4;
+            y = portDiffRowY(i, presets);
             DL = frontPrintText(DL, &x, &y, text_sp160, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF, viGetX(), viGetY(), 0, 0);
         }
     }
@@ -4346,21 +4391,74 @@ Gfx *constructor_menu08_difficulty(Gfx *DL)
     /**
      * Draw the checkmark for completed difficulties.
     */
-    for (i=0; i<3; i++)
+    for (i=0; i<(presets ? PORT_PRESET_ROW_DLTK + 1 : 3); i++)
     {
-        if ((i == 0 || unlockedDifficulty >= i)
-            && (check_if_stage_completed_on_difficulty(briefingpage, i) == 3))
+        if (i == DIFFICULTY_007)
+        {
+            continue;   /* 007 is never saved (file.c) */
+        }
+        if ((i >= PORT_PRESET_ROW_LTK)
+            ? (portPresetTimeGet(selected_folder_num, mission_folder_setup_entries[briefingpage].mission_num,
+                                 i - PORT_PRESET_ROW_LTK + 1) != 0)
+            : ((i == 0 || unlockedDifficulty >= i)
+               && (check_if_stage_completed_on_difficulty(briefingpage, i) == 3)))
         {
             image = &mainfolderimages[IMAGE_CHECK];
 
             xypos[0] = 280.0f;
-            xypos[1] = (f32) ((i * 0x1E) + 0xBA);
+            xypos[1] = (f32) (portDiffRowY(i, presets) + 6);
 
             halfedxy[0] = image->width * 0.5f;
             halfedxy[1] = image->height * 0.5f;
 
             texSelect(&DL, image, 4, 0, 0);
             display_image_at_position(&DL, &xypos, &halfedxy, image->width, image->height, 0, 0, 1, 0xB4, 0, 0, 0xFF, image->level > 0, 0);
+            /* CO-OP: the save still records how many players beat it
+             * (port_save.c portCoopTicksRecord), but the screen shows one
+             * tick, as vanilla (Murk 2026-11-06: "we don't want to see how
+             * many players have beaten a level") */
+        }
+    }
+
+    if (!portCoopActive())
+    {   /* BEST TIMES (Murk 2026-11-01): each finished difficulty's best time,
+         * after its ticks: mm:ss.cc whenever the hundredths are known (runs
+         * from this build on), else mm:ss (port_save.c). Solo only - Co-Op
+         * shows no times (Murk 2026-11-06). */
+        const s32 mission = mission_folder_setup_entries[briefingpage].mission_num;
+        const s32 w = mainfolderimages[IMAGE_CHECK].width;
+        s32 drawn = FALSE;
+
+        for (i = 0; i < (presets ? PORT_PRESET_ROW_DLTK + 1 : 3); i++)
+        {
+            char t[16];
+
+            if (i == DIFFICULTY_007)
+            {
+                continue;
+            }
+            if (i >= PORT_PRESET_ROW_LTK)
+            {   /* License to Kill / DLTK: their own best time */
+                if (!portPresetTimeText(selected_folder_num, mission, i - PORT_PRESET_ROW_LTK + 1, t, (s32) sizeof(t), 1))
+                {
+                    continue;
+                }
+            }
+            else if (!(i == 0 || unlockedDifficulty >= i)
+                || check_if_stage_completed_on_difficulty(briefingpage, i) != 3
+                || !portBestTimeTextCs(selected_folder_num, mission, i, t, (s32) sizeof(t), 1))
+            {
+                continue;
+            }
+            if (!drawn)
+            {
+                DL = microcode_constructor(DL);   /* back to text after the tick images */
+                drawn = TRUE;
+            }
+            x = 280 + w / 2 + 6;
+            y = portDiffRowY(i, presets);
+            DL = frontPrintText(DL, &x, &y, (u8 *) t, ptrFontZurichBoldChars, ptrFontZurichBold, 0xFF,
+                                viGetX(), viGetY(), 0, 0);
         }
     }
 
@@ -4731,21 +4829,33 @@ u32 get_player_control_style(s32 playernum)
 }
 
 
+/* THE SCENARIO'S ARENAS (Murk 2026-12-13: "grey out all maps that don't support game modes when
+ * the game mode is selected ... make it unselectable and if it gets rolled in the random map
+ * rotation, just keep rolling"): an arena whose setup lacks the scenario's objects (game_modes.c
+ * portModeStageOk) is closed like a locked one - dark on the grid, its name gray, never lit,
+ * never in Random's order. A group's frame stays open while any of its arenas is. */
+static s32 portMpRowModeOk(s32 row);
+static s32 portMpStageTableOpen(s32 stage);
+extern s32 portModeStageOk(s32 stage, s32 scen);   /* game_modes.c */
+
 s32 check_if_mp_stage_unlocked(s32 stage)
 {
+    return portMpStageTableOpen(stage) && portMpRowModeOk(stage);
+}
+
+static s32 portMpStageTableOpen(s32 stage)
+{
     s32 players;
-    if (!multi_stage_setups[stage].min_player)
-    {
+    if (!multi_stage_setups[stage].min_player && !(stage == 0 && multi_stage_setups[stage].stage_id < 0))
+    {   /* (PORT: the Random row is always open - Tournament Edition's has no player count) */
         return FALSE;
     }
-#ifndef TARGET_N64
     /* PORT, hard-coded: every MP arena the table lists is open for any player
      * count, regardless of save progress, since a PC can draw four views of
      * anything. The table itself (max_player) is untouched, and four players on
      * a two-player arena is safe because the spawn picker is bounded by pad
      * count, not player count. */
     return TRUE;
-#endif
     players=get_selected_num_players();
     if (multi_stage_setups[stage].max_player < players)
     {
@@ -4779,32 +4889,28 @@ void copy_aim_settings_to_playerdata(void)
     s32 i;
     struct player_data * p;
 
-#ifndef TARGET_N64
     {   /* PORT: Rare's four-way "Aim" row is two midas.ini keys now
          * (mp_sight_on_screen, mp_auto_aim, set on the Multiplayer Options
          * sheet). It is derived here, where a match start reads it (lv.c), so
          * it can never disagree with the ini. */
-        extern s32 portMpSightAdjust(void); /* video.c; weak 3 headless */
 
         aim_sight_adjustment = portMpSightAdjust() & 3;
     }
-#endif
-    for (i = 0; i < 4; i++)
+    for (i = 0; i < MAX_PLAYER_COUNT; i++)
     {
         p = &g_playerPlayerData[i];
         p->autoaim = mp_sight_adjust_table[aim_sight_adjustment].autoaim;
         p->sight   = mp_sight_adjust_table[aim_sight_adjustment].sight;
-#ifndef TARGET_N64
         {   /* mp_auto_aim 0 forces auto-aim off for everyone (the table above already says so);
              * 1 uses each player's own Player Options Auto-Aim, else the global option. */
-            extern s32 portPlayerAutoAim(s32 player); /* options.c */
 
             if (aim_sight_adjustment & 2)
             {
-                p->autoaim = portPlayerAutoAim(i) != 0;
+                const s32 slot = portPlayerSettingsSlot(i);
+
+                p->autoaim = (slot >= 0) ? (portPlayerAutoAim(slot) != 0) : 0;
             }
         }
-#endif
     }
 }
 
@@ -6378,6 +6484,7 @@ void interface_menu0E_mpoptions(void)
 Gfx * constructor_menu0E_mpoptions(Gfx *DL)
 {
     u8 *text;
+    const s32 up3 = portMpOptOnline() ? PORT_MPOPT_ONLINE_UP3 : 0;   /* online: Scenario .. Weapons to the top band */
 
     char acStack12 [8];
 
@@ -6397,6 +6504,22 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   #endif
   DL = frontSetupMenuBackground(DL);
   DL = microcode_constructor(DL);
+  if (portMpOptOnline()) {
+    /* online (the bands): the header at the sheets' title line, the rule,
+     * the players band; the rows are moved up below, the chat band last */
+    {   /* the menus' heading: gray title over a rule (Murk 2026-12-17: "needs to adhere to the menu
+         * design language with the grey top and horizontal rule") */
+        extern Gfx *portSheetDrawHeading(Gfx *DL, const char *title, const char *pagetext);   /* menu_sheet.c */
+        DL = portSheetDrawHeading(DL, "MULTIPLAYER OPTIONS\n", NULL);
+    }
+    DL = microcode_constructor_related_to_menus(DL, PORT_SHEET_LABEL_X - 2, PORT_MPOPT_RULE_Y + 0xE / 2 - 1,
+                                                PORT_SHEET_RULE_R, PORT_MPOPT_RULE_Y + 0xE / 2, PORT_SHEET_COL_RULE);
+    DL = microcode_constructor(DL);
+    /* no names here (the PLAYERS tab has them); the counts, as the LOBBY's,
+     * directly above the chat */
+  }
+  else
+  {
   text = langGet(getStringID(LTITLE, TITLE_STR_76_MPOPTIONS));
   x = 0x37;
   y = 0x5f;
@@ -6411,21 +6534,27 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,0xff,viGetX(),viGetY(),0,0);
 
+  sprintf(acStack12,"%d",selected_num_players);
+  x = 0xa0;
+  y = 0x79;
+  DL = frontPrintText(DL, &x, &y, acStack12, ptrFontZurichBoldChars, ptrFontZurichBold, 0xff, viGetX(), viGetY(), 0, 0);
+  }
+
   text = langGet(getStringID(LTITLE, TITLE_STR_78_SCENARIO));
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
-  y = 0x8d;
+  y = 0x8d - up3;
   if (highlight_scenario) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,0x8c,iStack28 + 0x3c,0x9b,0x32);
+    DL = microcode_constructor_related_to_menus(DL,0x37,0x8c - up3,iStack28 + 0x3c,0x9b - up3,0x32);
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,0xff,viGetX(),viGetY(),0,0);
 
   text = langGet(getStringID(LTITLE, TITLE_STR_79_LEVEL));
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
-  y = 0xa1;
+  y = 0xa1 - up3;
   if (highlight_gameselect) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,0xa0,iStack28 + 0x3c,0xaf,0x32);
+    DL = microcode_constructor_related_to_menus(DL,0x37,0xa0 - up3,iStack28 + 0x3c,0xaf - up3,0x32);
   }
   if (unlock_stage_select) {
     entry = 0xFF;
@@ -6435,16 +6564,12 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
 
-#ifndef TARGET_N64
   text = (u8 *) "Game Limits:\n";   /* opens Game Limits: time, kills, lives, teams */
-#else
-  text = langGet(getStringID(LTITLE, TITLE_STR_80_GAMELENGTH));
-#endif
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
-  y = 0xb5;
+  y = 0xb5 - up3;
   if (highlight_gamelength) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,0xb4,iStack28 + 0x3c,0xc3,0x32);
+    DL = microcode_constructor_related_to_menus(DL,0x37,0xb4 - up3,iStack28 + 0x3c,0xc3 - up3,0x32);
   }
   if (unlock_game_length) {
     entry = 0xFF;
@@ -6457,9 +6582,9 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   text = langGet(getStringID(LTITLE, TITLE_STR_81_WEAPONS));
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
-  y = 0xc9;
+  y = 0xc9 - up3;
   if (highlight_weaponselect) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,200,iStack28 + 0x3c,0xd7,0x32);
+    DL = microcode_constructor_related_to_menus(DL,0x37,200 - up3,iStack28 + 0x3c,0xd7 - up3,0x32);
   }
   if (unlock_weapon_select) {
     entry = 0xFF;
@@ -6469,28 +6594,10 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
 
-#ifdef TARGET_N64 /* PORT: no Character row - characters are on Player Options, Limits on Game Length */
-  text = langGet(getStringID(LTITLE, TITLE_STR_82_CHARACTER));
-  textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
-  x = 0x39;
-  y = 0xdd;
-  if (highlight_character) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,0xdc,iStack28 + 0x3c,0xeb,0x32);
-  }
-  if (unlock_chars) {
-    entry = 0xFF;
-  }
-  else {
-    entry = 0x70;
-  }
-  DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
-#endif
 
-#ifndef TARGET_N64
 #define PORT_MPROW_UP 0x14   /* Health, Player Options and Gameplay Options: one row up */
-#else
-#define PORT_MPROW_UP 0
-#endif
+#define PORT_MPROW_UP2 (portMpOptOnline() ? PORT_MPOPT_ONLINE_UP : 0)   /* online: Health's row is gone */
+  if (!portMpOptOnline()) {
   text = langGet(getStringID(LTITLE, TITLE_STR_83_HEALTH));
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
@@ -6505,21 +6612,18 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
     entry = 0x70;
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
+  }
 
-#ifdef TARGET_N64
-  text = langGet(getStringID(LTITLE, TITLE_STR_286_CONTROLSTYLE));
-#else
   /* PORT: "Control Style" is PLAYER OPTIONS - the same
    * per-player split screen, holding each player's controller, profile and
    * control settings (menu11). The row under it, "Aim", is MULTIPLAYER
    * OPTIONS - a sheet, so it shows no value beside it. */
   text = (u8 *) "Player Options\n";
-#endif
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
-  y = 0x105 - PORT_MPROW_UP;
+  y = 0x105 - PORT_MPROW_UP - PORT_MPROW_UP2;
   if (highlight_controlstyle) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,0x104 - PORT_MPROW_UP,iStack28 + 0x3c,0x113 - PORT_MPROW_UP,0x32);
+    DL = microcode_constructor_related_to_menus(DL,0x37,0x104 - PORT_MPROW_UP - PORT_MPROW_UP2,iStack28 + 0x3c,0x113 - PORT_MPROW_UP - PORT_MPROW_UP2,0x32);
   }
   if (unlock_control_style) {
     entry = 0xFF;
@@ -6529,16 +6633,12 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
 
-#ifdef TARGET_N64
-  text = langGet(getStringID(LTITLE, TITLE_STR_84_AIM));
-#else
   text = (u8 *) "Gameplay Options\n";   /* formerly "Multiplayer Options" */
-#endif
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
-  y = 0x119 - PORT_MPROW_UP;
+  y = 0x119 - PORT_MPROW_UP - PORT_MPROW_UP2;
   if (highlight_aimadjustment) {
-    DL = microcode_constructor_related_to_menus(DL,0x37,0x118 - PORT_MPROW_UP,iStack28 + 0x3c,0x127 - PORT_MPROW_UP,0x32);
+    DL = microcode_constructor_related_to_menus(DL,0x37,0x118 - PORT_MPROW_UP - PORT_MPROW_UP2,iStack28 + 0x3c,0x127 - PORT_MPROW_UP - PORT_MPROW_UP2,0x32);
   }
   if (unlock_aim_sight) {
     entry = 0xFF;
@@ -6548,7 +6648,6 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
 
-#ifndef TARGET_N64
   text = (u8 *) "Load / Save Settings\n";   /* where Gameplay Options was */
   textMeasure(&iStack24,&iStack28,text,ptrFontZurichBoldChars,ptrFontZurichBold,0);
   x = 0x39;
@@ -6557,22 +6656,17 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
     DL = microcode_constructor_related_to_menus(DL,0x37,0x118,iStack28 + 0x3c,0x127,0x32);
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,0xFF,viGetX(),viGetY(),0,0);
-#endif
 #undef PORT_MPROW_UP
+#undef PORT_MPROW_UP2
 
-  sprintf(acStack12,"%d",selected_num_players);
+  text = portScenarioName(scenario);
   x = 0xa0;
-  y = 0x79;
-  DL = frontPrintText(DL, &x, &y, acStack12, ptrFontZurichBoldChars, ptrFontZurichBold, 0xff, viGetX(), viGetY(), 0, 0);
-
-  text = langGet(mp_player_counts[scenario].stage);
-  x = 0xa0;
-  y = 0x8d;
+  y = 0x8d - up3;
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,0xff,viGetX(),viGetY(),0,0);
 
   text = langGet(multi_stage_setups[MP_stage_selected].folder_text_preset);
   x = 0xa0;
-  y = 0xa1;
+  y = 0xa1 - up3;
   if (unlock_stage_select) {
     entry = 0xFF;
   }
@@ -6581,13 +6675,9 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
 
-#ifndef TARGET_N64
   text = portMpLengthText();   /* the limits in force, by preset name where one fits */
-#else
-  text = langGet(multi_game_lengths[game_length].text_preset);
-#endif
   x = 0xa0;
-  y = 0xb5;
+  y = 0xb5 - up3;
   if (unlock_game_length) {
     entry = 0xFF;
   }
@@ -6598,18 +6688,14 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
 
 
   text = langGet(*(getPtrMPWeaponSetTextID()));
-#ifndef TARGET_N64
   {
-      extern s32 portMpWeaponIsCustom(void);
-
       if (getMPWeaponSet() >= 14)
       {
           text = portWsetRowText();   /* a port set's own name: the custom set's, Random, Random Set */
       }
   }
-#endif
   x = 0xa0;
-  y = 0xc9;
+  y = 0xc9 - up3;
   if (unlock_weapon_select) {
     entry = 0xFF;
   }
@@ -6618,20 +6704,15 @@ Gfx * constructor_menu0E_mpoptions(Gfx *DL)
   }
   DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
 
-#ifdef TARGET_N64 /* PORT: the row opens the Multiplayer Options sheet - no value beside it */
-  text = langGet(mp_sight_adjust_table[aim_sight_adjustment].anonymous_0);
-  x = 0xa0;
-  y = 0x119;
-  if (unlock_aim_sight) {
-    entry = 0xFF;
+  if (portMpOptOnline()) {
+    DL = portAddPreviousTabTextAs(DL, "LEAVE\n");   /* online: it asks to close the lobby */
   }
-  else {
-    entry = 0x70;
-  }
-  DL = frontPrintText(DL,&x,&y,text,ptrFontZurichBoldChars,ptrFontZurichBold,entry,viGetX(),viGetY(),0,0);
-#endif
+  else
   DL = frontAddPreviousTabText(DL);
   DL = frontAddStartTabText(DL);
+  if (portDlgIsOpen()) {
+    DL = portDlgDraw(DL);   /* online: "Do you want to close the Lobby?" */
+  }
   DL = frontDrawCursor(DL);
   return DL;
 }
@@ -6776,15 +6857,6 @@ void update_menu0F_mpcharsel(void)
 }
 
 
-#ifndef TARGET_N64
-/* The stick-held step waits for the slide to settle (prev == cur), not just for
- * its offset to be 0, since a keyboard A / D is both a C-button edge and a full
- * stick push and would otherwise step two portraits a tap; held-stick pacing is
- * unchanged. */
-#define MPCHARSEL_SLIDE_IDLE(i) (mp_char_prev_select_player[i] == mp_char_cur_select_player[i])
-#else
-#define MPCHARSEL_SLIDE_IDLE(i) 1
-#endif
 
 // Address 0x7F011ED4 NTSC
 void interface_menu0F_mpcharsel(void)
@@ -6797,21 +6869,19 @@ void interface_menu0F_mpcharsel(void)
     s32 temp_v1_3;
     s32 step30 = 1;   /* 1 = the held / animated steps may advance this call */
 
-    numplayers = get_selected_num_players();
+    numplayers = MP_SETUP_MENU_ROWS();
     ready_players = 0;
     viSetFovY(FOV_Y_F);
     viSetAspect(ASPECT_RATIO_SD);
     viSetZRange(100.0f, 10000.0f);
     viSetUseZBuf(0);
 
-#ifndef TARGET_N64
     { /* Run this screen's scroll slide, portrait grow / shrink and stick-held
        * step at 60 Hz whatever the tick rate (g_ClockTimer fields, a stall
        * still counts as one step). Edge presses (D-pad, C, A, B) are not gated,
        * so a press is never lost. */
         step30 = (g_ClockTimer > 0);
     }
-#endif
 
     for (i = 0; i < numplayers; i++)
     {
@@ -7259,8 +7329,8 @@ Gfx *constructor_menu0F_mpcharsel(Gfx *DL)
     s32 name_x;
     s32 name_y;
 
-    numplayers = get_selected_num_players();
-    
+    numplayers = MP_SETUP_MENU_ROWS();
+
     DL = viSetFillColor(DL, 0, 0, 0);
     DL = viFillScreen(DL);
     DL = frontSetupMenuBackground(DL);
@@ -7391,7 +7461,7 @@ void interface_menu10_mphandicap(void)
     s32 i;
     s32 var_fp;
 
-    sp44 = get_selected_num_players();
+    sp44 = MP_SETUP_MENU_ROWS();
     var_fp = 0;
     viSetFovY(FOV_Y_F);
     viSetAspect(ASPECT_RATIO_SD);
@@ -7451,20 +7521,17 @@ void interface_menu10_mphandicap(void)
     set_item_visibility_in_objinstance(walletinst[0], SW_BLANK, 1);
     frontUpdateControlStickPosition();
 
-#ifndef TARGET_N64
     if (portMpWaitScreenExitPressed(sp44))
     {
         sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, DOOR_METAL_CLOSE2_SFX, NULL);
         frontChangeMenu(MENU_MP_OPTIONS, 0);
     }
     else
-#endif
     if (var_fp == sp44)
     {
         frontChangeMenu(MENU_MP_OPTIONS, 0);
     }
 }
-
 
 
 // Address 0x7F01317C NTSC
@@ -7491,7 +7558,7 @@ Gfx * constructor_menu10_mphandicap(Gfx *DL)
     s32 sp84;
     s32 padding5;
 
-    spCC = get_selected_num_players();
+    spCC = MP_SETUP_MENU_ROWS();
 
     DL = viSetFillColor(DL, 0, 0, 0);
     DL = viFillScreen(DL);
@@ -7588,10 +7655,6 @@ void update_menu11_mpcontrols(void) {
 }
 
 
-
-
-
-
 // Address 0x7F013608 NTSC
 // Address 0x7F013648 NTSC-J
 void interface_menu11_mpcontrols(void)
@@ -7600,21 +7663,19 @@ void interface_menu11_mpcontrols(void)
     s32 i;
     s32 var_fp;
 
-    sp44 = get_selected_num_players();
+    sp44 = MP_SETUP_MENU_ROWS();
     var_fp = 0;
     viSetFovY(FOV_Y_F);
     viSetAspect(ASPECT_RATIO_SD);
     viSetZRange(100.0f, 10000.0f);
     viSetUseZBuf(0);
 
-#ifndef TARGET_N64
     /* PORT: this menu is PLAYER OPTIONS and Rare's control
      * style picker below is not reached. A player's style is their Style row
      * now - [input] padN_style, which already outranked this screen's
      * controlstyle_player[] (options.c cur_player_get_control_type). */
     portPpoInterface();
     return;
-#endif
 
 #if defined(BUGFIX_R1)
     #define MAYBE_OR_JOYCOUNT_NOT_4 || joyGetControllerCount() != 4
@@ -7648,9 +7709,7 @@ void interface_menu11_mpcontrols(void)
                      * 2.4 freely; other pads keep the vanilla rules. */
                     // ... OR PLAYER_1 is 1.x OR controlstyle_player[i] is 1 + 2.x
                     if ((sp44 != 2) || (i != PLAYER_2) MAYBE_OR_JOYCOUNT_NOT_4 || (controlstyle_player[PLAYER_1] < CONTROLLER_CONFIG_PLENTY) || (controlstyle_player[i] >= CONTROLLER_CONFIG_GALORE)
-#ifndef TARGET_N64
                         || portJoyTwinStickCapable(PLAYER_1) || portJoyTwinStickCapable(i)
-#endif
                         )
                     {
                         controlstyle_player[i]--;
@@ -7658,9 +7717,7 @@ void interface_menu11_mpcontrols(void)
 
                     // ... AND PLAYER_1 is 1.x AND PLAYER_2 is 2.x
                     if ((sp44 == 2) && (i == PLAYER_1) MAYBE_AND_JOYCOUNT_4 && (controlstyle_player[PLAYER_1] < CONTROLLER_CONFIG_PLENTY) && (controlstyle_player[PLAYER_2] >= CONTROLLER_CONFIG_PLENTY)
-#ifndef TARGET_N64
                         && !portJoyTwinStickCapable(PLAYER_2)
-#endif
                         )
                     {
                         // PLAYER_2 is 1.1
@@ -7673,9 +7730,7 @@ void interface_menu11_mpcontrols(void)
             {
                 // ... controlstyle_player[i] is 2.x
                 if (((sp44 == 2) && (i == PLAYER_1) MAYBE_AND_JOYCOUNT_4) || controlstyle_player[i] >= CONTROLLER_CONFIG_PLENTY
-#ifndef TARGET_N64
                     || portJoyTwinStickCapable(i)
-#endif
                     )
                 {
                     // if controlstyle_player[i] < 2.4
@@ -7685,9 +7740,7 @@ void interface_menu11_mpcontrols(void)
 
                         // ... AND PLAYER_1 is 2.1 AND PLAYER_2 is 1.x
                         if ((i == PLAYER_1) && (controlstyle_player[PLAYER_1] == CONTROLLER_CONFIG_PLENTY) && (controlstyle_player[PLAYER_2] < CONTROLLER_CONFIG_PLENTY)
-#ifndef TARGET_N64
                             && !portJoyTwinStickCapable(PLAYER_1)
-#endif
                             )
                         {
                             // PLAYER_2 is 2.1
@@ -7744,14 +7797,12 @@ void interface_menu11_mpcontrols(void)
     set_item_visibility_in_objinstance(walletinst[0], SW_BLANK, 1);
     frontUpdateControlStickPosition();
 
-#ifndef TARGET_N64
     if (portMpWaitScreenExitPressed(sp44))
     {
         sndPlaySfx((struct ALBankAlt_s *) g_musicSfxBufferPtr, DOOR_METAL_CLOSE2_SFX, NULL);
         frontChangeMenu(MENU_MP_OPTIONS, 0);
     }
     else
-#endif
     if (var_fp == sp44)
     {
         frontChangeMenu(MENU_MP_OPTIONS, 0);
@@ -7760,7 +7811,6 @@ void interface_menu11_mpcontrols(void)
 #undef MAYBE_OR_JOYCOUNT_NOT_4
 #undef MAYBE_AND_JOYCOUNT_4
 }
-
 
 
 // Address 0x7F013980 NTSC
@@ -7787,11 +7837,9 @@ Gfx * constructor_menu11_mpcontrol(Gfx *DL)
     s32 sp84;
     s32 padding5;
 
-    spCC = get_selected_num_players();
+    spCC = MP_SETUP_MENU_ROWS();
 
-#ifndef TARGET_N64
     return portPpoDraw(DL);   /* PORT: PLAYER OPTIONS - see interface_menu11_mpcontrols */
-#endif
 
     DL = viSetFillColor(DL, 0, 0, 0);
     DL = viFillScreen(DL);
@@ -8742,7 +8790,8 @@ static Gfx *portMpStageConstruct(Gfx *DL)
     struct sImageTableEntry *simage;
     struct coord2d pos;
     struct coord2d half;
-    s32 i;
+    s32 i, frame;
+
 
     DL = viSetFillColor(DL, 0, 0, 0);
     DL = viFillScreen(DL);
@@ -8753,13 +8802,19 @@ static Gfx *portMpStageConstruct(Gfx *DL)
 
     half.f[0] = 34.0f;   /* constructor_menu12_mpstage's photo, 0x44 x 0x2C */
     half.f[1] = 22.0f;
-    for (i = 0; i < MP_STAGE_SELECTED_MAX; i++)
+    for (frame = port_mpstage_page * PORT_MPSTAGE_PAGE; frame < port_mpvis_n && frame < (port_mpstage_page + 1) * PORT_MPSTAGE_PAGE; frame++)
     {
-        simage = &mpstageselimages[multi_stage_setups[i].photo];
-        pos.f[0] = (f32) cursor_xpos_table_mission_select[i % PORT_MPSTAGE_COLS];
-        pos.f[1] = (f32) cursor_ypos_table_mission_select[i / PORT_MPSTAGE_COLS];
+        const s32 cell = frame % PORT_MPSTAGE_PAGE;
+        i = port_mpvis[frame];
+        simage = portMpStagePhoto(i);
+        pos.f[0] = (f32) cursor_xpos_table_mission_select[cell % PORT_MPSTAGE_COLS];
+        pos.f[1] = (f32) cursor_ypos_table_mission_select[cell / PORT_MPSTAGE_COLS];
         texSelect(&DL, simage, 1, 0, 2);
-        if (i == current_mp_stage_highlighted)
+        if (port_mpstage_pop >= 0 && check_if_mp_stage_unlocked(i))
+        {   /* an arena's versions are open: only the photos go dark (Murk: "don't darken the entire screen") */
+            display_image_at_position(&DL, &pos.f[0], &half.f[0], 0x44, 0x2C, 0, 0, 1, 0x28, 0x28, 0x28, 0xFF, simage->level > 0, 0);
+        }
+        else if (i == current_mp_stage_highlighted)
         {
             gDPSetCycleType(DL++, G_CYC_2CYCLE);
             gDPSetFogColor(DL++, 0xff, 0xff, 0xff, 0x0a);
@@ -8777,17 +8832,29 @@ static Gfx *portMpStageConstruct(Gfx *DL)
     }
 
     DL = microcode_constructor(DL);
-    for (i = 0; i < MP_STAGE_SELECTED_MAX; i++)
+    for (frame = port_mpstage_page * PORT_MPSTAGE_PAGE; frame < port_mpvis_n && frame < (port_mpstage_page + 1) * PORT_MPSTAGE_PAGE; frame++)
     {   /* the name along the photo's foot, as constructor_menu07_missionsel sets it */
+        const s32 cell = frame % PORT_MPSTAGE_PAGE;
         u8 name[32];
         s32 len, h = 0, w = 0, x, y;
-        const s32 colour = (i == current_mp_stage_highlighted) ? -0x100 : 0x96969600;
+        s32 colour;
+
+        i = port_mpvis[frame];
+        colour = (port_mpstage_pop >= 0) ? 0x46464600 : (i == current_mp_stage_highlighted) ? -0x100 : 0x96969600;
 
         if (!check_if_mp_stage_unlocked(i))
         {
-            continue;
+            if (!portMpStageTableOpen(i))
+            {
+                continue;
+            }
+            colour = 0x46464600;   /* closed by the scenario: its name stays, gray */
         }
         snprintf((char *) name, sizeof(name) - 1, "%s", (char *) langGet(multi_stage_setups[i].select_screen_text_preset));
+        if (i == MP_STAGE_RANDOM && multi_stage_setups[i].stage_id < 0)
+        {   /* the ? frame is named here (the cart's row may have no name) */
+            snprintf((char *) name, sizeof(name) - 1, "%s", "Random");
+        }
         for (len = 0; name[len] != '\0' && name[len] != '\n'; len++)
         {
             if (j_text_trigger == 0 && name[len] >= 'a' && name[len] <= 'z')
@@ -8798,17 +8865,22 @@ static Gfx *portMpStageConstruct(Gfx *DL)
         name[len] = '\n';
         name[len + 1] = '\0';
         textMeasure(&h, &w, name, ptrFontBankGothicChars, ptrFontBankGothic, 0);
-        x = cursor_xpos_table_mission_select[i % PORT_MPSTAGE_COLS] - 0x1F;
-        y = (cursor_ypos_table_mission_select[i / PORT_MPSTAGE_COLS] - h) + 0x1D;
+        x = cursor_xpos_table_mission_select[cell % PORT_MPSTAGE_COLS] - 0x1F;
+        y = (cursor_ypos_table_mission_select[cell / PORT_MPSTAGE_COLS] - h) + 0x1D;
         DL = microcode_constructor_related_to_menus(DL, x, y, x + w, y + h, 0);
         DL = textRender(DL, &x, &y, name, ptrFontBankGothicChars, ptrFontBankGothic, colour | 0xFF, viGetX(), viGetY(), 0, 0);
-        x = cursor_xpos_table_mission_select[i % PORT_MPSTAGE_COLS] - 0x1F;
-        y = (cursor_ypos_table_mission_select[i / PORT_MPSTAGE_COLS] - h) + 0x1D;
+        x = cursor_xpos_table_mission_select[cell % PORT_MPSTAGE_COLS] - 0x1F;
+        y = (cursor_ypos_table_mission_select[cell / PORT_MPSTAGE_COLS] - h) + 0x1D;
         DL = textRender(DL, &x, &y, name, ptrFontBankGothicChars, ptrFontBankGothic, colour | 0x64, viGetX(), viGetY(), 0, 0);
     }
 
     DL = microcode_constructor(DL);
+    if (port_mpstage_page < portMpStagePages() - 1)
+    {
+        DL = frontAddNextTabText(DL);   /* Rare's NEXT, only while a page follows */
+    }
     DL = frontAddPreviousTabText(DL);
+    DL = portMpVerConstruct(DL);   /* an arena's versions, over the greyed grid */
     DL = frontDrawCursor(DL);
     return DL;
 }
