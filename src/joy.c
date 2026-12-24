@@ -305,9 +305,60 @@ u8 joyGetConnectedControllers(void)
     return g_ConnectedControllers;
 }
 
+/* input_pc.c inputRumbleHushTick: a focus change stopped every motor, so a
+ * pak this file thinks is running is not - its next ON tick starts it again */
+void joyRumbleForget(void)
+{
+    s32 i;
+
+    for (i = 0; i < MAXCONTROLLERS; i++)
+    {
+        if (g_ContRumblePakCurrentState[i] == RUMBLEPAKSTATE_ON)
+        {
+            g_ContRumblePakCurrentState[i] = RUMBLEPAKSTATE_OFF;
+        }
+    }
+}
+
+/* PORT: whole 60 Hz fields since the last call. The rumble timer counts
+ * 60ths of a second, but joyPoll runs once per pump, so at 144 fps a 0.25 s
+ * burst lasted about 0.1 s and uncapped only a few ms: every game rumble was
+ * far weaker than at Max FPS Hardware (Discord 2026-11-19, the Flag Tag
+ * timer). Same clock as pcsched.c portRetraceDutyDue: 781250 counts a field. */
+static s32 joyRumbleFieldsDue(void)
+{
+    static u32 acc;
+    static u32 last;
+    static s32 primed;
+    u32 now = osGetCount();
+    u32 dt;
+    s32 n = 0;
+
+    if (!primed)
+    {
+        primed = 1;
+        last = now;
+        return 1;
+    }
+    dt = now - last;
+    last = now;
+    if (dt > 46875000u)
+    {   /* a stage load's gap: one field, not a burst */
+        dt = 781250u;
+    }
+    acc += dt;
+    while (acc >= 781250u)
+    {
+        acc -= 781250u;
+        n++;
+    }
+    return n;
+}
+
 void joyRumblePakTick(void)
 {
     s32 i;
+    const s32 fields = joyRumbleFieldsDue();   /* PORT */
 
     for (i = 0; i < MAXCONTROLLERS; i++)
     {
@@ -356,7 +407,7 @@ void joyRumblePakTick(void)
         }
         else
         {
-            g_ContRumblePakTimer60[i]--;
+            g_ContRumblePakTimer60[i] -= fields;   /* PORT: was --, once per pump */
 
             if (g_ContRumblePakTimer60[i] <= 0)
             {

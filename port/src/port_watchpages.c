@@ -90,7 +90,7 @@ static const struct PortWatchRowDef sHud[] = {
     { PWROW_OPT,       "always_crosshair", NULL, 0, 0 },
     /* Crosshair colour, where the folder has it. It is a STRING key, so it has its own kind: the
      * folder's named list shared through front.c portXhair*, shown under Always Crosshair. */
-    { PWROW_XHAIR,     NULL, "Crosshair Colour\n", 0, 0 },
+    { PWROW_XHAIR,     NULL, "Crosshair Color\n", 0, 0 },
     { PWROW_OPT,       "mission_timer",    NULL, 0, 0 },
     { PWROW_OPT,       "pause_pillars",    NULL, 0, 0 },
     /* aim lock, stamina sway and steady scope moved to General Settings */
@@ -152,6 +152,7 @@ static const struct PortWatchRowDef sVideo[] = {
     { PWROW_OPT,        "fullscreen", NULL, 0, 0, 1 },  /* display mode 3-way */
     { PWROW_RESOLUTION, NULL,         "Resolution\n", 0, 0 },   /* the window / fullscreen size */
     { PWROW_OPT,        "vsync",      NULL, 0, 0 },
+    { PWROW_OPT,        "gpu_sync",   NULL, 0, 0 },   /* the folder's Renderer page */
     { PWROW_OPT,        "widescreen", NULL, 0, 0 },
     { PWROW_OPT,        "hd_font",    NULL, 0, 0 },
     /* CLASSIC MODE SITS OVER WHAT IT FORCES: every row below it is one of
@@ -180,6 +181,7 @@ static const struct PortWatchRowDef sAudio[] = {
     { PWROW_OPT,       "sfx_volume",   "FX\n",    0, 0 },
     { PWROW_OPT,       "stereo_pan",   NULL, 0, 0 },
     { PWROW_OPT,       "mute_unfocused", NULL, 0, 0 },
+    { PWROW_OPT,       "mp_death_music", NULL, 0, 0 },
     { PWROW_BACK,      NULL, "Back\n", 0, 0 },
 };
 static const struct PortWatchRowDef sGraphics[] = {
@@ -252,6 +254,10 @@ static const struct PortBindDef sBindsPort[] = {
      * (joy_port.c portJoyPortUseMenuPressed / portJoyPortBackMenuPressed) */
     { "Menu Accept\n",       "menu_accept",    "menu_accept"    },
     { "Menu Back\n",         "menu_back",      "menu_back"      },
+    { "Gyro Recenter\n",     "gyro_recenter",  "gyro_recenter"  }, /* GYRO AIMING: recalibrate the pad's rest */
+    { "Gyro Hold\n",         "gyro_hold",      "gyro_hold"      }, /* GYRO AIMING Hold mode: the gyro works while this is held */
+    { "Screenshot\n",        "screenshot",     "screenshot"     }, /* the main window to Data/Screenshots (F12) */
+    { "Chat\n",              "chat",           "chat"           }, /* online text chat (T; netchat.c) */
     /* No N64 rows here: a, b and l are only on the N64 list, so each list shows just what its own
      * mode is about. The binds themselves are untouched. */
 };
@@ -286,12 +292,6 @@ extern s32         portXhairCount(void);
 extern const char *portXhairName(s32 i);
 extern s32         portXhairIndex(void);
 extern void        portXhairApply(s32 i);
-/* input_pc.c - the device picker's world */
-extern s32         portInputDeviceCount(void);
-extern const char *portInputDeviceLabel(s32 dev);
-extern s32         portInputDeviceIsRaphnet(s32 dev);
-extern s32         portInputDeviceBindText(s32 dev, const char *name, char *buf, s32 len);
-extern s32         portInputDeviceIniKey(s32 dev, const char *name, char *buf, s32 len);
 /* video.c - the keyboard's */
 extern s32         portVideoIniGetKey(const char *key, char *buf, s32 n);
 /* video.c - the window / fullscreen resolution list */
@@ -301,12 +301,6 @@ extern void        portVideoBindCaptureBegin(void);
 extern void        portVideoBindCaptureCancel(void);
 extern s32         portVideoBindCaptureTake(char *out, s32 len);
 
-/* rebinding a pad, in game (input_pc.c) */
-extern s32         portInputPadCaptureBegin(s32 dev);
-extern s32         portInputPadCaptureTick(void);
-extern s32         portInputPadCaptureTake(char *out, s32 len);
-extern void        portInputPadCaptureCancel(void);
-extern s32         portInputPadBindSet(s32 dev, const char *name, const char *token);
 extern s32         portVideoResCount(void);
 extern s32         portVideoResGet(s32 i, s32 *w, s32 *h);
 extern s32         portVideoResCurrent(void);
@@ -324,22 +318,17 @@ static s32 sDevice;
  * choice: binding the N64 list on a pad the port drives directly would offer
  * controls that belong to a control style that is not running.
  *
- * The hardware sniff (portInputDeviceIsN64) only picks the starting position;
+ * The hardware sniff only picks the starting position;
  * every device can move the row. A pad keeps its answer in padN_inputmode
  * (input_pc.c) so it persists and so bondview2's drive block reads the same
  * bit, while device 0 (mouse and keyboard) has no pad slot and keeps its answer
  * here. */
 #define BINDMODE_MAX_DEVICES 8
-extern s32  portInputDeviceIsN64(s32 dev);
-extern s32  portInputDeviceModeIsN64(s32 dev);
-extern void portInputDeviceModeSet(s32 dev, s32 isN64);
 
 /* Device-parameterised because the frontend's Options > CONTROL page shares these tables, this
  * mode and the capture underneath. The watch passes its own sDevice; nothing else reads it. */
 s32 portBindModeIsN64(s32 dev)
 {
-    extern s32 portInputPadIsN64(s32 slot);
-
     if (dev < 0 || dev >= BINDMODE_MAX_DEVICES)
     {
         return 0;
@@ -516,6 +505,7 @@ static const struct PortWatchRowDef sControllerPad[] = {
     /* pad1_swap_sticks removed from the menus as unneeded; ini-only */
     { PWROW_OPT, "deadzone",            NULL, 0, 0 },
     { PWROW_OPT, "deadzone_look",       NULL, 0, 0 },
+    { PWROW_OPT, "deadzone_outer",      NULL, 0, 0 },
     { PWROW_OPT, "trigger_threshold",   NULL, 0, 0 },
     { PWROW_OPT, "stick_scale",         NULL, 0, 0 },
     { PWROW_OPT, "rumble",              NULL, 0, 0 },
@@ -529,6 +519,26 @@ static const struct PortWatchRowDef sControllerMoreN64[] = {
     { PWROW_OPT, "pad1_lr_classic",     "Hold L+R = Classic Mode\n", 0, 0 }, /* classic mode shortcut */
 };
 
+/* PAD EXTRAS (input_pc.c): each row only for a pad that has the feature
+ * (portInputDeviceFeature), so a plain pad's page does not grow */
+static const struct PortWatchRowDef sControllerExtras[] = {
+    { PWROW_OPT, "pad1_rumble_strength",   NULL, 0, 0 },
+    { PWROW_OPT, "pad1_led",               NULL, 0, 0 },
+    { PWROW_OPT, "pad1_led_color",         NULL, 0, 0 },
+    { PWROW_OPT, "pad1_trigger_rumble",    NULL, 0, 0 },
+    { PWROW_OPT, "pad1_adaptive_triggers", NULL, 0, 0 },
+    { PWROW_OPT, "pad1_adaptive_strength", NULL, 0, 0 },
+    { PWROW_OPT, "pad1_touchpad",          NULL, 0, 0 },
+    { PWROW_OPT, "pad1_touch_sens",        NULL, 0, 0 },
+    /* GYRO (the folder's Gyro Aiming page): a pad with a gyro only */
+    { PWROW_OPT, "pad1_gyro",              NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_sens_x",       NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_sens_y",       NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_invert_y",     NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_space",        NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_deadzone",     NULL, 0, 0 },
+};
+
 static const struct PortWatchRowDef sControllerMoreMouse[] = {
     { PWROW_OPT, "mouse",            NULL, 0, 0 },
     /* mouse_mode retired: direct is the mouse, and the smoothed rate path was softer and laggier */
@@ -536,6 +546,7 @@ static const struct PortWatchRowDef sControllerMoreMouse[] = {
     { PWROW_OPT, "mouse_sens_x",     NULL, 0, 0 },
     { PWROW_OPT, "mouse_sens_y",     NULL, 0, 0 },
     { PWROW_OPT, "mouse_sens_aim",   NULL, 0, 0 },
+    { PWROW_OPT, "mouse_accel",      NULL, 0, 0 },
     { PWROW_OPT, "p1_hybrid",        NULL, 0, 0 },
     /* aim inversion: the face's own Look Up/Down row, so both edit one value */
     { PWROW_PLAYEROPT, NULL, NULL, PLAYER_OPTION_LOOK, 0 },
@@ -545,7 +556,9 @@ static const struct PortWatchRowDef sCtlGeneral[] = {
     { PWROW_OPT,  "detonate_use_reload", NULL, 0, 0 },
     { PWROW_OPT,  "shoot_next_prev",     NULL, 0, 0 },
     { PWROW_OPT,  "no_aim_crouch",       NULL, 0, 0 },
+    { PWROW_OPT,  "cutscene_actions",    NULL, 0, 0 },
     { PWROW_OPT,  "background_input",    NULL, 0, 0 },
+    { PWROW_OPT,  "hidapi_steam",        NULL, 0, 0 },
     { PWROW_BACK, NULL, "Back\n", 0, 0 },
 };
 
@@ -579,6 +592,16 @@ static void dynPush(s32 kind, const char *key, const char *label, s32 arg)
     sDynCount++;
 }
 
+/* one row of a static table onto the page being built; a full page drops it */
+static void dynAppend(const struct PortWatchRowDef *row)
+{
+    if (sDynCount < PORTWATCH_DYN_MAX)
+    {
+        sDyn[sDynCount] = *row;
+        sDynCount++;
+    }
+}
+
 static void dynBuild(s32 page)
 {
     s32 i;
@@ -592,6 +615,7 @@ static void dynBuild(s32 page)
     sDynDevice = sDevice;
     sDynShape = shape;
     sDynCount = 0;
+
 
     if (page == PORTWATCH_CONTROLLER)
     {
@@ -660,16 +684,14 @@ static void dynBuild(s32 page)
         {
             if (sCtlGeneral[i].kind != PWROW_BACK)
             {
-                sDyn[sDynCount] = sCtlGeneral[i];
-                sDynCount++;
+                dynAppend(&sCtlGeneral[i]);
             }
         }
         if (portInputDeviceIsRaphnet(sDevice))
         {
             for (i = 0; i < (s32)(sizeof(sControllerMoreN64) / sizeof(sControllerMoreN64[0])); i++)
             {
-                sDyn[sDynCount] = sControllerMoreN64[i];
-                sDynCount++;
+                dynAppend(&sControllerMoreN64[i]);
             }
         }
         dynPush(PWROW_BACK, NULL, "Back\n", 0);
@@ -681,23 +703,31 @@ static void dynBuild(s32 page)
     {
         for (i = 0; i < (s32)(sizeof(sControllerMoreMouse) / sizeof(sControllerMoreMouse[0])); i++)
         {
-            sDyn[sDynCount] = sControllerMoreMouse[i];
-            sDynCount++;
+            dynAppend(&sControllerMoreMouse[i]);
         }
     }
     else
     {
+        if (strcmp(portInputDeviceBatteryText(sDevice), "\n") != 0)
+        {   /* the pad's power on a line of its own (rowLabelShared reads it live) */
+            dynPush(PWROW_HINT, NULL, NULL, 1);
+        }
         for (i = 0; i < (s32)(sizeof(sControllerPad) / sizeof(sControllerPad[0])); i++)
         {
-            sDyn[sDynCount] = sControllerPad[i];
-            sDynCount++;
+            dynAppend(&sControllerPad[i]);
+        }
+        for (i = 0; i < (s32)(sizeof(sControllerExtras) / sizeof(sControllerExtras[0])); i++)
+        {
+            if (portInputDeviceFeature(sDevice, sControllerExtras[i].key + 5))   /* + 5: past "pad1_" */
+            {
+                dynAppend(&sControllerExtras[i]);
+            }
         }
         if (bindModeIsN64())
         {
             for (i = 0; i < (s32)(sizeof(sControllerMoreN64) / sizeof(sControllerMoreN64[0])); i++)
             {
-                sDyn[sDynCount] = sControllerMoreN64[i];
-                sDynCount++;
+                dynAppend(&sControllerMoreN64[i]);
             }
         }
     }
@@ -936,8 +966,8 @@ static const char *rowLabelShared(s32 page, s32 row)
         return d->label;
     }
     if (d->kind == PWROW_HINT)
-    {   /* the line under Input: the device's name */
-        return portWatchDeviceText();
+    {   /* the line under Input: the device's name; arg 1 = the pad's power */
+        return (d->arg == 1) ? portInputDeviceBatteryText(sDevice) : portWatchDeviceText();
     }
     if (d->kind == PWROW_ACTION)
     {

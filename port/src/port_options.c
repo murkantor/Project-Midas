@@ -27,14 +27,13 @@
 #include <stdlib.h> /* atexit: portOptSaveHold's quit-time flush */
 #include <string.h>
 #include <ultra64.h>
+#include "port_input.h"
+#include "port_joyport.h"
+#include "port_options.h"
 
 /* strong on the owning side, weak no-op in libultra_shim.c */
 extern s32 portVideoOptionGet(const char *key, s32 *out);
 extern s32 portVideoOptionSet(const char *key, s32 value);
-extern s32 portInputOptionGet(const char *key, s32 *out);
-extern s32 portInputOptionSet(const char *key, s32 value);
-extern s32 portJoyPortOptionGet(const char *key, s32 *out);
-extern s32 portJoyPortOptionSet(const char *key, s32 value);
 extern s32 portIniWriteStrs(const char *section, const char *const *keys, const char *const *vals, s32 n);
 
 enum {
@@ -723,6 +722,17 @@ s32 portOnlineTestBuild(void)
 s32 portOptIsToggle(s32 i)
 {
     return (i >= 0 && i < PORTOPT_COUNT) && (sOpts[i].kind == KIND_TOGGLE);
+}
+
+/** 1 = a toggle whose row READS on - what a screen draws red. A row shown inverted (Player Floor
+ * Snap: the stored 0 reads ON) answers by what it shows, not by what is stored. */
+s32 portOptToggleShownOn(s32 i)
+{
+    if (!portOptIsToggle(i))
+    {
+        return 0;
+    }
+    return (portOptGet(i) != 0) != (sOpts[i].valueText == sFloorSnapText);
 }
 
 s32 portOptGet(s32 i)

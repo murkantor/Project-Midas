@@ -281,6 +281,10 @@ s32 portJoyPortSetOption(const char *key, const char *value)
         sNoAimCrouch = atoi(value) != 0;
         return 1;
     }
+    if (strcmp(key, "cutscene_actions") == 0) {
+        sCutsceneActions = atoi(value) != 0;
+        return 1;
+    }
     /* padN_<the same two>: input_pc.c's padN_ arm is asked first and turns
      * these down (they are not pad controls), so they arrive here */
     if (strncmp(key, "pad", 3) == 0 && key[3] >= '1' && key[3] <= '4' && key[4] == '_') {
@@ -362,9 +366,8 @@ static s32 joyPortChordBack(s32 pad, s32 act)
     return sShootNextPrev && sShootTap[pad] && sPrevDown[pad][act];
 }
 
-/** What is in force for one player: `which` 0 = always walk, 1 = use+reload
-  * detonates, 2 = look up/down, 3 = look
- * ahead. Values 2 and 3 answer the player's OWN value or -1 for none; the
+/** What is in force for one player: `which` is a PORTJOY_PADOPT_* (port_joyport.h).
+ * LOOK_UPDOWN, LOOK_AHEAD and AUTO_AIM answer the player's OWN value or -1 for none; the
  * global they fall back to lives in options.c (portPlayerLookUpright /
  * portPlayerLookAhead). */
 s32 portJoyPortPadOptGet(s32 pad, s32 which)
@@ -372,16 +375,16 @@ s32 portJoyPortPadOptGet(s32 pad, s32 which)
     if (pad < 0 || pad >= PORT_PADS) {
         return 0;
     }
-    if (which == 0) {
+    if (which == PORTJOY_PADOPT_ALWAYS_WALK) {
         return sAlwaysWalk[pad];
     }
-    if (which == 2) {
+    if (which == PORTJOY_PADOPT_LOOK_UPDOWN) {
         return sPadLookOwn[pad];
     }
-    if (which == 3) {
+    if (which == PORTJOY_PADOPT_LOOK_AHEAD) {
         return sPadLookAheadOwn[pad];
     }
-    if (which == 4) {
+    if (which == PORTJOY_PADOPT_AUTO_AIM) {
         return sPadAutoAimOwn[pad];
     }
     return (sPadDetonateOwn[pad] >= 0) ? sPadDetonateOwn[pad] : sDetonateUseReload;
@@ -418,6 +421,10 @@ s32 portJoyPortOptionGet(const char *key, s32 *out)
         *out = sNoAimCrouch;
         return 1;
     }
+    if (strcmp(key, "cutscene_actions") == 0) {
+        *out = sCutsceneActions;
+        return 1;
+    }
     return 0;
 }
 
@@ -437,6 +444,10 @@ s32 portJoyPortOptionSet(const char *key, s32 v)
     }
     if (strcmp(key, "no_aim_crouch") == 0) {
         sNoAimCrouch = v != 0;
+        return 1;
+    }
+    if (strcmp(key, "cutscene_actions") == 0) {
+        sCutsceneActions = v != 0;
         return 1;
     }
     return 0;
@@ -661,11 +672,33 @@ extern int bondinvGetCurEquippedItem(void);
 extern void bondinvSetCurEquippedItem(int current_item);
 extern s32 bondinvGetTextbyInvIndex(s32 index);
 
+/**
+ * The PHYSICAL pad that drives player p (player N = pad N), -1 if none.
+ * Port-Netplay: in a netgame the one physical pad (slot 0, merged by the
+ * shim) is relocated to whatever SEAT this machine plays (net.c
+ * netInjectPads), so the local seat reads pad 0's Port actions and every
+ * remote seat - a replica driven from the wire - reads none. Without this a
+ * client at seat 1-3 lost its reload/use/wheel binds and applied them to
+ * its local sim of the host's pawn instead (same family as the F33 mouse
+ * seat fix in bondview2.c). Offline / in the lobby: identity.
+ */
+static s32 joyPortPhysPad(s32 p)
+{
+    return (p >= 0 && p < PORT_PADS) ? p : -1;
+}
+
+/* the PHYSICAL pad only: remote seats have none (twin-stick reads must never
+ * touch this machine's controller for another player's pawn) */
+static s32 joyPortPhysPadStrict(s32 p)
+{
+    return (p >= 0 && p < PORT_PADS) ? p : -1;
+}
+
+
 /** The pad of the player whose tick this is (player N = pad N), -1 if none. */
 static s32 joyPortPad(void)
 {
-    s32 p = get_cur_playernum();
-    return (p >= 0 && p < PORT_PADS) ? p : -1;
+    return joyPortPhysPad(get_cur_playernum());
 }
 
 static s32 joyPortPermitted(void)
@@ -802,7 +835,11 @@ s32 portJoyPortWeaponStep(void)
     prev = portJoyPortTake(pad, PORTACT_PREV_WEAPON);
     next = portJoyPortTake(pad, PORTACT_NEXT_WEAPON);
     if (!joyPortPermitted()) {
-        return 0;
+        extern s32 portCutsceneActionsLive(void);   /* bondview2.c: Cutscene Actions */
+
+        if (!portCutsceneActionsLive()) {
+            return 0;
+        }
     }
     if (joyPortDbg() && (prev || next)) {
         portConLogf("ge: joyport: weapon %s (right=%d left=%d before)\n", next ? "NEXT" : "PREV",
@@ -831,9 +868,14 @@ s32 portJoyPortUseTap(void)
     }
     /* permission FIRST: while the watch is up the latch must survive for
      * portJoyPortUseMenuPressed (use = Confirm there); a press nobody
-     * takes expires by itself (PORT_LATCH_MAX_POLLS) */
+     * takes expires by itself (PORT_LATCH_MAX_POLLS). Cutscene Actions
+     * lets it through on an intro camera (bondview2.c). */
     if (!joyPortPermitted()) {
-        return 0;
+        extern s32 portCutsceneActionsLive(void);
+
+        if (!portCutsceneActionsLive()) {
+            return 0;
+        }
     }
     joyPortDrop(pad, PORTACT_MENU_ACCEPT); /* menu-only: drop banked presses */
     p = portJoyPortTake(pad, PORTACT_USE);
@@ -938,7 +980,8 @@ s32 portJoyPortDetonate(s32 minesInHand)
  */
 s32 portJoyPortUseMenuPressed(s32 pad)
 {
-    if (pad < 0 || pad >= PORT_PADS) {
+    pad = joyPortPhysPad(pad); /* the argument is a PLAYER number */
+    if (pad < 0) {
         return 0;
     }
     { /* both taken, so one press never fires twice */
@@ -976,7 +1019,8 @@ s32 portJoyPortUseHeld(s32 pad)
 s32 portJoyPortBackMenuPressed(s32 pad)
 {
     s32 a, b;
-    if (pad < 0 || pad >= PORT_PADS) {
+    pad = joyPortPhysPad(pad); /* the argument is a PLAYER number */
+    if (pad < 0) {
         return 0;
     }
     a = portJoyPortTake(pad, PORTACT_PREV_INV);
@@ -1013,16 +1057,22 @@ s32 portJoyPortSkipPressed(s32 pad)
 {
     s32 hit = 0;
     s32 i;
-    if (pad < 0 || pad >= PORT_PADS) {
+    pad = joyPortPhysPad(pad); /* the argument is a PLAYER number */
+    if (pad < 0) {
         return 0;
     }
     /* Every one-shot Port action counts as a skip (reload, use, walk toggle,
      * weapon and gadget cycling, crouch toggle, watch pages, objectives); held
      * movement modifiers (walk / run / crouch hold) and the sticks do not.
-     * watch_up / watch_down act only in the watch, so they do not skip either. */
+     * watch_up / watch_down act only in the watch, so they do not skip either,
+     * nor does gyro_recenter (a calibration, not a press at the game). */
     for (i = 0; i < PORTACT_COUNT; i++) {
-        if (i == PORTACT_WATCH_UP || i == PORTACT_WATCH_DOWN) {
+        if (i == PORTACT_WATCH_UP || i == PORTACT_WATCH_DOWN || i == PORTACT_GYRO_RECENTER
+            || i == PORTACT_SCREENSHOT) {   /* a screenshot never skips what it is taking */
             continue;
+        }
+        if ((i == PORTACT_USE || i == PORTACT_PREV_WEAPON || i == PORTACT_NEXT_WEAPON) && sCutsceneActions) {
+            continue;   /* Cutscene Actions: use and the weapon binds act instead (bondview2.c) */
         }
         if (sPortActs[i].oneshot && portJoyPortTake(pad, i)) {
             hit = 1;
@@ -1040,7 +1090,8 @@ s32 portJoyPortSkipPressed(s32 pad)
  */
 s32 portJoyPortWatchObjectivesPressed(s32 pad)
 {
-    if (pad < 0 || pad >= PORT_PADS) {
+    pad = joyPortPhysPad(pad); /* the argument is a PLAYER number */
+    if (pad < 0) {
         return 0;
     }
     if (!portJoyPortTake(pad, PORTACT_WATCH_OBJECTIVES)) {
@@ -1544,6 +1595,10 @@ static void joyPortTwinAutoParse(void)
 /** 1 = pad has a right stick to twin-stick with (menus: 2.x allowed for that player). */
 s32 portJoyTwinStickCapable(s32 pad)
 {
+    pad = joyPortPhysPadStrict(pad); /* the argument is a PLAYER number: remote seats own no pad */
+    if (pad < 0) {
+        return 0;
+    }
     if (sTwinAuto < 0) {
         joyPortTwinAutoParse();
     }
@@ -1573,6 +1628,10 @@ s32 portJoyTwinStickCapable(s32 pad)
  */
 s32 portJoyTwinStickRead(s32 pad, s8 *x, s8 *y, s32 muteC, s32 lookOnPad1)
 {
+    pad = joyPortPhysPadStrict(pad); /* PLAYER number in; a remote seat's second pad comes off the wire instead */
+    if (pad < 0) {
+        return 0;
+    }
     s32 ok = 0;
     if (sTwinAuto < 0) {
         joyPortTwinAutoParse();

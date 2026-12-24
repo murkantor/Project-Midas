@@ -11122,7 +11122,7 @@ void append_text_ammo_amount_word(u8 *buffer, AMMOTYPE ammotype,u32 amount)
 void apped_text_ammotype(u8 *buffer, AMMOTYPE ammotype, s32 amount)
 {
     u8 *textfiletext;
-    if (((ammotype == AMMO_9MM) || (ammotype == AMMO_9MM_2)) || (ammotype == AMMO_RIFLE))
+    if (((ammotype == AMMO_9MM) || (ammotype == AMMO_9MM_2)) || ((s32) ammotype == portCartAmmoPlainType()))
     {
         textfiletext = langGet(getStringID(LPROPOBJ,PROPOBJ_STR_05_AMMO)); //ammo
         strcat(buffer,textfiletext);
@@ -11163,6 +11163,16 @@ void apped_text_ammotype(u8 *buffer, AMMOTYPE ammotype, s32 amount)
             }
             else
             {
+                s32 cartid = 0;
+
+                if (portCartAmmoSwitch(2, ammotype, &cartid))
+                {   /* this cart's own word for the type (cartconst.c): Tournament Edition's silver bullet */
+                    if (cartid != 0)
+                    {
+                        strcat(buffer, langGet(cartid));
+                    }
+                }
+                else
                 switch(ammotype)
                 {
                     case AMMO_SHOTGUN:
@@ -11442,6 +11452,10 @@ s32 get_ammo_in_magazine(AmmoCrateRecord *crate)
 {
     s32 qty = 1;
 
+    if (portCartAmmoSwitch(1, crate->ammoType, &qty))
+    {   /* this cart's own amounts (cartconst.c) */
+    }
+    else
     switch (crate->ammoType)
     {
         case AMMO_9MM:     qty = 10; break;
@@ -11474,6 +11488,10 @@ s32 ammo_collected_from_weapon(WeaponObjRecord *weapon)
         return 0;
     }
 
+    if (portCartAmmoSwitch(0, ammotype, &qty))
+    {   /* this cart's own amounts (cartconst.c): Tournament Edition's Moonraker gives 30 */
+    }
+    else
     switch (ammotype)
     {
         case AMMO_9MM:          qty = 10; break;
@@ -12226,7 +12244,11 @@ TICKOP objTickPlayer(struct PropRecord* prop)
         }
     }
 
-    if ((bondviewGetPlayerPitchRadians() < -0.7853982f) && (g_CurrentPlayer->magnetattracttime < 0))
+    if ((bondviewGetPlayerPitchRadians() < -0.7853982f) && (g_CurrentPlayer->magnetattracttime < 0)
+        /* PORT: the Pickups at Any Angle Tweak lifts the "looking more than
+         * 45 degrees down" refusal, solo only (video.c portPickupAnyPitch) */
+        && !portPickupAnyPitch()
+        )
     {
         return TICKOP_NONE;
     }
@@ -15957,7 +15979,7 @@ Gfx *countdownTimerRender(Gfx *DL)
     s32 unused;
     f32 time;
 
-    if (clock_drawn_flag == 0) {
+    if (portClockHiddenSeat(get_cur_playernum()) == 0) {   /* Co-Op: this player's reasons too */
 
         time = clock_time;
         if (time < 0.0f) {
@@ -15968,14 +15990,11 @@ Gfx *countdownTimerRender(Gfx *DL)
         secs = (s32) floorFloat(time / 60.0f) - (mins * 60);
         ms = ((s32) floorFloat((time * 100.0f) / 60.0f) - (mins * 6000)) - (secs * 100);
 
-#ifndef TARGET_N64
         {   /* HUD Scale (options.c): the clock is laid out about the screen's
              * centre column and the view's bottom */
-            extern Gfx *portHudScaleBegin(Gfx *gdl, f32 x, f32 y);
 
             DL = portHudScaleBegin(DL, (f32) viGetX() * 0.5f, (f32) (viGetViewTop() + viGetViewHeight()));
         }
-#endif
         DL = microcode_constructor(DL);
 
         #if defined(VERSION_US) || defined(VERSION_JP)
@@ -15996,20 +16015,20 @@ Gfx *countdownTimerRender(Gfx *DL)
         DL = gunDrawHudInteger(DL, secs % 10, 0xA4, HUDHALIGN_MIDDLE, (viGetViewTop() + viGetViewHeight()) - valign_offset, HUDVALIGN_MIDDLE, 1);
 
         // :
-        DL = gunDrawHudString(DL, &D_80052A44, 0xAD, HUDHALIGN_MIDDLE, (viGetViewTop() + viGetViewHeight()) - valign_offset, HUDVALIGN_MIDDLE, 1);
+        {   /* PORT: a '.' before the hundredths, as the mission timer (m:ss.cc) */
+            static char dot[] = ".\n";   /* Rare's HUD strings end in a newline, as D_80052A44 */
+
+            DL = gunDrawHudString(DL, (s8 *) dot, 0xAD, HUDHALIGN_MIDDLE, (viGetViewTop() + viGetViewHeight()) - valign_offset, HUDVALIGN_MIDDLE, 1);
+        }
 
         // Milliseconds
         DL = gunDrawHudInteger(DL, (ms % 100) / 10, 0xB6, HUDHALIGN_MIDDLE, (viGetViewTop() + viGetViewHeight()) - valign_offset, HUDVALIGN_MIDDLE, 1);
         DL = gunDrawHudInteger(DL, ms % 10, 0xBE, HUDHALIGN_MIDDLE, (viGetViewTop() + viGetViewHeight()) - valign_offset, HUDVALIGN_MIDDLE, 1);
 
         DL = combiner_bayer_lod_perspective(DL);
-#ifndef TARGET_N64
         {
-            extern Gfx *portHudScaleEnd(Gfx *gdl);
-
             DL = portHudScaleEnd(DL);
         }
-#endif
     }
 
     return DL;

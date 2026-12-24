@@ -1565,7 +1565,13 @@ void gunCreateBeamForHand(enum GUNHAND hand)
         + ((diff1_x * diff2_x)
         + (diff1_y * diff2_y)));
 
-    if (val > 0.08726647f)
+    /* PORT: the Watch Laser's beam is always given to the body (Murk 2026-12-13: "the blue line
+     * that comes out is visible about one in 10 times to another player"). The test below drops
+     * a tracer whose line from the body's muzzle is more than 5 degrees off the line from the
+     * first-person one - nothing for a bullet that lands rooms away, but the laser reaches 300
+     * units, where the two muzzles are almost never that well lined up. Rare never had it in
+     * Multiplayer. */
+    if (val > 0.08726647f && getCurrentPlayerWeaponId(hand) != ITEM_WATCHLASER)
     {
         return;
     }

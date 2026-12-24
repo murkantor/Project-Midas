@@ -535,27 +535,7 @@ void portAcmdRun(Acmd *list, s32 count)
 
         case A_LOADBUFF:
         case A_SAVEBUFF:
-            if (w1 < 0x01000000) {
-                /* bring-up (GE_DUMP_BOND): garbage RAM address emitted -
-                 * photograph the command window once, then skip */
-                static s32 warned2;
-
-                if (!warned2) {
-                    f32 v[14];
-                    s32 k;
-                    s32 lo = (c >= 6) ? c - 6 : 0;
-
-                    warned2 = 1;
-                    v[0] = (f32)op;
-                    v[1] = (f32)c;
-                    for (k = 0; k < 6; k++) {
-                        v[2 + k * 2] = (f32)list[lo + k].words.w0;
-                        v[3 + k * 2] = (f32)list[lo + k].words.w1;
-                    }
-                    ge_dbg_vec("acmd BAD LDSV op/idx/window", v, 14);
-                }
-                break;
-            }
+            /* portAcmdValidate has already refused a frame with a bad address here */
             if (op == A_LOADBUFF) {
                 u32 n = (s_BufCount + 7) & ~7u;
 
@@ -592,30 +572,7 @@ void portAcmdRun(Acmd *list, s32 count)
             break;
 
         case A_ADPCM:
-            /* legit state blobs live in the music heap (static .bss,
-             * >= exe base 0x10000000) or memp arenas (0x2F......) - a
-             * low "pointer" is emitted garbage */
-            if (w1 < 0x01000000 || (w1 & 1)) {
-                /* bring-up (GE_DUMP_BOND): a garbage state pointer got
-                 * emitted - dump the command neighbourhood once and skip
-                 * the decode instead of crashing */
-                static s32 warned;
-
-                if (!warned) {
-                    f32 v[13];
-                    s32 k;
-                    s32 lo = (c >= 6) ? c - 6 : 0;
-
-                    warned = 1;
-                    v[0] = (f32)c;
-                    for (k = 0; k < 6; k++) {
-                        v[1 + k * 2] = (f32)list[lo + k].words.w0;
-                        v[2 + k * 2] = (f32)list[lo + k].words.w1;
-                    }
-                    ge_dbg_vec("acmd BAD ADPCM idx/window-6w0w1", v, 13);
-                }
-                break;
-            }
+            /* a garbage state pointer never gets here: portAcmdValidate */
             portAcmdAdpcm((w0 >> 16) & 0xFF, (void *)w1);
             break;
 
@@ -934,7 +891,7 @@ static void portAudioClose(void)
     }
 }
 
-/* Returns 1 when a device is open; on failure the pump retries later. */
+/* Returns 1 when a device is open; on failure the thread retries later. */
 static s32 portAudioInit(void)
 {
     SDL_AudioSpec want;
@@ -947,6 +904,7 @@ static s32 portAudioInit(void)
     int frames = 0;
     s32 n, i;
 
+    portAudioCfgApply();
     memset(&want, 0, sizeof(want));
     memset(&have, 0, sizeof(have));
     /* The synth stays at 22050 Hz and the stream resamples; a [audio] rate asks
@@ -1404,16 +1362,23 @@ extern unsigned long long g_PortAudioUs;
 
 /**
  * Size of the next audio frame: multiples of 16 samples averaging exactly one
- * field of output (367.5 at 60 Hz), so the paced frames keep step with the game.
+ * field of output (367.5 at 60 Hz), or half of one with [audio] frame=half, so
+ * the frames keep step with the game's own field clock on average.
  */
 static u32 portAudioFrameSamples(void)
 {
-    static s32 s_Debt; /* samples owed, in 1/PORT_AUDIO_FIELD_HZ units */
+    const s32 div = PORT_AUDIO_FIELD_HZ * (s_CfgHalfFrame ? 2 : 1);
     s32 size;
 
-    s_Debt += PORT_AUDIO_RATE;
-    size = ((s_Debt / PORT_AUDIO_FIELD_HZ) + 8) & ~15;
-    s_Debt -= size * PORT_AUDIO_FIELD_HZ;
+    if (g_FrameSize == 0) {
+        return 368;
+    }
+    s_FrameDebt += PORT_AUDIO_RATE;
+    size = ((s_FrameDebt / div) + 8) & ~15;
+    if (size < 16) {
+        size = 16;
+    }
+    s_FrameDebt -= size * div;
 
     return (u32) size;
 }

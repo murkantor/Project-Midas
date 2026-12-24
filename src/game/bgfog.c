@@ -105,6 +105,7 @@ f32 g_ScaledDifferenceFromFarFogIntensity = 0.0;
 /**
  * Address 0x80044DCC.
 */
+//D:80044DCC
 CurrentEnvironmentRecord g_CurrentEnvironment = {
     0x384, // s32 DifferenceFromFarIntensity;
     0x3e8, // u32 FarIntensity;
@@ -686,6 +687,8 @@ void fogSwitchToSolosky2(f32 arg0)
  *
  * Address 0x7F0BB070.
 */
+#define FOG_FREECAM() 0
+
 Gfx *fogSetRenderFogColor(Gfx *gdl, s32 arg1)
 {
     if (g_FogSkyIsEnabled == 0)
@@ -739,7 +742,7 @@ s32 fogPositionIsVisibleThroughFog(coord3d *pos, f32 range)
     coord3d *player_pos;
     Mtxf *player_mtx;
 
-    if (g_FogSkyIsEnabled == 0)
+    if (g_FogSkyIsEnabled == 0 || FOG_FREECAM())
     {
         return 1;
     }
@@ -773,7 +776,7 @@ NearFogRecord *fogGetNearFogValuesP(void)
 */
 s32 fogGetPropDistColor(PropRecord *prop, rgba_f32 *color)
 {
-    if (g_FogSkyIsEnabled == 0)
+    if (g_FogSkyIsEnabled == 0 || FOG_FREECAM())
     {
         return 2; // No fog, props cannot be obscured by fog
     }

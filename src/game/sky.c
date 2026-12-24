@@ -499,6 +499,19 @@ Gfx *skyRender(Gfx *gdl)
     scale = get_room_data_float1() / 30.0f;
     sp430 = FALSE;
     env = fogGetCurrentEnvironmentp();
+    {   /* GE_SKYDBG=1 (diag): the sky record every 120th draw - a cart's script may set it (Paradox) */
+        static s32 dbg = -1, calls;
+
+        if (dbg < 0)
+        {
+            dbg = getenv("GE_SKYDBG") != NULL;
+        }
+        if (dbg && (calls++ % 120) == 0)
+        {
+            printf("ge: sky: clouds=%d rgb=%d,%d,%d repeat=%.0f cloud rgb=%.0f,%.0f,%.0f\n", env->Clouds, env->Red, env->Green, env->Blue,
+                   env->CloudRepeat, env->CloudRed, env->CloudGreen, env->CloudBlue);
+        }
+    }
 
     if (!fogGetCurrentEnvironmentp()->Clouds)
     {

@@ -60,19 +60,13 @@
 #include <direct.h> /* _mkdir */
 #endif
 #include <ultra64.h>
+#include "port_input.h"
+#include "port_joyport.h"
 
 extern const char *portRootPath(const char *name); /* main.c: <exe dir>/name */
 extern void portConLogf(const char *fmt, ...);       /* port_console.c */
 extern s32 portVideoIniSetKey(const char *key, const char *value);
 
-/* input_pc.c - by pad SLOT, which is what a player is */
-extern s32 portInputSlotDevice(s32 slot);
-extern s32 portInputStyleRaw(s32 slot);
-extern const char *portInputStyleName(s32 code);
-extern s32 portInputStyleCode(const char *name);
-extern void portInputDeviceStyleSet(s32 dev, s32 style);
-extern s32 portInputDeviceModeIsN64(s32 dev);
-extern void portInputDeviceModeSet(s32 dev, s32 isN64);
 extern s32 portPlayerLookUpright(s32 player);   /* options.c: 1 upright, 0 reverse, the player's own or the global */
 extern s32 portPlayerLookAhead(s32 player);     /* options.c: 1 on, 0 off, the player's own or the global */
 extern s32 portPlayerAutoAim(s32 player);       /* options.c: the same for Auto-Aim */
@@ -622,7 +616,7 @@ static void profFormat(s32 player, const char *clean, char *out, size_t size)
         /* Only record a mode the player CHOSE. A guessed one (a raphnet, an
          * N64-named pad) written as explicit would force it onto whatever pad
          * loads the profile next. */
-        extern s32 portInputDeviceModeRaw(s32 dev);   /* input_pc.c: 0 auto / 1 port / 2 n64 */
+        /* input_pc.c: 0 auto / 1 port / 2 n64 */
         const s32 rawmode = portInputDeviceModeRaw(dev);
 
         if (rawmode != 0)
@@ -670,7 +664,7 @@ static void profFormat(s32 player, const char *clean, char *out, size_t size)
         }
     }
     /* always_walk is retired: no longer written; an old profile's line is read and ignored */
-    PROF_PUT("detonate_use_reload=%d\n", (int) portJoyPortPadOptGet(player, 1));
+    PROF_PUT("detonate_use_reload=%d\n", (int) portJoyPortPadOptGet(player, PORTJOY_PADOPT_DETONATE));
     PROF_PUT("[multiplayer]\n");
     /* Save the character the MP setup picked. Before it has picked one
      * (player_char -1: fresh boot, solo play), keep the file's own, so changing
@@ -905,15 +899,15 @@ s32 portProfileLoad(s32 player, s32 i)
         }
         else if (strcmp(line, "look_updown") == 0)
         {
-            portJoyPortPadOptSet(player, 2, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_LOOK_UPDOWN, atoi(val) != 0);
         }
         else if (strcmp(line, "look_ahead") == 0)
         {
-            portJoyPortPadOptSet(player, 3, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_LOOK_AHEAD, atoi(val) != 0);
         }
         else if (strcmp(line, "auto_aim") == 0)
         {
-            portJoyPortPadOptSet(player, 4, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_AUTO_AIM, atoi(val) != 0);
         }
         else if (strcmp(line, "crosshair_color") == 0)
         {   /* through midas.ini's own parser, so "default" / hex / "-" mean what they mean there */
@@ -960,7 +954,7 @@ s32 portProfileLoad(s32 player, s32 i)
         }
         else if (strcmp(line, "detonate_use_reload") == 0)
         {
-            portJoyPortPadOptSet(player, 1, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_DETONATE, atoi(val) != 0);
         }
         else if (strcmp(line, "character") == 0)
         {   /* every character is open on the port (front.c num_chars_selectable_mp) */

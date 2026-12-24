@@ -496,8 +496,58 @@ void sub_GAME_7F0B37EC(void) {
     u8 cur;
     u32 masked;
 
-    ptr = (u8 *)specialportalarray;
-    end = (u8 *)&g_BgCurrentRoom;
+    /* PORT: THE PLAYING CART'S TABLE (Murk 2026-12-13, Tournament Edition's Control: "portals being
+     * incorrect and drawing wrong"). The records are keyed by level index, and a cart with its own
+     * level list renumbers them: TE's says 0x16 for Control and 0x08 for Jungle where Rare's says
+     * 3 and 0x11, so the compiled table flagged nothing there. Read from the cart's data (the
+     * table's 20 bytes at 0x80044824), taken when it parses as records. */
+    static u8 carttable[sizeof(specialportalarray)];
+    extern u32 romdataCdataReadU32(u32 va);
+    const u8 *table = specialportalarray;
+    {
+        u32 k, at = 0, ok = 1, differs = 0;
+
+        for (k = 0; k < sizeof(carttable); k += 4)
+        {
+            const u32 w = romdataCdataReadU32(0x80044824u + k);
+
+            carttable[k] = (u8) (w >> 24);
+            carttable[k + 1] = (u8) (w >> 16);
+            carttable[k + 2] = (u8) (w >> 8);
+            carttable[k + 3] = (u8) w;
+        }
+        while (ok && at < sizeof(carttable))
+        {   /* level, then (first, last) pairs, then 0xFF */
+            at++;
+            while (at < sizeof(carttable) && carttable[at] != 0xff)
+            {
+                ok = (at + 1 < sizeof(carttable)) && carttable[at + 1] != 0xff && carttable[at + 1] >= carttable[at];
+                at += 2;
+                if (!ok)
+                {
+                    break;
+                }
+            }
+            ok = ok && at < sizeof(carttable);
+            at++;
+        }
+        for (k = 0; k < sizeof(carttable); k++)
+        {
+            differs |= (carttable[k] != specialportalarray[k]);
+        }
+        if (ok && differs)
+        {
+            table = carttable;
+            printf("ge: bg: special portals: this cart's table (levels %d and %d; Rare's 3 and 17)\n", (int) carttable[0], (int) carttable[16]);
+        }
+    }
+
+    ptr = (u8 *)table;
+    /* PORT: IDO put g_BgCurrentRoom straight after the table, so its address
+     * was the table's end. GCC orders .data its own way (on x64 the room
+     * variable comes first), the loop ran once, and only Control's record was
+     * applied: Jungle's special portals (all 59) were never flagged. */
+    end = (u8 *) table + sizeof(specialportalarray);
 
     do {
         if (levelentry_index == *ptr++) {

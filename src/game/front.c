@@ -1330,12 +1330,9 @@ int frontGetPlayersFavoriteWeaponInHand(int player,int hand) {
 }
 
 
-
-
 void frontUpdateControlStickPosition(void) {
     s8 stickx = joyGetStickX(PLAYER_1);
     s8 sticky = -joyGetStickY(PLAYER_1);
-#ifndef TARGET_N64
     {   /* A pad's D-pad does not move the crosshair: on Pro / Standard layouts
          * it arrives as full-deflection digital Move, so that axis is dropped
          * here and steps the open list instead (interface_menu1C_portsheet);
@@ -1350,7 +1347,27 @@ void frontUpdateControlStickPosition(void) {
             if (ddy != 0) sticky = 0;
         }
     }
-#endif
+    {   /* BOTH STICKS move the crosshair (Murk 2026-11-01): the Look stick
+         * too, whichever is pushed further on each axis. Asked with muteC, so
+         * in the menus the Look stick stops sending C buttons (which step a
+         * value) and only points; the latch lapses once the menus stop asking. */
+        s8 lx = 0;
+        s8 ly = 0;
+
+        if (portJoyTwinStickRead(PLAYER_1, &lx, &ly, 1, 0))
+        {
+            const s32 lyc = -(s32) ly;   /* the same flip as the Move stick's above */
+
+            if ((lx < 0 ? -lx : lx) > (stickx < 0 ? -stickx : stickx))
+            {
+                stickx = lx;
+            }
+            if ((lyc < 0 ? -lyc : lyc) > (sticky < 0 ? -sticky : sticky))
+            {
+                sticky = (s8) ((lyc > 127) ? 127 : (lyc < -128) ? -128 : lyc);
+            }
+        }
+    }
 
 
     if (stickx < -5) {
@@ -1398,8 +1415,6 @@ void frontUpdateControlStickPosition(void) {
        * snap or the stick), re-seat the pointer onto the cursor and swallow
        * that tick's motion; values are pre-clamped to the cursor's legal box so
        * edge travel doesn't re-seat every tick. */
-        extern s32 portMouseMenuPos(f32 *gx, f32 *gy, f32 left, f32 top, f32 width, f32 height);
-        extern void portMouseMenuWarp(f32 gx, f32 gy, f32 left, f32 top, f32 width, f32 height);
         static f32 mouse_last_h = 1.0e9f; /* sentinel: first move re-seats */
         static f32 mouse_last_v;
         /* Ownership flips to the stick on any deflection and back to the mouse
@@ -1415,7 +1430,6 @@ void frontUpdateControlStickPosition(void) {
             g_portMenuMouseReseat = 0;
             mouse_last_h = 1.0e9f;   /* force the handoff: the pointer re-seats onto the entry snap */
         }
-        extern s32 portConIsOpen(void);
 
         if (!portConIsOpen()   /* while the console is open the pointer reads
                                 * neutral, as the buttons do */
@@ -3333,7 +3347,7 @@ void interface_menu06_modesel(void)
             sndPlaySfx(g_musicSfxBufferPtr, DOOR_METAL_CLOSE_SFX, 0);
         }
     }
-    else if ((243.0f <= cursor_v_pos) && (joyGetControllerCount() >= 2))
+    else if ((portCartNoSolo() || 243.0f <= cursor_v_pos) && (joyGetControllerCount() >= 2))
     {
         mission_difficulty_highlighted = DIFFICULTY_SECRET;
         if (joyGetButtonsPressedThisFrame(PLAYER_1, START_BUTTON|Z_TRIG|A_BUTTON))
@@ -3341,6 +3355,10 @@ void interface_menu06_modesel(void)
             gamemode = GAMEMODE_MULTI;
             sndPlaySfx(g_musicSfxBufferPtr, DOOR_METAL_CLOSE_SFX, 0);
         }
+    }
+    else if (portCartNoSolo())
+    {   /* no Solo row and no second pad (a build without netplay): nothing to pick, as on the cart */
+        mission_difficulty_highlighted = DIFFICULTY_MULTI;
     }
     else
     {

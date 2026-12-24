@@ -1,11 +1,10 @@
 # gamecontrollerdefault.txt - GoldenEye PC port controller LAYOUTS
 #
 # Lives next to ge.exe (like gamecontrollerdb.txt). Add your own lines, share
-# the file. Both the game and GE Launcher read it:
-#   - the game seeds a newly connected pad with the FIRST layout whose match
+# the file. The game reads it:
+#   - it seeds a newly connected pad with the FIRST layout whose match
 #     holds (top to bottom - put specific pads above generic ones);
-#   - the launcher lists every layout in its Controls > Layout dropdown, and
-#     "Reset to built-in map" returns to the game's pick.
+#   - the controller pages in its menus list the layouts.
 #
 # One layout per line, three fields separated by '|':
 #
@@ -13,7 +12,7 @@
 #
 # match terms (comma separated, ALL must hold):
 #   type=xbox | type=ps | type=switch | type=any     SDL controller type
-#   name=<exact SDL controller name>                 as shown by the launcher
+#   name=<exact SDL controller name>                 as shown in the log
 #   name~<substring>                                 part of the name
 #   noxy                                             pad has no X / Y buttons
 #   n64                                              this layout is played on the N64
@@ -50,6 +49,7 @@
 #   Port      reload use walk run walk_toggle prev_weapon next_weapon
 #             prev_inventory next_inventory crouch_toggle crouch_hold
 #             watch_prev watch_next watch_up watch_down watch_objectives
+#             gyro_recenter screenshot pause
 #
 # Remember: Move stick = stick_x/y, Look stick = look_x/y; with a Look stick
 # bound the port drives the pad twin-stick, and a layout with the C buttons on

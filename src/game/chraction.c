@@ -10093,6 +10093,7 @@ static int portAiGovDefer(ChrRecord *self)
     {
         return 1;           /* defer ai() to next frame */
     }
+    portAiGovTicks = (portAiGovAcc[slot] > 8) ? 8 : portAiGovAcc[slot];   /* this pass: read by portAiGovernedTicks */
     portAiGovAcc[slot] = 0;
     return 0;
 }
@@ -10194,6 +10195,7 @@ void chrlvActionTick(ChrRecord *self)
             self->sleep = 0;
             if (portFirstTick || !portAiGovDefer(self))
             ai(self, PROP_TYPE_CHR);
+            portAiGovTicks = 0;   /* the governed pass (if this was one) is over */
 
             switch (self->actiontype)
             {
@@ -10271,13 +10273,11 @@ void chrlvActionTick(ChrRecord *self)
             self->chrseedie  = CHR_FREE;
         }
 
-#ifndef TARGET_N64
         /* AFTER the handlers consumed the previous anchor: this action
          * tick's position becomes the next one's arrival-segment start
          * (see portChrArriveFrom). Runs for sleeping chrs too, so the
          * anchor stays fresh across sleep gaps. */
         portChrArriveStore(self);
-#endif
     }
 }
 
@@ -10648,15 +10648,17 @@ s32 chrResolvePadId(ChrRecord *guardData,s32 padNo)
 */
 s32 chrResolveId(ChrRecord *self, s32 id)
 {
-    if (id == (u8)CHR_SEE_SHOT)
+    /* the special ids are this cart's (cartconst.h: Tournament Edition moves four
+     * of them so that F9..FC are plain chr numbers - its players) */
+    if (id == CART_K(CK_CHRID_SEE_SHOT, (u8)CHR_SEE_SHOT))
     {
         id = self->chrseeshot;
     }
-    else if (id == (u8)CHR_SEE_DIE)
+    else if (id == CART_K(CK_CHRID_SEE_DIE_A, (u8)CHR_SEE_DIE))
     {
         id = self->chrseedie;
     }
-    else if (id == (u8)CHR_PRESET)
+    else if (id == CART_K(CK_CHRID_PRESET_A, (u8)CHR_PRESET))
     {
         id = self->chrpreset1;
     }
@@ -10664,7 +10666,7 @@ s32 chrResolveId(ChrRecord *self, s32 id)
     {
         id = self->chrnum;
     }
-    else if (id == (u8)CHR_CLONE)
+    else if (id == CART_K(CK_CHRID_CLONE_A, (u8)CHR_CLONE))
     {
         id = self->chrnum + 0x2710;
     }

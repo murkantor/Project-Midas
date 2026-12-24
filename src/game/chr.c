@@ -139,10 +139,17 @@ struct ChrHitReaction g_HitReactionTable[] = {
 /* terminator         */ {0xFFFFFFFF               , 0,   0,   0.0,   0,  0,    0.0,  NULL,                 0,  NULL,                  0},
 };
 
+/* addresses from init_guards' stores (7F000E78..E94 on the stock cart); a cart's script reaches the
+ * chr slots through 8002CC64 (Tournament Edition's cloak fades chr n at +n*0x1DC+0xC) */
+//D:8002CC58
 s32 D_8002CC58 = 0; // Set to 0 but otherwise never used.
+//D:8002CC5C
 s32 show_patrols_flag = FALSE;
+//D:8002CC60
 s32 player1_guardID = 5000;
+//D:8002CC64
 ChrRecord *g_ChrSlots = 0;
+//D:8002CC68
 s32 g_NumChrSlots = 0;
 s32 g_PortChrForceSlot = -1;   /* init_GUARDdata_with_set_values takes this slot when it is free (-1: the first free) */
 s32 g_PortChrShadesNext = 0;   /* retrieve_header_for_body_and_head's sunglasses, for the next chr allocated */

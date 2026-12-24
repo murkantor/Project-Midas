@@ -33,19 +33,33 @@
 #endif
 
 // bss
+/* The retail addresses, for a script that pokes them (port/generated/fs_symbols.h,
+ * docs/port/footsteps.md): Tournament Edition's King of the Hill / Pad
+ * Intentions lists end the match with `8008C700+C00000001`. Checked against the
+ * stock code: the reset at 7F0C2008 zeroes 8008C700, 8008C704 and 8008C718
+ * (stop, game over, paused), mpwatchSetStopPlayFlag at 7F0C2520 stores 1 to
+ * 8008C700. */
+//CODE.bss:8008C700
 s32 g_stopPlayFlag;
 
 /**
  * g_gameOverFlag has two meanings. One is the standard true/false for whether the game is over.
  * The other is as a timer. Values >= 2 mean a countdown is still running.
  */
+//CODE.bss:8008C704
 s32 g_gameOverFlag;
 
+//CODE.bss:8008C708
 s32 chevron_glow;
+//CODE.bss:8008C70C
 s32 chevron_glow_timer;
+//CODE.bss:8008C710
 s32 alt_gameover_msg;
+//CODE.bss:8008C714
 s32 alt_gameover_msg_timer;
+//CODE.bss:8008C718
 s32 g_pausedFlag;
+//CODE.bss:8008C71C
 s32 who_paused;
 
 // data

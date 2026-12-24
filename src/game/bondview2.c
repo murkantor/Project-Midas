@@ -15652,11 +15652,10 @@ Gfx *sub_GAME_7F08AAE8(Gfx *gdl)
     { /* midas.ini [input] show_input=1: live stick X/Y as the sim reads them
        * (after assignment, custom map and stick mode), to compare adapters
        * against the real console; drawn below the testing-man overlay. */
-        extern s32 portInputShowInput(void); /* input_pc.c; weak 0 headless */
         /* MP: in 3/4P the pickup message sits at the quadrant's top-left under
          * these rows, so draw them only in player 1's viewport and, in 3+P,
          * push them below the message. */
-        if (portInputShowInput() && (getPlayerCount() == 1 || get_cur_playernum() == 0))
+        if (portInputShowInput() && (getPlayerCount() == 1 || get_cur_playernum() == portLocalSeat()))
         {
             static char sticktext[24];
             s32 in_x = viGetViewLeft() + 0x11;
