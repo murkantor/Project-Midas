@@ -1792,6 +1792,22 @@ done:
 }
 
 
+/* ONLINE CO-OP (net/netent.c): a puppet placed from a snapshot. Its height
+ * each tick is the anim's plus the smoothed manground below; left alone, the
+ * predicted walk (chrUpdateAnim) eases toward a stale floor - 100+ units off
+ * on Dam's stairs. ground is this tile's; manground sits the host's easing
+ * offset (manground - ground there, `easeoff`) above it. */
+void portChrSnapGround(ChrRecord *chr, f32 ground, f32 easeoff)
+{
+    chr->ground = ground;
+    chr->manground = ground + easeoff;
+    chr->sumground = chr->manground / GROUND_SMOOTH_FACTOR;
+    if (easeoff <= 0.0f)
+    {
+        chr->fallspeed.y = 0.0f;
+    }
+}
+
 s32 sub_GAME_7F01FC10(Model *model, coord3d *src, coord3d *dst, f32 *ground_y)
 {
     ChrRecord *chr;

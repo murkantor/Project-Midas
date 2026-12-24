@@ -26,6 +26,9 @@ void something_with_stage_objectives(void)
         {
             objectiveStatuses[i] = OBJECTIVESTATUS_INCOMPLETE;
         }
+        {
+            portObjectiveSnapshotForget();   /* a new stage's objectives */
+        }
     }
 
 #if defined(VERSION_JP) || defined(VERSION_EU)

@@ -1291,13 +1291,13 @@ void gunRequestHandWeaponChange(enum GUNHAND hand, s32 nextWeapon, s32 cycleDire
         g_CurrentPlayer->hands[hand].field_8B0 = g_CurrentPlayer->hands[hand].field_890;
 
 #ifdef VERSION_EU
-        if (getPlayerCount() == 1) {
+        if (portSoloRegime()) {
             g_CurrentPlayer->hands[hand].field_8B0 += 0xE;
         } else {
             g_CurrentPlayer->hands[hand].field_8B0 += 0xA;
         }
 #else
-        if (getPlayerCount() == 1) {
+        if (portSoloRegime()) {
             g_CurrentPlayer->hands[hand].field_8B0 += 0x11;
         } else {
             g_CurrentPlayer->hands[hand].field_8B0 += 0xD;
@@ -1493,7 +1493,7 @@ void currentPlayerUnEquipWeaponWrapper(enum GUNHAND hand, enum ITEM_IDS weapid)
         g_CurrentPlayer->hands[hand].previous_weapon = weapon_num;
     }
 
-    if (getPlayerCount() >= 2)
+    if (portMultiRegime())
     {
         sub_GAME_7F09B368(hand);
     }
@@ -2436,7 +2436,6 @@ void generate_player_thrown_object(s32 hand)
     spE0.f[0] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][0];
     spE0.f[1] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][1];
     spE0.f[2] = g_CurrentPlayer->hands[hand].throw_item_pos_related.m[3][2];
-#ifndef TARGET_N64
     {   /* Weapon FOV: thrown from the hand as drawn, toward the same aim */
         coord3d aimdir = base_speed_vec;
 
@@ -2447,7 +2446,6 @@ void generate_player_thrown_object(s32 hand)
             throw_speed_vec.f[2] += (aimdir.f[2] - base_speed_vec.f[2]) * base_velocity;
         }
     }
-#endif
 
     matrix_4x4_set_identity(&spA0_a);
     matrix_4x4_copy(&g_CurrentPlayer->hands[hand].throw_item_pos_related, &sp40_f);
@@ -2511,7 +2509,7 @@ void generate_player_thrown_object(s32 hand)
         switch (current_weapon)
         {
             case ITEM_REMOTEMINE:
-            if (getPlayerCount() == 1)
+            if (portSoloRegime())
             {
                 wor->timer = THROWN_ITEM_TIMER_SOLO;
             }
@@ -2522,7 +2520,7 @@ void generate_player_thrown_object(s32 hand)
             break;
 
             case ITEM_PROXIMITYMINE:
-            if (getPlayerCount() == 1)
+            if (portSoloRegime())
             {
                 wor->timer = THROWN_ITEM_TIMER_SOLO;
             }
@@ -2533,7 +2531,7 @@ void generate_player_thrown_object(s32 hand)
             break;
 
             case ITEM_TIMEDMINE:
-            if (getPlayerCount() == 1)
+            if (portSoloRegime())
             {
                 wor->timer = THROWN_ITEM_TIMER_SOLO;
             }
@@ -2544,7 +2542,7 @@ void generate_player_thrown_object(s32 hand)
             break;
 
             case ITEM_BOMBCASE:
-            if (getPlayerCount() == 1)
+            if (portSoloRegime())
             {
                 wor->timer = THROWN_ITEM_TIMER_SOLO;
             }

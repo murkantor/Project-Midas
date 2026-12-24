@@ -372,6 +372,9 @@ void initBONDdataforPlayer(s32 player_num)
     g_playerPointers[player_num]->colourfadefracnew = 0.0f;
     g_playerPointers[player_num]->bondtype = CUFF_BLUE;
     g_playerPointers[player_num]->startnewbonddie = TRUE;
+    {   /* the seat's death count starts with the stage (bondview2.c portNetDeathAnim) */
+        g_portCoopWatchArm[player_num] = 0.0f;   /* a watch left up as the last stage ended starts down */
+    }
     g_playerPointers[player_num]->redbloodfinished = FALSE;
     g_playerPointers[player_num]->deathanimfinished = FALSE;
     g_playerPointers[player_num]->field_42c = 2;
@@ -586,6 +589,9 @@ void set_cur_player(s32 playernum)
     assert(players[num]!=NULL); //player.c
 #endif
 
+    {   /* the tank globals are the current player's (bondview2.c) */
+        portTankSeatSwap(player_num, playernum);
+    }
     player_num = playernum;
     g_CurrentPlayer = g_playerPointers[playernum];
     g_playerPerm = &g_playerPlayerData[playernum];

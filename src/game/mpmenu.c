@@ -329,7 +329,7 @@ void pauseAndLockControls(void)
 
 bool disablePlayerActionsWhenPausedOrInMpMenu(void)
 {
-    if (getPlayerCount() == 1)
+    if (portSoloRegime())
     {
         return TRUE;
     }
@@ -1022,6 +1022,15 @@ void mpwatchMenuTick(void)
 }
 
 
+/** Flag Tag's time held (tester 2026-12-16: "Time holding the token shown on the player pause / results
+ * screen"; Rare's score page leaves the score out in Flag Tag), "1:05" */
+void portFlagTimeText(char *out, s32 size, s32 ticks)
+{
+    const s32 secs = (ticks > 0) ? ticks / 60 : 0;
+
+    snprintf(out, size, "%d:%02d", (int) (secs / 60), (int) (secs % 60));
+}
+
 Gfx *display_text_for_playerdata_on_MP_menu(Gfx *gdl, s32 x, s32 y, s32 points, TEXTCOLORS text_color) {
 
     s32 textX;
@@ -1029,11 +1038,16 @@ Gfx *display_text_for_playerdata_on_MP_menu(Gfx *gdl, s32 x, s32 y, s32 points, 
     s32 textwidth;
     s32 textheight;
     s32 unused;
-    u16 *text;
+    char text[16];
     s16 viX;
     s32 viY;
 
-    sprintf(&text, "%d", points);
+    if (get_scenario() == SCENARIO_TLD && (g_CurrentPlayer->mpmenumode == MENU_SCORES || g_CurrentPlayer->mpmenumode == MENU_PAUSE))
+    {   /* PORT: Flag Tag's score is the time the token was held, in 60ths */
+        portFlagTimeText(text, sizeof(text), points);
+    }
+    else
+    sprintf(text, "%d", points);
 
     textMeasure(&textheight, &textwidth, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0);
 
@@ -1076,6 +1090,23 @@ Gfx *display_text_for_playerdata_on_MP_menu(Gfx *gdl, s32 x, s32 y, s32 points, 
             viX = viGetX();
             viY = viGetY();
             gdl = textRenderOutlined(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0xA0A0FFF0, 0x70A0, viX, viY, 0, 0);
+            break;
+
+        /* PORT: the third and fourth teams */
+        case TEAMGREEN_NORMAL:
+            gdl = textRender(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0x40E040B0, viGetX(), viGetY(), 0, 0);
+            break;
+
+        case TEAMGREEN_HIGHLIGHT:
+            gdl = textRenderOutlined(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0xA0FFA0F0, 0x007000A0, viGetX(), viGetY(), 0, 0);
+            break;
+
+        case GOLD_NORMAL:
+            gdl = textRender(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0xFFC020B0, viGetX(), viGetY(), 0, 0);
+            break;
+
+        case GOLD_HIGHLIGHT:
+            gdl = textRenderOutlined(gdl, &textX, &textY, &text, ptrFontBankGothicChars, ptrFontBankGothic, 0xFFE080F0, 0x705000A0, viGetX(), viGetY(), 0, 0);
             break;
     }
 
@@ -1342,6 +1373,8 @@ s32 mpwatchShouldDisplayRank(s32 param_1)
             return 1;
         case SCENARIO_YOLT:
             return param_1 ? 0 : 1;
+        case SCENARIO_COOP:   /* a team against the guards: nobody ranks */
+            return 0;
         default:
 #ifdef DEBUG
             osSyncPrintf("Invalid scenario %d!", get_scenario());
@@ -1363,9 +1396,10 @@ s32 mpwatchShouldDisplayScore(s32 param_1)
             return 1;
         break;
         case SCENARIO_YOLT:
-        case SCENARIO_TLD:
             return 0;
         break;
+        case SCENARIO_COOP:   /* a team against the guards: nobody ranks */
+            return 0;
         default:
 #ifdef DEBUG
             osSyncPrintf("Invalid scenario %d!", get_scenario());
@@ -2109,6 +2143,10 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
 
 s32 mpwatchShouldDisplayGauges(void)
 {
+    if (!g_gameOverFlag && portCoopWatchUp())
+    {
+        return TRUE;   /* Co-Op: the arcs come and go with the watch */
+    }
     return g_gameOverFlag ? FALSE : (g_CurrentPlayer->mpmenuon | (g_CurrentPlayer->healthdisplaytime > 0));
 }
 

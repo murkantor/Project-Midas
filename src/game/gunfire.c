@@ -1531,9 +1531,6 @@ void gunCreateBeamForHand(enum GUNHAND hand)
 
     weapon_beam = &hand_ptr->weapon_beam;
 
-#ifdef TARGET_N64
-    CapBeamLengthAndDecideIfRendered(weapon_beam, getCurrentPlayerWeaponId(hand), &hand_ptr->field_B58, &hand_ptr->item_related);
-#else
     {   /* Weapon FOV: the tracer (and the watch laser's beam) leaves the muzzle
          * where it is drawn; it still ends where the bullet hit */
         coord3d beamstart = hand_ptr->field_B58;
@@ -1541,9 +1538,8 @@ void gunCreateBeamForHand(enum GUNHAND hand)
         gunWeaponFovPlaceWorld(hand, &beamstart);
         CapBeamLengthAndDecideIfRendered(weapon_beam, getCurrentPlayerWeaponId(hand), &beamstart, &hand_ptr->item_related);
     }
-#endif
 
-    if ((g_CurrentPlayer->prop->chr == NULL) || (getPlayerCount() < 2))
+    if ((g_CurrentPlayer->prop->chr == NULL) || (!portMultiRegime()))
     {
         return;
     }

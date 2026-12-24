@@ -2121,9 +2121,11 @@ f32 chrlvPathingCollisionRelated7F0264B0(PropRecord *arg0, f32 arg1, f32 arg2)
  *
  * Address 0x7F026508.
  */
+
 void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_animation_id, ITEM_IDS item)
 {
     // stack offset in decimal
+    const struct { s32 kind, index, slot, a, b; } *want = NULL;
 
     s32 flag9c; // 156(sp)
     PropRecord *prop; // 152
@@ -2148,7 +2150,7 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
     another_flag = 0;
     animation_something_index = 0;
 
-    if ((self->prop->type != PROP_TYPE_VIEWER) || (getPlayerCount() < 2))
+    if ((self->prop->type != PROP_TYPE_VIEWER) || (!portMultiRegime()))
     {
         flag1 = (self->actiontype == ACT_ARGH) && (g_GlobalTimer == self->act_argh.unk30);
 
@@ -2162,9 +2164,10 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
             }
         }
 
+
         if (self->damage >= self->maxdamage)
         {
-            if (((arg2 < 1.5707964f) || (arg2 > 4.712389f)) && ((randomGetNext() % (u32)0x14) == 0))
+            if ((want == NULL) && ((arg2 < 1.5707964f) || (arg2 > 4.712389f)) && ((randomGetNext() % (u32)0x14) == 0))
             {
                 ft = getsubroty(model) + M_PI_F;
 
@@ -2229,6 +2232,10 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
                     another_flag = 1;
 
                     tr = (randomGetNext() % (u32)g_HitReactionTable[animation_something_index].deathAnimCount);
+                    if (want != NULL)
+                    {
+                        tr = want->slot;
+                    }
                     struck_anib = &g_HitReactionTable[animation_something_index].deathAnims[tr];
                     chrStopFiring(self);
 
@@ -2241,7 +2248,7 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
 
                     modelSetAnimationWithMerge(model, struck_anib->struck_anim, struck_anib->flip, 0.0f, struck_anib->speed, 16.0f, flag1 == 0);
 
-                    if ((s32)struck_anib->struck_anim == ((s32)&ptr_animation_table->data[PTR_ANIM_death_neck]) && ((randomGetNext() % (u32)0x64) != 0))
+                    if ((s32)struck_anib->struck_anim == ((s32)&ptr_animation_table->data[PTR_ANIM_death_neck]) && ((want != NULL) ? (want->a != 0) : ((randomGetNext() % (u32)0x64) != 0)))
                     {
                         modelSetAnimEndFrame(model, 241.0f);
                     }
@@ -2278,19 +2285,19 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
         }
         else
         {
-            if ((req_animation_id == 7) && (arg2 > 2.3561945f) && (arg2 < 3.926991f) && ((u32) (randomGetNext() % (u32)5) < 2U))
+            if ((want != NULL) ? (want->kind == 3) : ((req_animation_id == 7) && (arg2 > 2.3561945f) && (arg2 < 3.926991f) && ((u32) (randomGetNext() % (u32)5) < 2U)))
             {
-                u32 sp54 = randomGetNext() % (u32)5;
+                u32 sp54 = (want != NULL) ? (u32)want->slot : randomGetNext() % (u32)5;
                 chrStopFiring(self);
                 self->actiontype = ACT_ARGH;
                 self->act_argh.notifychrindex = 0;
                 self->act_argh.unk30 = g_GlobalTimer;
                 self->sleep = 0;
 
-                if ((randomGetNext() & 1) != 0)
+                if ((want != NULL) ? (want->a != 0) : ((randomGetNext() & 1) != 0))
                 {
                     sp80 = &ptr_animation_table->data[PTR_ANIM_hit_butt_long];
-                    modelSetAnimationWithMerge(model, sp80, randomGetNext() & 1, 10.f, 0.5f, 16.0f, flag1 == 0);
+                    modelSetAnimationWithMerge(model, sp80, (want != NULL) ? want->b : (s32)(randomGetNext() & 1), 10.f, 0.5f, 16.0f, flag1 == 0);
 
                     if (sp54 < 2U)
                     {
@@ -2308,7 +2315,7 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
                 else
                 {
                     sp80 = &ptr_animation_table->data[PTR_ANIM_hit_butt_short];
-                    modelSetAnimationWithMerge(model, sp80, randomGetNext() & 1, 0.0f, 0.5f, 16.0f, flag1 == 0);
+                    modelSetAnimationWithMerge(model, sp80, (want != NULL) ? want->b : (s32)(randomGetNext() & 1), 0.0f, 0.5f, 16.0f, flag1 == 0);
 
                     if (sp54 < 2U)
                     {
@@ -2340,7 +2347,11 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
                     another_flag = 1;
                     something_ani = &g_HitReactionTable[animation_something_index];
 
-                    if (((s32)&g_HitReactionTable[9] == (s32)something_ani) && (temp_left != NULL))
+                    if (want != NULL)
+                    {
+                        /* PORT: the shooter's row is the final one */
+                    }
+                    else if (((s32)&g_HitReactionTable[9] == (s32)something_ani) && (temp_left != NULL))
                     {
                         animation_something_index = 10;
                     }
@@ -2351,6 +2362,10 @@ void triggered_on_shot_hit(ChrRecord *self, coord3d *arg1, f32 arg2, s32 req_ani
 
                     something_ani = &g_HitReactionTable[animation_something_index];
                     tr = (randomGetNext() % (u32) something_ani->flinchAnimCount);
+                    if (want != NULL)
+                    {
+                        tr = want->slot;
+                    }
                     struck_ani = &something_ani->flinchAnims[tr];
 
                     chrStopFiring(self);
@@ -2477,7 +2492,7 @@ void play_sound_for_shot_actor(ChrRecord *self)
 
     if (self->prop->type == PROP_TYPE_VIEWER)
     {
-        if (getPlayerCount() == 1)
+        if (portSoloRegime())
         {
             if (c_item_entries[self->bodynum].isMale != FALSE)
             {
@@ -2543,6 +2558,7 @@ void play_sound_for_shot_actor(ChrRecord *self)
 s16 metal_ricochet_SFX[3] = {HIT_BULLET_METAL_A3_SFX, HIT_BULLET_METAL_A_SFX, HIT_BULLET_METAL_B_SFX};
 coord3d D_80030A44 = {0, 0, 0};
 
+
 /**
  * Address 0x7F02727C.
 */
@@ -2551,6 +2567,7 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
     s32 hattype;                     //sp78
     PropRecord *myprop = self->prop; //sp60
     s32 padd;
+
 
     // Handle hat shots.
     if (hitpart == HIT_HAT && self->handle_positiondata_hat)
@@ -2568,21 +2585,21 @@ bool handles_shot_actors(ChrRecord *self, s32 hitpart, coord3d *vector, s32 weap
         }
         else //steel helmate - ricochet
         {
-#ifdef TARGET_N64
-            s16 mrs[3] = metal_ricochet_SFX;
-#else
             /* array-from-array copy-init is an IDO extension */
             s16 mrs[3];
             mrs[0] = metal_ricochet_SFX[0];
             mrs[1] = metal_ricochet_SFX[1];
             mrs[2] = metal_ricochet_SFX[2];
-#endif
             ALSoundState * p = sndPlaySfx((struct ALBankAlt_s *)g_musicSfxBufferPtr, mrs[randomGetNext() % 3U], NULL);
             chrobjSndCreatePostEventDefault(p, &self->prop->pos);
         }
     }
 
     // Handle incrementing player shot count
+    if (isPlayer)
+    {
+        chrCoopStimulus(self);   /* Co-Op: the shooter takes this chr's attention */
+    }
     if (isPlayer && hitpart)
     {
         switch (hitpart)
@@ -4004,6 +4021,7 @@ void set_actor_on_path(ChrRecord *self, struct patrol_path *path)
 void setSeenBondTimeToNow(ChrRecord *self)
 {
   self->seen_bond_time = g_GlobalTimer;
+  chrCoopStimulus(self);   /* Co-Op: this player is the one it saw */
   return;
 }
 
@@ -4364,6 +4382,7 @@ void chrlvSetTargetToPlayer(ChrRecord *self)
     PropRecord *temp_v0;
 
     temp_v0 = getCurrentPlayerProp();
+    chrCoopStimulus(self);
     self->lastseetarget60 = g_GlobalTimer;
     self->lastknowntargetpos.f[0] = temp_v0->pos.f[0];
     self->lastknowntargetpos.f[1] = temp_v0->pos.f[1];
@@ -4384,6 +4403,7 @@ void chrlvAlertGuardToPlayerPosition(ChrRecord *self)
     PropRecord *temp_v0;
 
     temp_v0 = getCurrentPlayerProp();
+    chrCoopStimulus(self);   /* Co-Op: heard this player */
     self->hidden |= CHRHIDDEN_ALERT_GUARD_RELATED;
     self->lastheartarget60 = g_GlobalTimer;
     self->lastknowntargetpos.f[0] = temp_v0->pos.x;
@@ -11410,7 +11430,13 @@ bool sub_GAME_7F033B38(ChrRecord *self, f32 distance)
     {
         chr = &g_ChrSlots[i];
 
-        if ((chr != self) && chr->model && !chrIsDead(chr))
+        if ((chr != self) && chr->model && !chrIsDead(chr)
+            /* CO-OP: the players' third-person bodies are chrs in these slots
+             * too (their props are PROP_TYPE_VIEWER), and solo Bond never was.
+             * Jungle's Natalya picks her target with this, so she shot the
+             * player standing next to her (Murk 2026-11-01). Only real chrs. */
+            && chr->prop != NULL && chr->prop->type == PROP_TYPE_CHR
+            )
         {
             coord3d *pos = &chr->prop->pos;
 

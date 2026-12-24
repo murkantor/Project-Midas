@@ -11342,14 +11342,14 @@ void prepare_ammo_type_collection_text(u8 *finaltext, AMMOTYPE ammotype, u32 qua
     if (j_text_trigger != 0)
     {
         apped_text_ammotype(finaltext,ammotype,quantity);
-        if (getPlayerCount() < 3)
+        if (portViewPlayerCount() < 3)
         {
             append_text_picked_up(finaltext, ammotype, quantity);
         }
         strcat(finaltext, "\n");
         return;
     }
-    if (getPlayerCount() < 3)
+    if (portViewPlayerCount() < 3)
     {
         append_text_picked_up(finaltext, ammotype, quantity);
         append_text_ammo_amount_word(finaltext, ammotype, quantity);
@@ -11467,7 +11467,7 @@ s32 get_ammo_in_magazine(AmmoCrateRecord *crate)
         case AMMO_DARTS:   qty =  4; break;
     }
 
-    if (qty > 1 && getPlayerCount() == 1)
+    if (qty > 1 && portSoloRegime())
     {
         qty *= g_SoloAmmoMultiplier;
     }
@@ -11504,7 +11504,7 @@ s32 ammo_collected_from_weapon(WeaponObjRecord *weapon)
         case AMMO_GRENADEROUND: qty =  3; break;
     }
 
-    if (qty > 1 && getPlayerCount() == 1)
+    if (qty > 1 && portSoloRegime())
     {
         qty *= g_SoloAmmoMultiplier;
     }
@@ -11519,26 +11519,24 @@ void generate_language_specific_text_for_weapon(u8 *finalstring, ITEM_IDS itemty
 
     morethan2players = FALSE;
 
-#ifndef TARGET_N64
     { /* With 3+ players neither branch below writes the first byte, so the
        * strcat()s appended to an uninitialized stack buffer and pickups showed
        * junk like "U Klobb". Vanilla relied on stack luck; terminate the string
        * here (the ammo pickup text already does this). */
         *finalstring = 0;
     }
-#endif
 
     if (j_text_trigger != 0)
     {
           strcpy(finalstring,"");
-          if (2 < getPlayerCount())
+          if (2 < portViewPlayerCount())
           {
               morethan2players = TRUE;
           }
     }
     else
     {
-          if (getPlayerCount() < 3)
+          if (portViewPlayerCount() < 3)
           {
              //Picked up
             strcpy(finalstring, langGet(getStringID(LPROPOBJ,PROPOBJ_STR_00_PICKEDUP)));
@@ -11779,7 +11777,7 @@ TICKOP propPickupByPlayer(PropRecord *prop, bool showstring)
 
                 ammoquantity = multicrate->slots[i].quantity;
 
-                if (getPlayerCount() == 1)
+                if (portSoloRegime())
                 {
                     ammoquantity *= g_SoloAmmoMultiplier;
                 }
@@ -11909,7 +11907,7 @@ TICKOP propPickupByPlayer(PropRecord *prop, bool showstring)
 
                 if (text == NULL)
                 {
-                    if (getPlayerCount() < 3)
+                    if (portViewPlayerCount() < 3)
                     {
                         text = langGet(getStringID(LPROPOBJ, PROPOBJ_STR_3D_PICKEDUPSOMEBODEYARMOUR)); // "Picked up some body armor.\n",
                     }
@@ -11996,6 +11994,7 @@ TICKOP propPickupByPlayer(PropRecord *prop, bool showstring)
             break;
         }
     }
+
 
     if ((op == TICKOP_FREE) && ((obj->runtime_bitflags & RUNTIMEBITFLAG_TAGGED) == 0))
     {
@@ -12224,7 +12223,7 @@ TICKOP objTickPlayer(struct PropRecord* prop)
         {
             ignore = 1;
         } 
-        else if (getPlayerCount() >= 2) 
+        else if (portMultiRegime()) 
         {
             sp58 = get_scenario();
 
@@ -12837,14 +12836,55 @@ KeyRecord *check_if_entry_is_collectable(s32 ID, PropRecord *prop) //#MATCH
 }
 
 
-
-
 /**
  * Get Key if has been "dropped"
  * @param KeyID: ID of Key to Find
  * @return: Key if found and "Dropped"
  * @RenameTo: objGetKeyIfDropped
 */
+/* CO-OP: an object a dying player dropped (drop_inventory). A bit no other
+ * code uses; dropped objects start from templates with every flag clear. */
+#define PORT_RUNTIMEBITFLAG_COOPDEATHDROP 0x40000000
+
+/* CO-OP: does any living player still hold `item` with something to use?
+ * In solo a mine lying anywhere but its target means Bond wasted it; in Co-Op
+ * the team can still finish while a teammate has one (Surface 2: one player
+ * threw a mine away and the objective failed with the other's still in hand). */
+static s32 portCoopSomeoneHoldsItem(s32 item)
+{
+    const s32 self = get_cur_playernum();
+    s32 held = 0;
+    s32 p;
+
+    for (p = 0; p < getPlayerCount() && !held; p++)
+    {
+        if (g_playerPointers[p] == NULL || g_playerPointers[p]->bonddead)
+        {
+            continue;
+        }
+        set_cur_player(p);
+        if (bondinvHasInvItem((ITEM_IDS) item))
+        {
+            if (get_ammo_type_for_weapon((ITEM_IDS) item) == 0)
+            {
+                held = 1;   /* no ammo: holding it is having it */
+            }
+            else
+            {
+                s32 ammo = get_ammo_count_for_weapon((ITEM_IDS) item);
+
+                if (getCurrentPlayerWeaponId(GUNRIGHT) == item)
+                {
+                    ammo += get_ammo_in_hands_magazine(GUNRIGHT);   /* the one in hand */
+                }
+                held = (ammo > 0);
+            }
+        }
+    }
+    set_cur_player(self);
+    return held;
+}
+
 KeyRecord *weaponFindThrown(s32 KeyID) //MATCH
 {
     KeyRecord  *obj;
@@ -12852,9 +12892,26 @@ KeyRecord *weaponFindThrown(s32 KeyID) //MATCH
 
     for (prop = chrpropGetActiveTail(); prop; prop = prop->prev)
     {
+        if (portCoopActive() && prop->type == PROP_TYPE_VIEWER)
+        {   /* CO-OP: a player's multiplayer body holds their weapon as a child
+             * of the player's prop; solo Bond has none. Counting it made a held
+             * item "lying in the level" (Surface 2: selecting the remote mines
+             * failed the plant-the-mine objective). */
+            continue;
+        }
         obj = check_if_entry_is_collectable(KeyID, prop);
         if (obj && (!(obj->runtime_bitflags & RUNTIMEBITFLAG_HASPROJECTILE)))
         {
+            if (portCoopActive() && (obj->runtime_bitflags & PORT_RUNTIMEBITFLAG_COOPDEATHDROP))
+            {   /* CO-OP: what a dying player dropped is not an item thrown away
+                 * (Surface 2's remote mines failed the objective on a death) */
+                continue;
+            }
+            if (portCoopActive() && portCoopSomeoneHoldsItem(KeyID))
+            {   /* CO-OP: one thrown away while a teammate still holds one is not
+                 * the last one wasted */
+                return NULL;
+            }
             return obj;
         }
     }
@@ -15277,6 +15334,20 @@ void door7F054FB4(DoorRecord *door)
             }
             else
             {
+                {   /* GE_DOORBLOCKDBG=1 (diag): what stopped a moving door, twice a second */
+                    static s32 dbg = -1;
+
+                    portEnvSet("GE_DOORBLOCKDBG", &dbg);
+                    if (dbg && (g_GlobalTimer % 30) == 0 && s_portCollideBlocker != NULL)
+                    {
+                        PropRecord *b = s_portCollideBlocker;
+
+                        fprintf(stderr, "ge: doorblock: gt=%d door at (%.0f %.0f) open=%.3f st=%d blocked by prop type %d objtype %d at (%.0f %.0f %.0f)\n",
+                                (int) g_GlobalTimer, var_s1->runtime_pos.f[0], var_s1->runtime_pos.f[2], var_s1->openPosition, (int) var_s1->openstate,
+                                (int) b->type, ((b->type == PROP_TYPE_OBJ || b->type == PROP_TYPE_DOOR || b->type == PROP_TYPE_WEAPON) && b->obj != NULL) ? (int) b->obj->type : -1,
+                                b->pos.f[0], b->pos.f[1], b->pos.f[2]);
+                    }
+                }
                 var_s1->speed = 0.0f;
                 var_s1->openPosition = var_s1->lastcalc60f;
 
@@ -15299,25 +15370,18 @@ void door7F054FB4(DoorRecord *door)
                     // struct copy
                     var_s1->unkcc[var_a0] = temp_v0_3->Vertices[var_a0];
                 }
-#ifndef TARGET_N64
                 { /* port: unkcc is rewritten in place with the stopped door's
                    * clipped shape, so a GPU-retained copy captured earlier is
                    * stale and must be dropped (roc_hooks.c; otherwise e.g.
                    * Train's closed door draws as a sliver) */
-                    extern void portPartCacheVerticesFreed(const void *vtx);
                     portPartCacheVerticesFreed(var_s1->unkcc);
                 }
-#endif
             }
 
             temp_v0_3->Vertices = var_s1->unkcc;
         }
 
-#ifndef TARGET_N64
         var_s1->lastcalc60i = g_PortTickSerial;
-#else
-        var_s1->lastcalc60i = g_GlobalTimer;
-#endif
 
         var_s1 = var_s1->linkedDoor;
 
@@ -15896,6 +15960,19 @@ void handle_gas_damage(void)
             }
             if (toxic_gas_sound_timer >= 1800.0f)
             {
+                if (portCoopActive())
+                {   /* Co-Op: the gas is in everyone's lungs, not the first view's */
+                    const s32 self = get_cur_playernum();
+                    s32 p;
+
+                    for (p = 0; p < getPlayerCount(); p++)
+                    {
+                        set_cur_player(p);
+                        record_damage_kills(0.125f, 0.0f, 0.0f, -1, 0);
+                    }
+                    set_cur_player(self);
+                }
+                else
                 record_damage_kills(0.125f, 0.0f, 0.0f, -1, 0);
             }
         }
@@ -15972,7 +16049,7 @@ void countdownTimerSetVisible(int clocklockbits, bool unset)
 
 bool is_clock_drawn_onscreen(void)
 {
-    return clock_drawn_flag == FALSE;
+    return portClockHiddenSeat(get_cur_playernum()) == FALSE;
 }
 
 void countdownTimerSetValue(f32 time)
@@ -16172,6 +16249,10 @@ void drop_inventory(void)
 
             if (prop != NULL)
             {
+                if (portCoopActive() && prop->obj != NULL)
+                {   /* the level's "item lying in the level" checks pass over it (weaponFindThrown) */
+                    prop->obj->runtime_bitflags |= PORT_RUNTIMEBITFLAG_COOPDEATHDROP;
+                }
                 propobjSetDropped(prop, DROPTYPE_DEFAULT);
                 objDrop(prop);
             }

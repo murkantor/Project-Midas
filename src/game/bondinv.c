@@ -366,7 +366,7 @@ s32 bondinvItemAvailableForHand(ITEM_IDS right, ITEM_IDS left)
     if (g_CurrentPlayer->equipallguns &&
         right < ITEM_BOMBCASE &&
         right == left &&
-        getPlayerCount() == 1 &&
+        portSoloRegime() &&
         bondwalkItemCheckBitflags(right, WEAPONSTATBITFLAG_CAN_DUAL_WIELD))
     {
         return TRUE;
@@ -381,7 +381,7 @@ s32 bondinvItemAvailableForHand(ITEM_IDS right, ITEM_IDS left)
         if (g_CurrentPlayer->equipallguns &&
             right < ITEM_BOMBCASE &&
             right == left &&
-            getPlayerCount() == 1 &&
+            portSoloRegime() &&
             bondwalkItemCheckBitflags(right, WEAPONSTATBITFLAG_CAN_DUAL_WIELD) &&
             (j_text_trigger == FALSE || (right != ITEM_KNIFE)))
         {
@@ -405,6 +405,24 @@ int bondinvAddInvItem(ITEM_IDS item)
             nextItem->type = INV_ITEM_WEAPON;
             nextItem->type_inv_item.type_weap.weapon = item;
             bondinvInsertItem(nextItem);
+        }
+
+        if (portCoopActive() && !s_CoopSharing && bondinvCoopTeamItem(item))
+        {   /* a gadget is the team's: everyone else gets one too */
+            const s32 self = get_cur_playernum();
+            s32 i;
+
+            s_CoopSharing = 1;
+            for (i = 0; i < getPlayerCount(); i++)
+            {
+                if (i != self)
+                {
+                    set_cur_player(i);
+                    bondinvAddInvItem(item);
+                }
+            }
+            set_cur_player(self);
+            s_CoopSharing = 0;
         }
 
         if ((g_CurrentPlayer->equipallguns) && (item < ITEM_BOMBCASE))
@@ -654,7 +672,7 @@ void bondinvCycleForward(s32 *nextright, s32 *nextleft, s32 requireammo)
     {
         s32 candidate = *nextright;
 
-        if (getPlayerCount() == 1 && bondwalkItemCheckBitflags(*nextright, WEAPONSTATBITFLAG_CAN_DUAL_WIELD) && (*nextleft < *nextright) && (requireammo == FALSE || bondwalkItemHasAmmo(*nextright)) && (weapon1 != *nextright || *nextright < weapon2)
+        if (portSoloRegime() && bondwalkItemCheckBitflags(*nextright, WEAPONSTATBITFLAG_CAN_DUAL_WIELD) && (*nextleft < *nextright) && (requireammo == FALSE || bondwalkItemHasAmmo(*nextright)) && (weapon1 != *nextright || *nextright < weapon2)
 #ifdef BUGFIX_R1
             && (!j_text_trigger || *nextright != ITEM_KNIFE)
 #endif
@@ -764,7 +782,7 @@ void bondinvCycleBackward(s32 *nextright, s32 *nextleft, s32 requireammo)
         {
             if (candidate == weapon1)
             {
-                if (getPlayerCount() == 1 && bondwalkItemCheckBitflags(candidate, WEAPONSTATBITFLAG_CAN_DUAL_WIELD) && (requireammo == FALSE || bondwalkItemHasAmmo(candidate)) && (candidate != *nextright || candidate < *nextleft) && (weapon2 < candidate)
+                if (portSoloRegime() && bondwalkItemCheckBitflags(candidate, WEAPONSTATBITFLAG_CAN_DUAL_WIELD) && (requireammo == FALSE || bondwalkItemHasAmmo(candidate)) && (candidate != *nextright || candidate < *nextleft) && (weapon2 < candidate)
 #ifdef BUGFIX_R1
                     && (!j_text_trigger || candidate != ITEM_KNIFE)
 #endif
@@ -783,7 +801,7 @@ void bondinvCycleBackward(s32 *nextright, s32 *nextleft, s32 requireammo)
 #endif
             )
             {
-                if (getPlayerCount() == 1 && bondwalkItemCheckBitflags(candidate, WEAPONSTATBITFLAG_CAN_DUAL_WIELD) && (candidate != *nextright || candidate < *nextleft))
+                if (portSoloRegime() && bondwalkItemCheckBitflags(candidate, WEAPONSTATBITFLAG_CAN_DUAL_WIELD) && (candidate != *nextright || candidate < *nextleft))
                 {
                     weapon1 = candidate;
                     weapon2 = candidate;
@@ -815,6 +833,35 @@ bool bondinvCheckHasKeyFlags(u32 wantkeyflags)
 {
     u32      heldkeyflags = 0;
     InvItem *item         = g_CurrentPlayer->ptr_inventory_first_in_cycle;
+
+    if (portCoopActive())
+    {   /* the team's keys, wherever they are held */
+        s32 i;
+
+        for (i = 0; i < getPlayerCount(); i++)
+        {
+            InvItem *first = g_playerPointers[i]->ptr_inventory_first_in_cycle;
+
+            for (item = first; item != NULL; )
+            {
+                if (item->type == INV_ITEM_PROP)
+                {
+                    PropRecord *prop = item->type_inv_item.type_prop.prop;
+
+                    if (prop->type == PROP_TYPE_OBJ && prop->obj->type == PROPDEF_KEY)
+                    {
+                        heldkeyflags |= ((KeyRecord *) prop->obj)->keyflags;
+                    }
+                }
+                item = item->next;
+                if (item == first)
+                {
+                    break;
+                }
+            }
+        }
+        return (wantkeyflags & heldkeyflags) == wantkeyflags;
+    }
 
     while (item)
     {
@@ -856,6 +903,23 @@ bool bondinvHasGEKey(void)
     InvItem      *item;
     PropRecord   *prop;
     ObjectRecord *obj;
+
+    if (portCoopActive() && !s_CoopSharing)
+    {   /* any player's key will do for the analyser */
+        const s32 self = get_cur_playernum();
+        s32 i;
+        bool has = FALSE;
+
+        s_CoopSharing = 1;
+        for (i = 0; i < getPlayerCount() && !has; i++)
+        {
+            set_cur_player(i);
+            has = bondinvHasGEKey();
+        }
+        set_cur_player(self);
+        s_CoopSharing = 0;
+        return has;
+    }
 
     item = g_CurrentPlayer->ptr_inventory_first_in_cycle;
 
@@ -1098,7 +1162,7 @@ InvItem *bondinvGetItemByIndex(s32 index)
 
 textoverride *bondinvGetTextbyObj(ObjectRecord *obj)
 {
-    textoverride *override = g_CurrentPlayer->textoverrides;
+    textoverride *override = portCoopActive() ? s_CoopTextOverrides : g_CurrentPlayer->textoverrides;
 
     while (override)
     {
@@ -1115,7 +1179,7 @@ textoverride *bondinvGetTextbyObj(ObjectRecord *obj)
 
 textoverride *bondinvGetTextbyWeaponID(ITEM_IDS weaponnum)
 {
-    textoverride *override = g_CurrentPlayer->textoverrides;
+    textoverride *override = portCoopActive() ? s_CoopTextOverrides : g_CurrentPlayer->textoverrides;
 
     while (override)
     {
@@ -1474,6 +1538,12 @@ f32 bondinvGetYrotWatchForIndex(int index)
 
 void bondinvAddTextOverride(textoverride *override)
 {
+    if (portCoopActive())
+    {
+        override->next      = s_CoopTextOverrides;
+        s_CoopTextOverrides = override;
+        return;
+    }
     override->next                 = g_CurrentPlayer->textoverrides;
     g_CurrentPlayer->textoverrides = override;
 }

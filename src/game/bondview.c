@@ -668,6 +668,18 @@ void currentPlayerSetCameraScale(void)
 	g_CurrentPlayer->c_recipscaley = 1.0f / g_CurrentPlayer->c_scaley;
 
     g_CurrentPlayer->c_scalelod = g_CurrentPlayer->c_scaley;
+    /* CO-OP DRAW DISTANCE (Murk 2026-10-13: "the object draw distance is
+     * reduced greatly in Coop compared to single player"). c_scaley divides by
+     * the VIEW's half height, so a split view - half the height - counts every
+     * object twice as far: models drop detail and are culled at about half the
+     * solo distance (model.c, propobj.c read c_lodscalez). That was the N64's
+     * split-screen economy; a PC has the power. Co-Op takes the lod scale of a
+     * full-screen view at the same field of view, i.e. solo's. */
+    if (portCoopActive())
+    {
+        g_CurrentPlayer->c_scalelod = sinf(mDegToHalfRad(g_CurrentPlayer->c_perspfovy))
+                                    / (cosf(mDegToHalfRad(g_CurrentPlayer->c_perspfovy)) * 120.0f);
+    }
     g_CurrentPlayer->c_scalelod60 = sinf(DegToRad(30)) / (cosf(DegToRad(30)) * 120.0f);
 	g_CurrentPlayer->c_lodscalez = g_CurrentPlayer->c_scalelod / g_CurrentPlayer->c_scalelod60;
 	tmp = (g_CurrentPlayer->c_lodscalez * M_U16_MAX_VALUE_F);
@@ -1287,7 +1299,7 @@ void portStartpadVisibilityUpdate(void)
     const s32 p = get_cur_playernum();
     s32 j;
 
-    if (p < 0 || p >= 4 || getPlayerCount() < 2)
+    if (p < 0 || p >= MAX_PLAYER_COUNT || !portMultiRegime())
     {
         return;
     }
@@ -1563,7 +1575,7 @@ s32 bondviewGetRandomSpawnPadIndex(void)
  */
 void init_player_BONDdata(void)
 {
-    if (getPlayerCount() >= 2)
+    if (portMultiRegime())
     {
         g_CurrentPlayer->controldef = get_player_control_style(get_cur_playernum());
         cur_player_set_control_type(get_player_control_style(get_cur_playernum()));
@@ -1715,7 +1727,7 @@ void bondviewPlayerBeginLife(void)
 
     bondinvAddInvItem(ITEM_FIST);
 
-    if (getPlayerCount() >= 2)
+    if (portMultiRegime())
     {
         currentPlayerEquipWeaponWrapper(GUNLEFT, starting_weapon[GUNLEFT]);
         currentPlayerEquipWeaponWrapper(GUNRIGHT, starting_weapon[GUNRIGHT]);

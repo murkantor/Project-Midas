@@ -319,6 +319,21 @@ void set_missionstate(MISSION_STATE_ID arg0)
     osSyncPrintf("Invalid current music state %d\n", arg0);
 #endif
 
+    {   /* CO-OP: a player's death sets MISSION_STATE_6 (the MP death jingle)
+         * while the mission goes on, and an alarm / timed-track slot then asks
+         * reset_all_music_slots for 5 or 2 - transitions Rare never wrote
+         * (deathmatch has no slots; solo ends on a death). The N64 trap below
+         * froze the game for good (Murk: host hang in Facility after the gas
+         * killed player 1). Keep the new state, change no music, say so once. */
+        static s32 warned;
+
+        if (!warned)
+        {
+            warned = 1;
+            fprintf(stderr, "ge: music: no transition %d -> %d (kept, music unchanged)\n", (int) old_mission_state, (int) arg0);
+        }
+        return;
+    }
     while(1)
     {
         // error

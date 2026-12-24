@@ -724,7 +724,11 @@ void explosionInflictDamage(PropRecord *arg0, f32 horiz_range, f32 vert_range)
                                 minfrac *= 2.0f;
                             }
 
-                            record_damage_kills(minfrac, xdist, zdist, (s32) temp_s2->player, 1);
+                            /* Co-Op: a blast hurts whoever it reaches. Its owner id
+                             * cannot say "teammate" - the level's own bombs pass 0,
+                             * a barrel a guard shoots carries the guard's target - so
+                             * it goes in as no one's (record_damage_kills' -1) */
+                            record_damage_kills(minfrac, xdist, zdist, portCoopActive() ? -1 : (s32) temp_s2->player, 1);
                             set_cur_player(sp90);
                         }
                     }

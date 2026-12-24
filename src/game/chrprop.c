@@ -2050,7 +2050,7 @@ void chrpropTick(void)
                 // Update MP character bullet tracers.
                 if (prop->chr != NULL)
                 {
-                    if (getPlayerCount() >= 2)
+                    if (portMultiRegime())
                     {
                         chr = prop->chr;
                         gunAdvanceBeamTimer(&chr->beams[0]);
@@ -2512,14 +2512,12 @@ f32 chrpropScoreAutoAimTarget(PropRecord *targetprop, coord3d *aimpos, f32 *worl
     testpos.z = aimpos->z;
     transform3Dto2DCoords(&testpos, (coord3d*)screen_bottom_edge);
 
-#ifndef TARGET_N64
     /* Widescreen: pin projected x back to the authored 4:3 space, since the
      * widened projection shrinks guard spans and would weaken autoaim and make
      * it depend on window aspect. Y is untouched; this is a no-op at 4:3. */
     aim_screen[0] = bondviewAimPinX(aim_screen[0]);
     screen_left_edge[0] = bondviewAimPinX(screen_left_edge[0]);
     screen_right_edge[0] = bondviewAimPinX(screen_right_edge[0]);
-#endif
 
     if (screen_bottom_edge[1] >= autoaim_top && autoaim_bottom >= screen_top_edge[1])
     {
@@ -2534,7 +2532,7 @@ f32 chrpropScoreAutoAimTarget(PropRecord *targetprop, coord3d *aimpos, f32 *worl
             {
                 horizontal_tolerance = (screen_right_edge[0] - screen_left_edge[0]) * 1.5f;
 
-                if (getPlayerCount() == 1)
+                if (portSoloRegime())
                 {
                     horizontal_tolerance = horizontal_tolerance * difficulty;
                 }
@@ -2662,6 +2660,13 @@ void chrpropUpdateAutoaimTarget(void)
             {
                 continue;
             }
+            if (candidate_prop->type == PROP_TYPE_VIEWER && portCoopActive())
+            {   /* Co-Op: the other players are teammates, whose shots and ours
+                 * do each other no harm - never an auto-aim target (Murk: "Auto
+                 * Aim will auto aim other players in coop") */
+                continue;
+            }
+
 
             candidate_chr = candidate_prop->chr;
 

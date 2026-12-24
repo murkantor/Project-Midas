@@ -60,21 +60,10 @@
 #include "model.h"
 #include "port_mpstats.h"
 #include "menu_internal.h"
-#include <memp.h>
-#include "unk_092E50.h"
-#include "boss.h"
-#include <bondinv.h>
-#include "frametiming.h"
-#include "mpmenu.h"
-#include "mp_music.h"
-#include "file.h"
-#include "assets/obseg/text/LmpmenuE.h"
-#include "fr.h"
-#include "assets/obseg/text/LoptionE.h"
-#include "assets/obseg/text/LmiscE.h"
 #include <bondtypes.h>
 #include "snd.h"
 #include "music.h"
+#include "fr.h"
 #include "vi.h"
 #include "loadobjectmodel.h"
 #include "bondinv.h"
@@ -110,20 +99,6 @@ Gfx * portOverheadNamesRender(Gfx *gdl) { return gdl; }
 void portSwopStageStart(void) { }
 void portSwopTick(void) { }
 
-/* port/src/game_viewlayout.c */
-f32 portCoopPartShape(void) { return 0; }
-s32 portCoopFullViews(void) { return 0; }
-s32 portCoopHudPivotX(s32 right) { return 0; }
-s32 portCoopHudScaleOn(void) { return 0; }
-s32 portPassPlayerCount(void) { return 0; }
-s32 portSplitCell(s32 player, s32 *x, s32 *y, s32 *w, s32 *h) { return 0; }
-s32 portSplitRect(s32 player, f32 r[4]) { return 0; }
-s32 portViewPlayerCount(void) { return 0; }
-s32 portViewSlot(void) { return 0; }
-s32 portViewSlotCount(void) { return 0; }
-void portCoopCutsceneOwnerFirst(void) { }
-void portSplitAnimTick(void) { }
-
 /* port/src/level_mirror.c */
 s32 g_portLevelMirror;
 s32 g_portLevelMirrorMatch;
@@ -134,16 +109,6 @@ void portLevelMirrorCheck(void) { }
 void portLevelMirrorPads(void) { }
 void portLevelMirrorStan(void *prefix) { }
 void portLevelMirrorVtx(u8 *vtx, s32 nvtx) { }
-
-/* port/src/menu_coopwatch.c */
-Gfx * portCoopPausedBanner(Gfx *gdl) { return gdl; }
-Gfx * portCoopWatchDraw(Gfx *gdl) { return gdl; }
-s32 portCoopWatchUp(void) { return 0; }
-s32 portModernWatchActive(void) { return 0; }
-void portCoopMissionLost(void) { }
-void portCoopWatchArmStep(s32 pn) { }
-void portCoopWatchOpen(f32 *sx, f32 *sy) { }
-void portCoopWatchTick(s32 pn) { }
 
 /* port/src/menu_mpcheats.c */
 Gfx * portMpCheatsDraw(Gfx *DL) { return DL; }

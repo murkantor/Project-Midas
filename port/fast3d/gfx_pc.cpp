@@ -185,6 +185,53 @@ extern "C" void gfx_start_frame(void) {
         gfx_current_dimensions.aspect_ratio = (float) w / (float) lines;
     }
 
+    /* GE per-player windows: the frame framebuffer gets twice the largest
+     * window (2P: twice its height only, the halves are full width), capped at
+     * the GL texture limit, so no player's part is blown up at present. The
+     * logical aspect stays the main window's (Low Res is overridden: this is
+     * about density). */
+    s_PwFrameCount = gfx_player_windows_active();
+    s_PwFrame = gfx_framebuffers_enabled && s_PwFrameCount >= 2;
+    if (s_PwFrame) {
+        uint32_t maxw = 1, maxh = 1;
+        s_PwPillar = portPillarboxFrame() != 0;
+        uint32_t cap = (uint32_t) gfx_rapi->get_max_texture_size();
+        if (cap < 1024 || cap > 8192) {
+            cap = 8192;
+        }
+        for (int i = 0; i < s_PwFrameCount && i < 4; i++) {
+            uint32_t w = 0, h = 0;
+            if (i == 0) {
+                w = gfx_current_window_dimensions.width; /* the logical main window (pillarbox applied) */
+                h = gfx_current_window_dimensions.height;
+            } else {
+                gfx_player_window_dims(i, &w, &h);
+                if (s_PwPillar) { /* the centred 4:3 of that window, as the main's above */
+                    const uint32_t w43 = (uint32_t) std::lround((float) h * 4.0f / 3.0f) & ~1u;
+                    if (w43 >= 4 && w43 + 2 <= w) {
+                        w = w43;
+                    }
+                }
+            }
+            if (w == 0) { w = 1; }
+            if (h == 0) { h = 1; }
+            s_PwWinW[i] = w;
+            s_PwWinH[i] = h;
+            s_PwWinAspect[i] = (float) w / (float) h;
+            maxw = std::max(maxw, w);
+            maxh = std::max(maxh, h);
+        }
+        for (int i = s_PwFrameCount; i < 4; i++) {
+            s_PwWinW[i] = s_PwWinW[0];
+            s_PwWinH[i] = s_PwWinH[0];
+            s_PwWinAspect[i] = s_PwWinAspect[0];
+        }
+        const uint32_t fbw = std::min(cap, (s_PwFrameCount == 2 ? maxw : maxw * 2u) & ~1u);
+        const uint32_t fbh = std::min(cap, (maxh * 2u) & ~1u);
+        gfx_current_dimensions.width = fbw;
+        gfx_current_dimensions.height = fbh;
+    }
+
     if (gfx_current_dimensions.height != gfx_prev_dimensions.height) {
         for (auto& fb : framebuffers) {
             uint32_t width, height, msaa;
@@ -209,7 +256,8 @@ extern "C" void gfx_start_frame(void) {
     gfx_prev_dimensions = gfx_current_dimensions;
 
     bool different_size = gfx_current_dimensions.width != gfx_current_game_window_viewport.width ||
-                          gfx_current_dimensions.height != gfx_current_game_window_viewport.height;
+                          gfx_current_dimensions.height != gfx_current_game_window_viewport.height ||
+                          s_PwFrame; /* player windows always present from the frame framebuffer */
     if (gfx_framebuffers_enabled && (different_size || gfx_msaa_level > 1)) {
         game_renders_to_framebuffer = true;
         if (different_size) {
@@ -239,6 +287,7 @@ extern "C" void gfx_start_frame(void) {
 
     fbActive = 0;
 
+    s_GePresentAspect = gfx_current_dimensions.aspect_ratio;
     // update aspect scale and offset
     gfx_update_aspect_mode();
 }

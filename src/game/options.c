@@ -929,7 +929,7 @@ static s32 hudWantsWide(void)
                                                  : (get_screen_ratio() == SCREEN_RATIO_16_9);
 
         wants = (env == 1) ? TRUE : (env == 2) ? FALSE
-            : (wide || getPlayerCount() >= 3);
+            : (wide || portViewPlayerCount() >= 3);   /* the layout's count: 1 in Co-Op's full views */
     }
 
     return wants
@@ -944,7 +944,7 @@ s32 hudLayoutWide(void)
     extern s32 portMpHudWide(void) __attribute__((weak));   /* video.c */
 
     return hudAnchorsToEdges()
-        && (getPlayerCount() < 3 || ((portMpHudWide != NULL) && portMpHudWide()));
+        && (portViewPlayerCount() < 3 || ((portMpHudWide != NULL) && portMpHudWide()));
 }
 
 /** Separate Wide/4:3 setting for the health and armour arcs (midas.ini [display]
