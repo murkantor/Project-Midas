@@ -21,7 +21,6 @@
             "DEBUG",
             "TRI4_Ext",
             "VERSION_US",
-            "TARGET_N64",
             "OUTCODE=u",
             "LANG_US",
             "REFRESH_NTSC",
@@ -81,7 +80,6 @@
         "defines": [
             "TRI4_Ext",
             "VERSION_US",
-            "TARGET_N64",
             "OUTCODE=u",
             "LANG_US",
             "REFRESH_NTSC",
@@ -143,7 +141,6 @@
             "_DEBUG",
             "TRI4_Ext",
             "VERSION_US",
-            "TARGET_N64"
             /* IDO 5.3 Defs below */,
             "_MIPS_FPSET=16",
             "_MIPS_ISA=2",
@@ -197,7 +194,6 @@
             "_FINALROM",
             "TRI4_Ext",
             "VERSION_US",
-            "TARGET_N64"
             /* IDO 5.3 Defs below */,
             "_MIPS_FPSET=16",
             "_MIPS_ISA=2",

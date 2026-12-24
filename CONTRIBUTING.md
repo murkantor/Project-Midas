@@ -8,14 +8,7 @@ These are being worked on now. If you want to help with one, open an issue first
 
 | Area | Status |
 | --- | --- |
-| Co-op | In development |
 | Netplay | In development |
-| Mod loading (xdelta patches) | In development |
-| Lua modding | Planned |
-
-## Small changes: Lua mods
-
-Once Lua modding is developed and released, minor changes (tweaks to weapons, rules, HUD or other gameplay details) should be made as Lua mods rather than pull requests. That keeps the port itself stable and lets players choose the changes they want. Until then, open an issue to discuss a small change before sending a pull request.
 
 ## What a good pull request looks like
 

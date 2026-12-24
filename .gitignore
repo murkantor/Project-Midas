@@ -38,6 +38,8 @@ branchdiff_report.txt
 !/assets/image_externs.h
 !/assets/romfiles2.s
 !/assets/oddtextures.c
+# the port's own pictures (portraits, heads, TE arena photos: releases/stage_pictures.ps1) - no ROM bytes
+!/assets/pictures/
 !/assets/oddtextures.h
 !/assets/animationtable_data.c
 !/assets/animationtable_data.h
@@ -274,6 +276,5 @@ build_deck/
 
 # Local-only developer back-story notes (debug history moved out of source comments)
 docs/devnotes/
-
-# the docs live in the private repo
-/docs/
+port_check_*
+build_*/

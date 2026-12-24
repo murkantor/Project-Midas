@@ -1,6 +1,6 @@
 #!/bin/bash
 # Error-corpus harvester: compiles every game source as 32-bit little-endian PC
-# code (gcc -m32, TARGET_N64 undefined) and writes per-file logs plus a summary
+# code (gcc -m32) and writes per-file logs plus a summary
 # to port_sweep/. Usage: bash scripts/port/compile_sweep.sh (from repo root)
 set -u
 cd "$(dirname "$0")/../.."

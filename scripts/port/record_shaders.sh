@@ -13,7 +13,7 @@ BUILD="$1"; OUT="$2"
 R="$(cd "$(dirname "$0")/../.." && pwd)"
 ROM="$(cygpath -m "$R/baserom.u.z64")"   # the exe needs a Windows path
 rm -rf "$OUT"; mkdir -p "$OUT/Data"
-cp "$BUILD/ProjectMidas.exe" "$BUILD/SDL2.dll" "$R/tools/gamecontrollerdb.txt" "$R/tools/gamecontrollerdefault.txt" "$OUT/"
+cp "$BUILD/ProjectMidas.exe" "$BUILD/SDL3.dll" "$R/tools/gamecontrollerdb.txt" "$R/tools/gamecontrollerdefault.txt" "$OUT/"
 cd "$OUT"
 run() { # name, env...
   local name=$1; shift

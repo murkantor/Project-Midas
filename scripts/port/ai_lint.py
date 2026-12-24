@@ -22,29 +22,13 @@ Exit code is 1 if any list is broken, so it can gate a build.
 """
 import re, subprocess, sys, os
 
+from _binutils import OBJD, NM, wslpath, run
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
 EXE  = ARGS[0] if ARGS else os.path.join(ROOT, "build_win", "ge.exe")
-NM   = "i686-w64-mingw32-nm"
-OBJD = "i686-w64-mingw32-objdump"
 
 PSIZE = {"BYTE": 1, "DBYTE": 2, "TBYTE": 3, "QBYTE": 4}
-
-
-def wslpath(p):
-    """C:\dir\file -> /mnt/c/dir/file (only WSL sees the MinGW binutils here)."""
-    if len(p) > 2 and p[1] == ":":
-        return "/mnt/" + p[0].lower() + p[2:].replace(chr(92), "/")
-    return p
-
-
-def run(cmd):
-    """MinGW binutils live in WSL on this machine; fall back to it."""
-    try:
-        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.CalledProcessError):
-        return subprocess.check_output(["wsl"] + [wslpath(c) for c in cmd],
-                                       text=True)
 
 
 def load_opcodes():
